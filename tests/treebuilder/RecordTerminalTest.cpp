@@ -152,14 +152,20 @@ std::int64_t nowEpochMs() {
 // TumblingWindow aligns to the wall-clock grid (BucketTime::nextAlignedAfter),
 // so this is how a test puts a burst of ticks into ONE known bucket without a
 // race.
+//
+// ENC-1720: never in the bucket's first kSettleMs — the PREVIOUS bucket's
+// timer flush must have fired, or ticks sent 1 ms past the boundary land in
+// the window before it swaps and are counted in the previous bucket.
 std::int64_t waitForBucketStart(std::int64_t periodMs, std::int64_t slackMs,
                                 std::int64_t notBeforeMs = 0) {
+  constexpr std::int64_t kSettleMs = 10;
   for (;;) {
     const std::int64_t now   = nowEpochMs();
     const std::int64_t into  = now % periodMs;
     const std::int64_t start = now - into;
-    if (into < slackMs && start >= notBeforeMs) return start;
-    std::this_thread::sleep_for(std::chrono::milliseconds(periodMs - into + 1));
+    if (into >= kSettleMs && into < slackMs && start >= notBeforeMs) return start;
+    std::this_thread::sleep_for(std::chrono::milliseconds(
+        into < kSettleMs ? kSettleMs - into : periodMs - into + kSettleMs));
   }
 }
 
@@ -370,8 +376,11 @@ TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
 // `bucketStartMs` and keeps the last value per bucket draws correct bars; one
 // that appends every frame draws three torn bars per bucket. That is a Pack
 // semantics question, raised on ENC-1700 rather than changed here (changing
-// what a stored graph means is not this ticket's to decide). If Pack gains
-// bucket-aligned emission, `kRecordsPerLaterBucket` is the line that moves.
+// what a stored graph means is not this ticket's to decide). ENC-1720 (SPEC
+// D13) answered it as REQUEST specification, not a change to Pack: this
+// default (`emit` omitted, or "onUpdate") still emits `kRecordsPerLaterBucket`,
+// and a request that declares `"emit":"onBucketClose"` gets exactly one
+// complete bar per bucket — both pinned below on this same request.
 constexpr const char* kOhlcRequest = R"({
   "key":1,"streamKey":"AAPL","field":"px",
   "node":{"type":"Let",
@@ -409,70 +418,70 @@ struct TwoBuckets {
 class RecordTerminalOhlc : public RecordTerminal {
 protected:
   void drive(const std::string& json, TwoBuckets& out) {
-  auto sink = std::make_shared<Sink>();
-  auto chain = build(json.c_str(), sink);
-  ASSERT_NE(chain.head, nullptr);
+    auto sink = std::make_shared<Sink>();
+    auto chain = build(json.c_str(), sink);
+    ASSERT_NE(chain.head, nullptr);
 
-  // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
-  // pool pointer, so the chain must be torn down (timer joined) and the pool
-  // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
-  // load flake becomes a use-after-free instead of a readable failure.
-  struct ChainGuard {
-    tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
-    void now() { if (!done) { done = true; teardown(c); p.drain(); } }
-    ~ChainGuard() { now(); }
-  } guard{chain, *pool_};
+    // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
+    // pool pointer, so the chain must be torn down (timer joined) and the pool
+    // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
+    // load flake becomes a use-after-free instead of a readable failure.
+    struct ChainGuard {
+      tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
+      void now() { if (!done) { done = true; teardown(c); p.drain(); } }
+      ~ChainGuard() { now(); }
+    } guard{chain, *pool_};
 
-  // Bucket A: open 5, high 9, low 2, close 7.
-  const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
-  for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
-  pool_->drain();
-  ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketA)
-      << "bucket A's ticks straddled a boundary — the box is too loaded for a "
-         "200 ms grid; nothing here measured the bar";
-
-  // Bucket B, the next one: open 10, high 12, low 8, close 11.
-  const std::int64_t bucketB =
-      waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
-  ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
-  for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
-  pool_->drain();
-  ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
-      << "bucket B's ticks straddled a boundary";
-
-  // Let bucket B close and its emission run. Poll (bounded) for bar B's
-  // stamp rather than sleeping a fixed amount: a late timer on a loaded box
-  // then delays the test instead of failing it.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  for (;;) {
+    // Bucket A: open 5, high 9, low 2, close 7.
+    const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
+    for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
     pool_->drain();
-    bool sawB = false;
-    for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
-    if (sawB || std::chrono::steady_clock::now() > deadline) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
-  // so once its stamp is seen and the pool is drained again (drain also waits
-  // for the in-flight task), all 4 records are in.
-  pool_->drain();
-  guard.now();
+    ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketA)
+        << "bucket A's ticks straddled a boundary — the box is too loaded for a "
+           "200 ms grid; nothing here measured the bar";
 
-  const auto seen = sink->seen();
-  std::map<std::int64_t, std::vector<Record>> byBucket;
-  for (const auto& s : seen) {
-    const Record* r = std::get_if<Record>(&s.value);
-    ASSERT_NE(r, nullptr) << "the terminal received a non-Record value: " << render(s.value);
-    EXPECT_EQ(s.symbol, "AAPL");
-    EXPECT_NE(s.bucketStartMs, 0) << "a bucketed bar lost its epoch";
-    EXPECT_EQ(s.bucketStartMs % kOhlcPeriodMs, 0)
-        << "epoch " << s.bucketStartMs << " is off the " << kOhlcPeriodMs << " ms grid";
-    byBucket[s.bucketStartMs].push_back(*r);
-  }
+    // Bucket B, the next one: open 10, high 12, low 8, close 11.
+    const std::int64_t bucketB =
+        waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
+    ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
+    for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
+    pool_->drain();
+    ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
+        << "bucket B's ticks straddled a boundary";
 
-  out.bucketA  = bucketA;
-  out.bucketB  = bucketB;
-  out.byBucket = byBucket;
-  out.ok       = true;
+    // Let bucket B close and its emission run. Poll (bounded) for bar B's
+    // stamp rather than sleeping a fixed amount: a late timer on a loaded box
+    // then delays the test instead of failing it.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (;;) {
+      pool_->drain();
+      bool sawB = false;
+      for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
+      if (sawB || std::chrono::steady_clock::now() > deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
+    // so once its stamp is seen and the pool is drained again (drain also waits
+    // for the in-flight task), all 4 records are in.
+    pool_->drain();
+    guard.now();
+
+    const auto seen = sink->seen();
+    std::map<std::int64_t, std::vector<Record>> byBucket;
+    for (const auto& s : seen) {
+      const Record* r = std::get_if<Record>(&s.value);
+      ASSERT_NE(r, nullptr) << "the terminal received a non-Record value: " << render(s.value);
+      EXPECT_EQ(s.symbol, "AAPL");
+      EXPECT_NE(s.bucketStartMs, 0) << "a bucketed bar lost its epoch";
+      EXPECT_EQ(s.bucketStartMs % kOhlcPeriodMs, 0)
+          << "epoch " << s.bucketStartMs << " is off the " << kOhlcPeriodMs << " ms grid";
+      byBucket[s.bucketStartMs].push_back(*r);
+    }
+
+    out.bucketA  = bucketA;
+    out.bucketB  = bucketB;
+    out.byBucket = byBucket;
+    out.ok       = true;
   }
 };
 
