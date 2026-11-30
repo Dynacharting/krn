@@ -315,28 +315,34 @@ TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
         "quote":{"type":"Pack","fields":{
           "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
           "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
-        "last":{"type":"Listener","streamKey":"AAPL","field":"last"}}}
+        "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}}
   })", sink);
   ASSERT_NE(chain.head, nullptr);
 
-  tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"last", 10.5}});
+  tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"trade", 10.5}});
   pool_->drain();
 
-  // The Dispatcher delivers a tick's fields in key order (ask, bid, last), so
-  // the inner Pack completes on `bid` and the outer one on `last`: exactly one
-  // outer record.
+  // The Dispatcher delivers a tick's fields in key order (ask, bid, trade), so
+  // the inner Pack completes on `bid` and the outer one on `trade`: exactly
+  // one outer record. (The field is not called `last`: that is also a builtin
+  // derived atomic the Dispatcher writes and notifies under its bare name
+  // (ENC-1008), so a Listener on it fires more than once per tick.)
   const auto recs = sink->records();
-  ASSERT_EQ(recs.size(), 1u) << "the outer Pack must complete exactly once";
+  {
+    std::string all;
+    for (const auto& x : recs) all += render(x) + " ";
+    ASSERT_EQ(recs.size(), 1u) << "the outer Pack must complete exactly once: " << all;
+  }
   const Record& r = recs.back();
   ASSERT_EQ(r.fields.size(), 2u) << render(r);
   EXPECT_EQ(r.fields[0].name, "quote");
-  EXPECT_EQ(r.fields[1].name, "last");
+  EXPECT_EQ(r.fields[1].name, "trade");
   const Record* inner = std::get_if<Record>(&r.fields[0].value.value);
   ASSERT_NE(inner, nullptr) << "field 'quote' must be a nested Record: " << render(r);
   expectRecord(*inner, {{"ask", 11.0}, {"bid", 10.0}}, "inner quote");
-  const double* last = std::get_if<double>(&r.fields[1].value.value);
-  ASSERT_NE(last, nullptr) << render(r);
-  EXPECT_DOUBLE_EQ(*last, 10.5);
+  const double* trade = std::get_if<double>(&r.fields[1].value.value);
+  ASSERT_NE(trade, nullptr) << render(r);
+  EXPECT_DOUBLE_EQ(*trade, 10.5);
 
   teardown(chain);
 }
