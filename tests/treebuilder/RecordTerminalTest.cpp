@@ -152,14 +152,20 @@ std::int64_t nowEpochMs() {
 // TumblingWindow aligns to the wall-clock grid (BucketTime::nextAlignedAfter),
 // so this is how a test puts a burst of ticks into ONE known bucket without a
 // race.
+//
+// ENC-1720: never in the bucket's first kSettleMs — the PREVIOUS bucket's
+// timer flush must have fired, or ticks sent 1 ms past the boundary land in
+// the window before it swaps and are counted in the previous bucket.
 std::int64_t waitForBucketStart(std::int64_t periodMs, std::int64_t slackMs,
                                 std::int64_t notBeforeMs = 0) {
+  constexpr std::int64_t kSettleMs = 10;
   for (;;) {
     const std::int64_t now   = nowEpochMs();
     const std::int64_t into  = now % periodMs;
     const std::int64_t start = now - into;
-    if (into < slackMs && start >= notBeforeMs) return start;
-    std::this_thread::sleep_for(std::chrono::milliseconds(periodMs - into + 1));
+    if (into >= kSettleMs && into < slackMs && start >= notBeforeMs) return start;
+    std::this_thread::sleep_for(std::chrono::milliseconds(
+        into < kSettleMs ? kSettleMs - into : periodMs - into + kSettleMs));
   }
 }
 
@@ -370,8 +376,11 @@ TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
 // `bucketStartMs` and keeps the last value per bucket draws correct bars; one
 // that appends every frame draws three torn bars per bucket. That is a Pack
 // semantics question, raised on ENC-1700 rather than changed here (changing
-// what a stored graph means is not this ticket's to decide). If Pack gains
-// bucket-aligned emission, `kRecordsPerLaterBucket` is the line that moves.
+// what a stored graph means is not this ticket's to decide). ENC-1720 (SPEC
+// D13) answered it as REQUEST specification, not a change to Pack: this
+// default (`emit` omitted, or "onUpdate") still emits `kRecordsPerLaterBucket`,
+// and a request that declares `"emit":"onBucketClose"` gets exactly one
+// complete bar per bucket — both pinned below on this same request.
 constexpr const char* kOhlcRequest = R"({
   "key":1,"streamKey":"AAPL","field":"px",
   "node":{"type":"Let",
@@ -385,67 +394,103 @@ constexpr const char* kOhlcRequest = R"({
 constexpr std::int64_t kOhlcPeriodMs          = 200;
 constexpr std::size_t  kRecordsPerLaterBucket = 4;
 
-TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
-  auto sink = std::make_shared<Sink>();
-  auto chain = build(kOhlcRequest, sink);
-  ASSERT_NE(chain.head, nullptr);
+// ENC-1720 / SPEC D13: the same request with an explicit emit policy. The
+// policy is a top-level request member, so it is spliced in front of "key".
+std::string ohlcRequestWithEmit(const char* policy) {
+  std::string json = kOhlcRequest;
+  const std::string at = R"("key":1,)";
+  json.insert(json.find(at), std::string(R"("emit":")") + policy + R"(",)");
+  return json;
+}
 
-  // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
-  // pool pointer, so the chain must be torn down (timer joined) and the pool
-  // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
-  // load flake becomes a use-after-free instead of a readable failure.
-  struct ChainGuard {
-    tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
-    void now() { if (!done) { done = true; teardown(c); p.drain(); } }
-    ~ChainGuard() { now(); }
-  } guard{chain, *pool_};
-
-  // Bucket A: open 5, high 9, low 2, close 7.
-  const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
-  for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
-  pool_->drain();
-  ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketA)
-      << "bucket A's ticks straddled a boundary — the box is too loaded for a "
-         "200 ms grid; nothing here measured the bar";
-
-  // Bucket B, the next one: open 10, high 12, low 8, close 11.
-  const std::int64_t bucketB =
-      waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
-  ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
-  for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
-  pool_->drain();
-  ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
-      << "bucket B's ticks straddled a boundary";
-
-  // Let bucket B close and its emission run. Poll (bounded) for bar B's
-  // stamp rather than sleeping a fixed amount: a late timer on a loaded box
-  // then delays the test instead of failing it.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  for (;;) {
-    pool_->drain();
-    bool sawB = false;
-    for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
-    if (sawB || std::chrono::steady_clock::now() > deadline) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
-  // so once its stamp is seen and the pool is drained again (drain also waits
-  // for the in-flight task), all 4 records are in.
-  pool_->drain();
-  guard.now();
-
-  const auto seen = sink->seen();
+// What driving buckets A and B through a request produced: every record
+// grouped by its bucket stamp, in arrival order.
+struct TwoBuckets {
+  std::int64_t bucketA{0};
+  std::int64_t bucketB{0};
   std::map<std::int64_t, std::vector<Record>> byBucket;
-  for (const auto& s : seen) {
-    const Record* r = std::get_if<Record>(&s.value);
-    ASSERT_NE(r, nullptr) << "the terminal received a non-Record value: " << render(s.value);
-    EXPECT_EQ(s.symbol, "AAPL");
-    EXPECT_NE(s.bucketStartMs, 0) << "a bucketed bar lost its epoch";
-    EXPECT_EQ(s.bucketStartMs % kOhlcPeriodMs, 0)
-        << "epoch " << s.bucketStartMs << " is off the " << kOhlcPeriodMs << " ms grid";
-    byBucket[s.bucketStartMs].push_back(*r);
-  }
+  bool ok{false};   // false: a fatal assertion fired inside the driver
+};
 
+// Drives bucket A {5,9,2,7} and bucket B {10,12,8,11} through `json` and
+// collects what the terminal saw. Shared by the default, explicit-onUpdate
+// and onBucketClose cases so the three differ ONLY in the request.
+class RecordTerminalOhlc : public RecordTerminal {
+protected:
+  void drive(const std::string& json, TwoBuckets& out) {
+    auto sink = std::make_shared<Sink>();
+    auto chain = build(json.c_str(), sink);
+    ASSERT_NE(chain.head, nullptr);
+
+    // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
+    // pool pointer, so the chain must be torn down (timer joined) and the pool
+    // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
+    // load flake becomes a use-after-free instead of a readable failure.
+    struct ChainGuard {
+      tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
+      void now() { if (!done) { done = true; teardown(c); p.drain(); } }
+      ~ChainGuard() { now(); }
+    } guard{chain, *pool_};
+
+    // Bucket A: open 5, high 9, low 2, close 7.
+    const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
+    for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
+    pool_->drain();
+    ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketA)
+        << "bucket A's ticks straddled a boundary — the box is too loaded for a "
+           "200 ms grid; nothing here measured the bar";
+
+    // Bucket B, the next one: open 10, high 12, low 8, close 11.
+    const std::int64_t bucketB =
+        waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
+    ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
+    for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
+    pool_->drain();
+    ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
+        << "bucket B's ticks straddled a boundary";
+
+    // Let bucket B close and its emission run. Poll (bounded) for bar B's
+    // stamp rather than sleeping a fixed amount: a late timer on a loaded box
+    // then delays the test instead of failing it.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (;;) {
+      pool_->drain();
+      bool sawB = false;
+      for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
+      if (sawB || std::chrono::steady_clock::now() > deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
+    // so once its stamp is seen and the pool is drained again (drain also waits
+    // for the in-flight task), all 4 records are in.
+    pool_->drain();
+    guard.now();
+
+    const auto seen = sink->seen();
+    std::map<std::int64_t, std::vector<Record>> byBucket;
+    for (const auto& s : seen) {
+      const Record* r = std::get_if<Record>(&s.value);
+      ASSERT_NE(r, nullptr) << "the terminal received a non-Record value: " << render(s.value);
+      EXPECT_EQ(s.symbol, "AAPL");
+      EXPECT_NE(s.bucketStartMs, 0) << "a bucketed bar lost its epoch";
+      EXPECT_EQ(s.bucketStartMs % kOhlcPeriodMs, 0)
+          << "epoch " << s.bucketStartMs << " is off the " << kOhlcPeriodMs << " ms grid";
+      byBucket[s.bucketStartMs].push_back(*r);
+    }
+
+    out.bucketA  = bucketA;
+    out.bucketB  = bucketB;
+    out.byBucket = byBucket;
+    out.ok       = true;
+  }
+};
+
+// Common to every policy: exactly buckets A and B, and the LAST record of
+// each bucket is that bucket's true bar.
+void expectTrueBars(TwoBuckets& r) {
+  auto& byBucket = r.byBucket;
+  const std::int64_t bucketA = r.bucketA;
+  const std::int64_t bucketB = r.bucketB;
   ASSERT_EQ(byBucket.size(), 2u) << "expected bars for exactly buckets A and B";
   ASSERT_EQ(byBucket.count(bucketA), 1u) << "no bar stamped with bucket A's epoch";
   ASSERT_EQ(byBucket.count(bucketB), 1u) << "no bar stamped with bucket B's epoch";
@@ -457,9 +502,83 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
 
   EXPECT_EQ(byBucket[bucketA].size(), 1u)
       << "the first bucket completes the Pack exactly once";
-  EXPECT_EQ(byBucket[bucketB].size(), kRecordsPerLaterBucket)
+}
+
+TEST_F(RecordTerminalOhlc, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
+  TwoBuckets r;
+  drive(kOhlcRequest, r);
+  ASSERT_TRUE(r.ok);
+  expectTrueBars(r);
+  EXPECT_EQ(r.byBucket[r.bucketB].size(), kRecordsPerLaterBucket)
       << "Pack's combineLatest emission per later bucket changed — see the "
          "comment above kOhlcRequest";
+}
+
+// ENC-1720 / SPEC D13: `emit:"onUpdate"` spelled out is the default — the
+// same four records per later bucket, the same last-record bar.
+TEST_F(RecordTerminalOhlc, ExplicitOnUpdateIsTheDefaultEmission) {
+  TwoBuckets r;
+  drive(ohlcRequestWithEmit("onUpdate"), r);
+  ASSERT_TRUE(r.ok);
+  expectTrueBars(r);
+  EXPECT_EQ(r.byBucket[r.bucketB].size(), kRecordsPerLaterBucket)
+      << "explicit onUpdate must behave exactly as an omitted policy";
+}
+
+// ENC-1720 / SPEC D13 — THE ACCEPTANCE CASE. `emit:"onBucketClose"`: exactly
+// one record per bucket, and it is the true bar — every field from that
+// bucket. Under onUpdate bucket B carries three torn records first.
+TEST_F(RecordTerminalOhlc, OnBucketCloseEmitsExactlyOneCompleteBarPerBucket) {
+  TwoBuckets r;
+  drive(ohlcRequestWithEmit("onBucketClose"), r);
+  ASSERT_TRUE(r.ok);
+  expectTrueBars(r);
+  EXPECT_EQ(r.byBucket[r.bucketB].size(), 1u)
+      << "onBucketClose must emit exactly one record for bucket B";
+}
+
+// ENC-1720: an invalid policy is refused before any node is built, and the
+// message names the field.
+TEST_F(RecordTerminal, InvalidEmitPolicyIsRefusedNamingTheField) {
+  for (const char* bad : {R"("emit":"onClose",)", R"("emit":"",)",
+                          R"("emit":1,)", R"("emit":null,)",
+                          R"("emit":"OnBucketClose",)"}) {
+    std::string json = ohlcRequestWithEmit("onUpdate");
+    const std::string good = R"("emit":"onUpdate",)";
+    json.replace(json.find(good), good.size(), bad);
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    ASSERT_FALSE(d.HasParseError()) << json;
+    try {
+      auto chain = tree::buildForRequest(d, deps_, std::make_shared<Sink>());
+      teardown(chain);
+      ADD_FAILURE() << "built with " << bad;
+    } catch (const std::exception& ex) {
+      EXPECT_NE(std::string(ex.what()).find("'emit'"), std::string::npos)
+          << bad << " -> " << ex.what();
+    }
+  }
+}
+
+// ENC-1720: onBucketClose governs a Pack. A request with no Pack is refused
+// naming `emit` rather than silently behaving as onUpdate.
+TEST_F(RecordTerminal, OnBucketCloseWithoutAPackIsRefusedNamingTheField) {
+  rapidjson::Document d;
+  d.Parse(R"({"emit":"onBucketClose","key":1,"streamKey":"AAPL","field":"px"})");
+  ASSERT_FALSE(d.HasParseError());
+  try {
+    auto chain = tree::buildForRequest(d, deps_, std::make_shared<Sink>());
+    teardown(chain);
+    ADD_FAILURE() << "onBucketClose with no Pack must not build";
+  } catch (const std::exception& ex) {
+    EXPECT_NE(std::string(ex.what()).find("'emit'"), std::string::npos) << ex.what();
+  }
+  // onUpdate on the same Pack-free request is accepted: it is the default.
+  rapidjson::Document ok;
+  ok.Parse(R"({"emit":"onUpdate","key":1,"streamKey":"AAPL","field":"px"})");
+  auto chain = tree::buildForRequest(ok, deps_, std::make_shared<Sink>());
+  EXPECT_NE(chain.head, nullptr);
+  teardown(chain);
 }
 
 // ═══ 3. CONTROLS — a scalar reduction still delivers a scalar ═══════════════

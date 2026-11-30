@@ -189,3 +189,121 @@ TEST(PackTest, ByNoneWithNoOutputStreamKeyIsRefused) {
   EXPECT_THROW(Pack({"a"}, sink, JoinBy::None, ""), std::invalid_argument);
   EXPECT_NO_THROW(Pack({"a"}, sink, JoinBy::StreamKey, ""));
 }
+
+// ─── ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 ────────────────
+// emit:"onBucketClose" — exactly one complete record per bucket, every field
+// from that bucket. OnUpdate (the default) is every test above, unchanged.
+
+namespace {
+
+std::shared_ptr<Pack> makeBucketClosePack(const std::vector<std::string>& names,
+                                          std::shared_ptr<INode> sink,
+                                          std::vector<std::shared_ptr<INode>>& ports) {
+  auto pack = std::make_shared<Pack>(names, std::move(sink), JoinBy::StreamKey,
+                                     "", EmitPolicy::OnBucketClose);
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    auto p = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), i);
+    pack->addPort(p);
+    ports.push_back(p);
+  }
+  return pack;
+}
+
+} // namespace
+
+TEST(PackTest, DefaultEmitPolicyIsOnUpdate) {
+  auto sink = std::make_shared<Sink>();
+  EXPECT_EQ(Pack({"a"}, sink).emit(), EmitPolicy::OnUpdate);
+}
+
+TEST(PackTest, OnBucketCloseEmitsOneRecordPerBucketNeverMixingBuckets) {
+  auto sink = std::make_shared<Sink>();
+  std::vector<std::shared_ptr<INode>> ports;
+  auto pack = makeBucketClosePack({"o", "c"}, sink, ports);
+  ASSERT_EQ(pack->emit(), EmitPolicy::OnBucketClose);
+
+  // Bucket 1000: first field alone is incomplete; the second completes it.
+  ports[0]->onValue(StreamValue{"S", 1.0, 1000});
+  EXPECT_TRUE(sink->received.empty());
+  ports[1]->onValue(StreamValue{"S", 2.0, 1000});
+  ASSERT_EQ(sink->received.size(), 1u);
+  EXPECT_EQ(sink->received[0].bucketStartMs, 1000);
+  EXPECT_DOUBLE_EQ(field(sink->received[0], "o"), 1.0);
+  EXPECT_DOUBLE_EQ(field(sink->received[0], "c"), 2.0);
+
+  // Bucket 2000's leading field: under onUpdate this would emit {o:3, c:2},
+  // a torn record stamped 2000. Under onBucketClose it must not.
+  ports[0]->onValue(StreamValue{"S", 3.0, 2000});
+  EXPECT_EQ(sink->received.size(), 1u) << "a mixed-bucket record was emitted";
+  ports[1]->onValue(StreamValue{"S", 4.0, 2000});
+  ASSERT_EQ(sink->received.size(), 2u);
+  EXPECT_EQ(sink->received[1].bucketStartMs, 2000);
+  EXPECT_DOUBLE_EQ(field(sink->received[1], "o"), 3.0);
+  EXPECT_DOUBLE_EQ(field(sink->received[1], "c"), 4.0);
+}
+
+TEST(PackTest, OnBucketCloseEmitsABucketAtMostOnceAndNeverGoesBack) {
+  auto sink = std::make_shared<Sink>();
+  std::vector<std::shared_ptr<INode>> ports;
+  auto pack = makeBucketClosePack({"a", "b"}, sink, ports);
+
+  ports[0]->onValue(StreamValue{"S", 1.0, 2000});
+  ports[1]->onValue(StreamValue{"S", 2.0, 2000});
+  ASSERT_EQ(sink->received.size(), 1u);
+
+  // A repeat value for the same, already-emitted bucket: no second record.
+  ports[1]->onValue(StreamValue{"S", 9.0, 2000});
+  EXPECT_EQ(sink->received.size(), 1u) << "bucket 2000 emitted twice";
+
+  // A complete set for an OLDER bucket (a late straggler) is not emitted.
+  ports[0]->onValue(StreamValue{"S", 5.0, 1000});
+  ports[1]->onValue(StreamValue{"S", 6.0, 1000});
+  EXPECT_EQ(sink->received.size(), 1u) << "a closed bucket was re-opened";
+
+  // The next bucket still emits.
+  ports[0]->onValue(StreamValue{"S", 7.0, 3000});
+  ports[1]->onValue(StreamValue{"S", 8.0, 3000});
+  ASSERT_EQ(sink->received.size(), 2u);
+  EXPECT_EQ(sink->received[1].bucketStartMs, 3000);
+}
+
+TEST(PackTest, OnBucketCloseSkipsABucketAFieldNeverReached) {
+  auto sink = std::make_shared<Sink>();
+  std::vector<std::shared_ptr<INode>> ports;
+  auto pack = makeBucketClosePack({"a", "b"}, sink, ports);
+
+  ports[0]->onValue(StreamValue{"S", 1.0, 1000});   // b never arrives for 1000
+  ports[0]->onValue(StreamValue{"S", 2.0, 2000});
+  ports[1]->onValue(StreamValue{"S", 3.0, 2000});
+  ASSERT_EQ(sink->received.size(), 1u) << "only bucket 2000 is complete";
+  EXPECT_EQ(sink->received[0].bucketStartMs, 2000);
+  EXPECT_DOUBLE_EQ(field(sink->received[0], "a"), 2.0);
+  EXPECT_DOUBLE_EQ(field(sink->received[0], "b"), 3.0);
+}
+
+TEST(PackTest, OnBucketCloseKeepsBucketsPerSymbol) {
+  auto sink = std::make_shared<Sink>();
+  std::vector<std::shared_ptr<INode>> ports;
+  auto pack = makeBucketClosePack({"a", "b"}, sink, ports);
+
+  ports[0]->onValue(StreamValue{"X", 1.0, 1000});
+  ports[0]->onValue(StreamValue{"Y", 2.0, 1000});
+  ports[1]->onValue(StreamValue{"Y", 3.0, 1000});
+  ASSERT_EQ(sink->received.size(), 1u);
+  EXPECT_EQ(sink->received[0].symbol, "Y");
+  ports[1]->onValue(StreamValue{"X", 4.0, 1000});
+  ASSERT_EQ(sink->received.size(), 2u);
+  EXPECT_EQ(sink->received[1].symbol, "X");
+}
+
+TEST(PackTest, OnBucketCloseWithNoBucketBasisEmitsNothing) {
+  auto sink = std::make_shared<Sink>();
+  std::vector<std::shared_ptr<INode>> ports;
+  auto pack = makeBucketClosePack({"a", "b"}, sink, ports);
+
+  ports[0]->onValue(StreamValue{"S", 1.0});   // bucketStartMs 0
+  ports[1]->onValue(StreamValue{"S", 2.0});
+  ports[1]->onValue(StreamValue{"S", 3.0});
+  EXPECT_TRUE(sink->received.empty())
+      << "with no bucket there is no bucket to close";
+}

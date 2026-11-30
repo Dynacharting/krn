@@ -24,6 +24,7 @@
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
 #include "krn/nodes/Pack.hpp"
+#include "krn/JsonValidator.hpp"
 #include "krn/nodes/Field.hpp"
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"
@@ -1046,6 +1047,31 @@ std::shared_ptr<krn::INode> buildSimple(const std::string&      streamKey,
 
 }
 
+// ENC-1720 (D13): does the request JSON declare a `Pack` anywhere — under
+// `node`, `pipeline`/`stages`, a `Let` binding, a fan-in input, a `GroupSplit`
+// child? A plain walk over every object member and array element, so no node
+// shape can hide one. Bounded: a request nested deeper than kMaxPackScanDepth
+// is reported as "no Pack" below that depth, which can only make
+// `emit:"onBucketClose"` refuse, never silently degrade.
+namespace {
+constexpr int kMaxPackScanDepth = 128;
+bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
+  if (depth > kMaxPackScanDepth) return false;
+  if (v.IsObject()) {
+    auto t = v.FindMember("type");
+    if (t != v.MemberEnd() && t->value.IsString() &&
+        std::strcmp(t->value.GetString(), "Pack") == 0)
+      return true;
+    for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it)
+      if (requestDeclaresPack(it->value, depth + 1)) return true;
+  } else if (v.IsArray()) {
+    for (const auto& e : v.GetArray())
+      if (requestDeclaresPack(e, depth + 1)) return true;
+  }
+  return false;
+}
+} // namespace
+
 // High-level entry: request JSON -> Listener head wired into optional pipeline -> terminal
 BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
                            const Deps&                  depsIn,
@@ -1095,6 +1121,20 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
     else if (depsWithStrand.pool)
       depsWithStrand.strand = std::make_shared<krn::rt::Strand>(depsWithStrand.pool);
   }
+
+  // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the request's
+  // declared emit policy for its Record (Pack) producers. Read from the request
+  // itself, which is its only source; an invalid value throws naming 'emit'.
+  // Like the ENC-1336 check below, it is STRUCTURAL and runs before a single
+  // node (or timer thread) is constructed.
+  depsWithStrand.emit = krn::JsonValidator::parseEmitPolicy(rq);
+  if (depsWithStrand.emit == krn::EmitPolicy::OnBucketClose &&
+      !requestDeclaresPack(rq, 0))
+    throw std::runtime_error(
+      "buildForRequest: field 'emit' is \"onBucketClose\", which governs a "
+      "Record (Pack) producer, but this request declares no 'Pack' node "
+      "(SPEC specs/2026-11-30-manifest-view-plan D13)");
+
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
   // ENC-1336 / SPEC §5 Q7, D5 as amended — A FAN-IN IS NOT A PIPELINE STAGE
@@ -1668,8 +1708,9 @@ void registerBuiltinNodeTypes() {
       // closed vocabulary, same output identity rule under `by:"none"`.
       const krn::JoinBy by = joinByFor(v, "Pack", defaultStreamKey);
 
+      // ENC-1720 (D13): the request's declared emit policy, carried in Deps.
       auto pack = std::make_shared<Pack>(names, downstream, by,
-                                         defaultStreamKey);
+                                         defaultStreamKey, deps.emit);
 
       SubBuildUnwind unwind;          // ENC-1291, same hole as Aggregate's
       unwind.keep(pack);
