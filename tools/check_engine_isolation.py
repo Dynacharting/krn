@@ -976,7 +976,7 @@ VOCAB_FIXTURE = os.path.join("tools", "fixtures", "check_e_market_vocabulary.cpp
 BUILTINS_FILE = os.path.join("src", "core", "BuiltinFunctions.cpp")
 # The vocabulary's five source tags.  The fixture must hit every one.
 VOCAB_SOURCES = ("atomic", "fieldmap", "k_literal", "obkey", "type")
-# 119 words at the derivation SHAs; a list this short is truncated.
+# 120 words at the derivation SHAs (MetricsSnapshot, ENC-1606); a list this short is truncated.
 MIN_VOCAB_WORDS = 80
 # The fixture names ten derived words in code, two per source tag, so ten is
 # the count at which every one of them hit.  A lost word or a dead source
@@ -1191,6 +1191,8 @@ def selftest_vocabulary(failures: list[str], log: list[str]) -> int:
         ("substring-not-word", "int OrderBookish;\n", 0),
         ("exempt-builtin", "double mean, spread, last, median;\n", 0),
         ("not-exempt", "double vwap;\n", 1),
+        # ENC-1606: an engine-defined type only the market code used.
+        ("engine-defined-market-type", "struct MetricsSnapshot { };\n", 1),
     )
     for name, text, want in cases:
         got = len(vocab_hits(strip_cpp(text), vocab, match))
