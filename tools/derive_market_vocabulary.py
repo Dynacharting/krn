@@ -145,7 +145,37 @@ def market_type_words() -> set[str]:
     market = defined_types(MARKET_SHA, tree(MARKET_SHA, MARKET_DIR))
     engine = defined_types(MARKET_SHA, [p for d in ENGINE_DIRS
                                         for p in tree(MARKET_SHA, d)])
-    return market - engine
+    return (market - engine) | market_only_engine_types()
+
+
+CODE_GLOBS = ("*.hpp", "*.cpp", "*.h")
+
+
+def market_only_engine_types() -> set[str]:
+    """Types the engine defined at MARKET_SHA that only the market code named.
+    (ENC-1606)  OrderBookManager's MetricsSnapshot sat in util/Metrics.hpp, so
+    the subtraction above dropped it; a type whose every user outside its own
+    file was under connectors/market is market vocabulary all the same."""
+    engine_files = [p for d in ENGINE_DIRS for p in tree(MARKET_SHA, d)
+                    if p.endswith((".hpp", ".cpp", ".h"))]
+    defs: dict[str, set[str]] = {}
+    for p in engine_files:
+        for t in DEF_RE.findall(show(MARKET_SHA, p)):
+            defs.setdefault(t, set()).add(p)
+    out: set[str] = set()
+    prefix = f"{MARKET_SHA}:"
+    for t, where in defs.items():
+        res = subprocess.run(
+            ["git", "-C", REPO, "grep", "-l", "-w", "-F", "-e", t, MARKET_SHA,
+             "--", *CODE_GLOBS], capture_output=True, text=True, check=False)
+        if res.returncode not in (0, 1):
+            raise DeriveError(f"git grep {t}: {res.stderr.strip()}")
+        users = [ln[len(prefix):] for ln in res.stdout.split()
+                 if ln.startswith(prefix)]
+        users = [u for u in users if u not in where]
+        if users and all(u.startswith(MARKET_DIR + "/") for u in users):
+            out.add(t)
+    return out
 
 
 # (tag, function, floor).  A floor is about two thirds of the count measured
