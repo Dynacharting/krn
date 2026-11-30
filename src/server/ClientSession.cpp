@@ -636,6 +636,18 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
       continue;
     }
 
+    // ENC-1715 / SPEC 2026-11-30-manifest-view-plan D9, D11: optional opaque
+    // `name` (logical stream name) and `kind` (data type) labels. Validated
+    // here, never interpreted, and echoed in the `subscribed` ack below. A
+    // request without them takes exactly the path it took before.
+    krn::JsonValidator::StreamLabels labels;
+    try {
+      labels = krn::JsonValidator::parseStreamLabels(r);
+    } catch (const std::exception& ex) {
+      sendError("subscribe", ex.what(), key);
+      continue;
+    }
+
     // Callback from Responder -> send update message over this WS session.
     // Capture weak_ptr to avoid reference cycle:
     //   ClientSession → chains_ → Responder → sendFn → ClientSession
@@ -831,6 +843,18 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
       w.StartObject();
       w.Key("type"); w.String("subscribed");
       krn::server::writeRequestKeyJSON(w, key);
+      // ENC-1715: echo the opaque labels only when the request carried them,
+      // so an unlabelled request's ack keeps its exact two-key shape.
+      if (labels.name) {
+        w.Key("name");
+        w.String(labels.name->data(),
+                 static_cast<::rapidjson::SizeType>(labels.name->size()));
+      }
+      if (labels.kind) {
+        w.Key("kind");
+        w.String(labels.kind->data(),
+                 static_cast<::rapidjson::SizeType>(labels.kind->size()));
+      }
       w.EndObject();
 
       KRN_METRIC_HIT("ws.subscribe");
