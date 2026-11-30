@@ -1,5 +1,6 @@
 #pragma once
 #include <rapidjson/document.h>
+#include "krn/nodes/EmitPolicy.hpp"
 #include <optional>
 #include <string>
 #include <stdexcept>
@@ -54,6 +55,13 @@ public:
         std::optional<std::string> kind;
     };
     static StreamLabels parseStreamLabels(const rapidjson::Value& request);
+
+    // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13: the optional
+    // top-level `emit` policy for the request's Record (Pack) producers — see
+    // include/krn/nodes/EmitPolicy.hpp. Absent -> OnUpdate (today's
+    // behaviour). Present must be the string "onUpdate" or "onBucketClose";
+    // anything else throws a std::runtime_error whose message names 'emit'.
+    static EmitPolicy parseEmitPolicy(const rapidjson::Value& request);
 
 private:
     static constexpr int    MAX_TREE_DEPTH  = 32;

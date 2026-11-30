@@ -2,12 +2,14 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "krn/nodes/EmitPolicy.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
@@ -47,10 +49,20 @@ public:
   // See Aggregate's constructor: `by` defaults to D1's locked default so an
   // omitted argument is pre-ENC-1292 behaviour, and `outStreamKey` is required
   // (and enforced) when `by == JoinBy::None`.
+  //
+  // ENC-1720 (SPEC specs/2026-11-30-manifest-view-plan D13): `emit` is the
+  // request's declared emit policy (krn/nodes/EmitPolicy.hpp). OnUpdate, the
+  // default, is the combineLatest behaviour above, unchanged. OnBucketClose
+  // emits a record for a key only when every field's latest value carries the
+  // SAME non-zero `bucketStartMs` — the bucket of the arriving value — and at
+  // most once per bucket, never for a bucket older than the last one emitted.
+  // A complete set whose bucket stamp is 0 (no bucket basis, e.g. raw Listener
+  // inputs) emits nothing under OnBucketClose and is logged once per Pack.
   Pack(std::vector<std::string> names,
        std::shared_ptr<INode> downstream,
        JoinBy by = JoinBy::StreamKey,
-       std::string outStreamKey = {});
+       std::string outStreamKey = {},
+       EmitPolicy emit = EmitPolicy::OnUpdate);
 
   // Fan-in: fed via onPortValue() from the ports, never as a pipeline sink.
   void onValue(const StreamValue&) override {}
@@ -61,6 +73,7 @@ public:
   void onPortValue(std::size_t idx, const StreamValue& sv) override;
   std::size_t fieldCount() const noexcept { return names_.size(); }
   JoinBy      by()         const noexcept { return by_; }
+  EmitPolicy  emit()       const noexcept { return emit_; }
 
   // Builder helper: take ownership of a constructed port so it outlives the
   // upstream Listener's weak_ptr to it.
@@ -70,6 +83,10 @@ private:
   struct SymState {
     std::vector<std::optional<ArgValue>> latest;
     std::size_t filled = 0;
+    // OnBucketClose only (ENC-1720): each field's latest `bucketStartMs`, and
+    // the bucket of the last record emitted for this key.
+    std::vector<std::int64_t> stamp;
+    std::optional<std::int64_t> lastEmittedBucket;
   };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
@@ -79,6 +96,8 @@ private:
   // Output identity for a `by:"none"` join, and also its single state key.
   // Empty and unused under `by:"streamKey"`. See Aggregate::outKey_.
   const std::string              outKey_;
+  const EmitPolicy               emit_;
+  std::atomic<bool>              warnedUnbucketed_{false};
   std::shared_ptr<INode> downstream_;
   std::vector<std::shared_ptr<INode>> ports_;
 
