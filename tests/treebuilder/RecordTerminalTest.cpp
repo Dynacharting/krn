@@ -469,6 +469,19 @@ protected:
     byBucket[s.bucketStartMs].push_back(*r);
   }
 
+  out.bucketA  = bucketA;
+  out.bucketB  = bucketB;
+  out.byBucket = byBucket;
+  out.ok       = true;
+  }
+};
+
+// Common to every policy: exactly buckets A and B, and the LAST record of
+// each bucket is that bucket's true bar.
+void expectTrueBars(TwoBuckets& r) {
+  auto& byBucket = r.byBucket;
+  const std::int64_t bucketA = r.bucketA;
+  const std::int64_t bucketB = r.bucketB;
   ASSERT_EQ(byBucket.size(), 2u) << "expected bars for exactly buckets A and B";
   ASSERT_EQ(byBucket.count(bucketA), 1u) << "no bar stamped with bucket A's epoch";
   ASSERT_EQ(byBucket.count(bucketB), 1u) << "no bar stamped with bucket B's epoch";
@@ -480,9 +493,83 @@ protected:
 
   EXPECT_EQ(byBucket[bucketA].size(), 1u)
       << "the first bucket completes the Pack exactly once";
-  EXPECT_EQ(byBucket[bucketB].size(), kRecordsPerLaterBucket)
+}
+
+TEST_F(RecordTerminalOhlc, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
+  TwoBuckets r;
+  drive(kOhlcRequest, r);
+  ASSERT_TRUE(r.ok);
+  expectTrueBars(r);
+  EXPECT_EQ(r.byBucket[r.bucketB].size(), kRecordsPerLaterBucket)
       << "Pack's combineLatest emission per later bucket changed — see the "
          "comment above kOhlcRequest";
+}
+
+// ENC-1720 / SPEC D13: `emit:"onUpdate"` spelled out is the default — the
+// same four records per later bucket, the same last-record bar.
+TEST_F(RecordTerminalOhlc, ExplicitOnUpdateIsTheDefaultEmission) {
+  TwoBuckets r;
+  drive(ohlcRequestWithEmit("onUpdate"), r);
+  ASSERT_TRUE(r.ok);
+  expectTrueBars(r);
+  EXPECT_EQ(r.byBucket[r.bucketB].size(), kRecordsPerLaterBucket)
+      << "explicit onUpdate must behave exactly as an omitted policy";
+}
+
+// ENC-1720 / SPEC D13 — THE ACCEPTANCE CASE. `emit:"onBucketClose"`: exactly
+// one record per bucket, and it is the true bar — every field from that
+// bucket. Under onUpdate bucket B carries three torn records first.
+TEST_F(RecordTerminalOhlc, OnBucketCloseEmitsExactlyOneCompleteBarPerBucket) {
+  TwoBuckets r;
+  drive(ohlcRequestWithEmit("onBucketClose"), r);
+  ASSERT_TRUE(r.ok);
+  expectTrueBars(r);
+  EXPECT_EQ(r.byBucket[r.bucketB].size(), 1u)
+      << "onBucketClose must emit exactly one record for bucket B";
+}
+
+// ENC-1720: an invalid policy is refused before any node is built, and the
+// message names the field.
+TEST_F(RecordTerminal, InvalidEmitPolicyIsRefusedNamingTheField) {
+  for (const char* bad : {R"("emit":"onClose",)", R"("emit":"",)",
+                          R"("emit":1,)", R"("emit":null,)",
+                          R"("emit":"OnBucketClose",)"}) {
+    std::string json = ohlcRequestWithEmit("onUpdate");
+    const std::string good = R"("emit":"onUpdate",)";
+    json.replace(json.find(good), good.size(), bad);
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    ASSERT_FALSE(d.HasParseError()) << json;
+    try {
+      auto chain = tree::buildForRequest(d, deps_, std::make_shared<Sink>());
+      teardown(chain);
+      ADD_FAILURE() << "built with " << bad;
+    } catch (const std::exception& ex) {
+      EXPECT_NE(std::string(ex.what()).find("'emit'"), std::string::npos)
+          << bad << " -> " << ex.what();
+    }
+  }
+}
+
+// ENC-1720: onBucketClose governs a Pack. A request with no Pack is refused
+// naming `emit` rather than silently behaving as onUpdate.
+TEST_F(RecordTerminal, OnBucketCloseWithoutAPackIsRefusedNamingTheField) {
+  rapidjson::Document d;
+  d.Parse(R"({"emit":"onBucketClose","key":1,"streamKey":"AAPL","field":"px"})");
+  ASSERT_FALSE(d.HasParseError());
+  try {
+    auto chain = tree::buildForRequest(d, deps_, std::make_shared<Sink>());
+    teardown(chain);
+    ADD_FAILURE() << "onBucketClose with no Pack must not build";
+  } catch (const std::exception& ex) {
+    EXPECT_NE(std::string(ex.what()).find("'emit'"), std::string::npos) << ex.what();
+  }
+  // onUpdate on the same Pack-free request is accepted: it is the default.
+  rapidjson::Document ok;
+  ok.Parse(R"({"emit":"onUpdate","key":1,"streamKey":"AAPL","field":"px"})");
+  auto chain = tree::buildForRequest(ok, deps_, std::make_shared<Sink>());
+  EXPECT_NE(chain.head, nullptr);
+  teardown(chain);
 }
 
 // ═══ 3. CONTROLS — a scalar reduction still delivers a scalar ═══════════════
