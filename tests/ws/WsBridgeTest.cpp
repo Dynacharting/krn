@@ -153,3 +153,16 @@ TEST(WsBridgeTest, SubscribeRejectsBadLabelsNamingTheField) {
     ASSERT_EQ(cap.size(), 2u);
     EXPECT_NE(cap.last().find("field 'kind'"), std::string::npos) << cap.last();
 }
+
+// ENC-1720 (D13): the emit policy is forwarded to the build, which refuses an
+// invalid one naming the field (before it reaches the missing dispatcher).
+TEST(WsBridgeTest, SubscribeRejectsInvalidEmitPolicyNamingTheField) {
+    auto bridge = makeBridge();
+    Capture cap;
+    bridge->onOpen("c1", cap.makeSend());
+
+    bridge->onMessage("c1",
+        R"({"type":"subscribe","requests":[{"id":"1","streamKey":"X","field":"f","emit":"never"}]})");
+    ASSERT_EQ(cap.size(), 1u);
+    EXPECT_NE(cap.last().find("'emit'"), std::string::npos) << cap.last();
+}
