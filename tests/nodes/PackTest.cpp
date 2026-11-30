@@ -307,3 +307,15 @@ TEST(PackTest, OnBucketCloseWithNoBucketBasisEmitsNothing) {
   EXPECT_TRUE(sink->received.empty())
       << "with no bucket there is no bucket to close";
 }
+
+TEST(PackTest, OnBucketCloseWithOneUnbucketedFieldEmitsNothing) {
+  auto sink = std::make_shared<Sink>();
+  std::vector<std::shared_ptr<INode>> ports;
+  auto pack = makeBucketClosePack({"a", "b"}, sink, ports);
+
+  ports[0]->onValue(StreamValue{"S", 1.0});          // stamp 0
+  ports[1]->onValue(StreamValue{"S", 2.0, 1000});    // bucketed completes it
+  ports[1]->onValue(StreamValue{"S", 3.0, 2000});
+  EXPECT_TRUE(sink->received.empty())
+      << "a field with no bucket basis can never share a bucket";
+}

@@ -29,7 +29,27 @@ namespace krn {
 // The policy applies to EVERY `Pack` the request builds (nested ones and those
 // inside `Let` bindings or `GroupSplit` children included). A request that
 // declares onBucketClose and contains no `Pack` is refused at build time,
-// naming `emit`, rather than silently behaving as onUpdate.
+// naming `emit`, rather than silently behaving as onUpdate. That check is
+// structural (it runs before any node or timer exists), so a Pack that is
+// declared but never built — in an unreferenced `Let` binding, or a
+// `GroupSplit` child no key ever reaches — satisfies it.
+//
+// WHAT "ONE BUCKET" MEANS, AND ITS LIMITS. A Pack compares the
+// `bucketStartMs` stamps of its DIRECT inputs; it cannot see which ticks went
+// into each one. So:
+//   * Feed every field from ONE shared window (a `Let`-bound TumblingWindow
+//     behind `Ref`s, as in the OHLC example). Each window divides ticks by its
+//     own timer, so a Pack whose fields each own a TumblingWindow can get the
+//     same stamp on two different tick sets — a tick near a boundary lands in
+//     bucket N for one field and N+1 for another — and emit a torn record
+//     (measured on ENC-1720's review: 71 of 201 at a 20 ms period).
+//   * Fields from windows of different periods rarely share a stamp; such a
+//     Pack emits almost nothing. A field with no stamp at all (0) never
+//     completes a bucket; that case is logged once per Pack.
+//   * Timer output is posted to the pool, not the request strand. If bucket
+//     N+1's flush overtakes N's (very short periods on a loaded pool), N+1 is
+//     emitted and N's late fields are then dropped as stale: never torn, but
+//     that bucket is missing.
 enum class EmitPolicy {
   OnUpdate,
   OnBucketClose,
