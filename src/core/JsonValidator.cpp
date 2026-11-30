@@ -25,6 +25,9 @@ void JsonValidator::validateRequest(const rapidjson::Document& doc) {
     throw std::runtime_error("field 'id' exceeds maximum length");
   }
 
+  // ENC-1715: optional opaque `name` / `kind` labels (D9, D11).
+  (void)parseStreamLabels(doc);
+
   if (!doc.HasMember("tree") || !doc["tree"].IsObject()) {
     throw std::runtime_error("Request missing 'tree' object");
   }
