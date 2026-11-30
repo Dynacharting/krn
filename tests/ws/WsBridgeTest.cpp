@@ -135,3 +135,21 @@ TEST(WsBridgeTest, MultipleConnectionsIndependent) {
     EXPECT_NE(cap1.last().find("error"), std::string::npos);
     EXPECT_NE(cap2.last().find("canceled"), std::string::npos);
 }
+
+// ENC-1715 (D9, D11): a malformed optional `name` / `kind` label is rejected
+// before the build, with a message naming the field.
+TEST(WsBridgeTest, SubscribeRejectsBadLabelsNamingTheField) {
+    auto bridge = makeBridge();
+    Capture cap;
+    bridge->onOpen("c1", cap.makeSend());
+
+    bridge->onMessage("c1",
+        R"({"type":"subscribe","requests":[{"id":"1","streamKey":"X","field":"f","name":5}]})");
+    ASSERT_EQ(cap.size(), 1u);
+    EXPECT_NE(cap.last().find("field 'name'"), std::string::npos) << cap.last();
+
+    bridge->onMessage("c1",
+        R"({"type":"subscribe","requests":[{"id":"1","streamKey":"X","field":"f","kind":""}]})");
+    ASSERT_EQ(cap.size(), 2u);
+    EXPECT_NE(cap.last().find("field 'kind'"), std::string::npos) << cap.last();
+}
