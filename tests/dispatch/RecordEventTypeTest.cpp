@@ -8,9 +8,10 @@
 // no way to reach its own computer. The three-argument `onRecord` carries the
 // type exactly as `Event::type` does on the JSON path.
 //
-// Each test is self-controlling: a computer registered for the OTHER type is
-// attached to the same Dispatcher and must see nothing, so "my computer ran"
-// cannot be satisfied by a path that simply runs every computer.
+// Each routing test is self-controlling: a computer for the OTHER type is live
+// on the same Dispatcher (shown to run on its own type's record) and must not
+// see this type's records, so "my computer ran" cannot be satisfied by a path
+// that simply runs every computer.
 //
 // THIS FILE WRITES THE PROCESS-GLOBAL EventComputerRegistry, so every type
 // name it registers comes from `uniqueType()` (ENC-1102): `--gtest_repeat`
@@ -129,6 +130,13 @@ TEST(RecordEventTypeTest, ATypedRecordReachesTheRegistryComputerForItsType) {
   });
 
   Rig rig;
+  // Instantiate the OTHER type's computer first: the Dispatcher builds a
+  // type's computers lazily, on that type's first event, so without this the
+  // `other` Probe would not exist and "it saw nothing" could not fail.
+  rig.disp.onRecord(rig.id, other, OneField(1.0));
+  rig.pool.drain();
+  ASSERT_EQ(seenOther.size(), 1u) << "control: the other type's computer never ran";
+
   rig.disp.onRecord(rig.id, mine, OneField(512.5));
   rig.disp.onRecord(rig.id, mine, OneField(513.0));
   rig.pool.drain();
@@ -137,7 +145,7 @@ TEST(RecordEventTypeTest, ATypedRecordReachesTheRegistryComputerForItsType) {
   EXPECT_EQ(seenMine.symbols[0], kTicker);
   EXPECT_EQ(seenMine.values[0], 512.5);
   EXPECT_EQ(seenMine.values[1], 513.0);
-  EXPECT_EQ(seenOther.size(), 0u) << "a record reached a computer of another type";
+  EXPECT_EQ(seenOther.size(), 1u) << "a record reached a computer of another type";
 }
 
 // The same through `addComputer`, plus the control that pins what the
