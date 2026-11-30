@@ -773,6 +773,89 @@ TEST(ClientSessionTest, UnbucketedSubscriptionEmitsNoBucketStartMs) {
   stream.close(ws::close_code::normal, ec);
 }
 
+// ENC-1700 / SPEC specs/2026-11-30-manifest-view-plan D2, D11 — the bar
+// itself on the wire. TumblingWindow -> VectorReducer x4 -> Pack{o,h,l,c}: one
+// window (a `Let` binding) feeds four reducers, and the Pack is the terminal.
+// The client must receive ONE `update` frame whose `value` is the JSON object
+// {o,h,l,c} in that order and whose `bucketStartMs` is the bucket's exact,
+// grid-aligned epoch. Only one bucket is driven, so `Pack` completes exactly
+// once and the first frame IS the bar (RecordTerminalTest covers the
+// multi-bucket emission sequence).
+TEST(ClientSessionTest, OhlcPackTerminalPutsTheBarAndItsEpochOnTheWire) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  constexpr std::int64_t kPeriodMs = 200;
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  const std::string req =
+    R"({"type":"subscribe","requests":[{"id":"bars","streamKey":"OHLC","field":"px",)"
+    R"("node":{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":200}},)"
+    R"("body":{"type":"Pack","fields":{)"
+    R"("o":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"first"}]},)"
+    R"("h":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("l":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"min"}]},)"
+    R"("c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}}]})";
+  stream.write(asio::buffer(req));
+  ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
+      << "the OHLC Pack request must subscribe (ENC-1700)";
+
+  // Land all four prices early in ONE bucket of the wall-clock grid.
+  std::int64_t bucket = 0;
+  for (;;) {
+    const std::int64_t now = nowEpochMs();
+    if (now % kPeriodMs < kPeriodMs / 4) { bucket = now - now % kPeriodMs; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kPeriodMs - now % kPeriodMs + 1));
+  }
+  for (double px : {5.0, 9.0, 2.0, 7.0}) {
+    auto ev = std::make_shared<rapidjson::Document>();
+    ev->SetObject();
+    ev->AddMember("px", px, ev->GetAllocator());
+    krn::Event tick;
+    tick.type    = "tick";
+    tick.symbol  = "OHLC";
+    tick.payload = std::move(ev);
+    srv.dispatcher->onTick(tick);
+  }
+  ASSERT_LT(nowEpochMs(), bucket + kPeriodMs)
+      << "the ticks straddled a bucket boundary — the box is too loaded for a "
+         "200 ms grid; nothing here measured the bar";
+
+  const std::string payload = readUntilType(stream, "update", std::chrono::seconds(3));
+  ASSERT_FALSE(payload.empty()) << "no 'update' frame carried the bar";
+
+  rapidjson::Document upd;
+  upd.Parse(payload.c_str());
+  ASSERT_FALSE(upd.HasParseError()) << payload;
+
+  ASSERT_TRUE(upd.HasMember("bucketStartMs") && upd["bucketStartMs"].IsInt64())
+      << "the bar must carry its bucket epoch as an exact integer: " << payload;
+  EXPECT_EQ(upd["bucketStartMs"].GetInt64(), bucket)
+      << "the bar must be stamped with the bucket its prices landed in: " << payload;
+
+  ASSERT_TRUE(upd.HasMember("value") && upd["value"].IsObject())
+      << "the bar must arrive as a JSON object: " << payload;
+  const auto& v = upd["value"];
+  ASSERT_EQ(v.MemberCount(), 4u) << payload;
+  const char*  names[]  = {"o", "h", "l", "c"};
+  const double values[] = {5.0, 9.0, 2.0, 7.0};
+  auto m = v.MemberBegin();
+  for (int i = 0; i < 4; ++i, ++m) {
+    EXPECT_STREQ(m->name.GetString(), names[i]) << "field order: " << payload;
+    ASSERT_TRUE(m->value.IsNumber()) << payload;
+    EXPECT_DOUBLE_EQ(m->value.GetDouble(), values[i]) << names[i] << ": " << payload;
+  }
+  ASSERT_TRUE(upd.HasMember("requestId") && upd["requestId"].IsString()) << payload;
+  EXPECT_STREQ(upd["requestId"].GetString(), "bars");
+  EXPECT_STREQ(upd["streamKey"].GetString(), "OHLC");
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
 // ---------------------------------------------------------------------------
 // ENC-1396: a rejection must name the request it belongs to.
 //
