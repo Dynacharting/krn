@@ -76,13 +76,17 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     // its emission is exactly the pre-ENC-1720 combineLatest.
     if (emit_ == EmitPolicy::OnBucketClose) {
       const std::int64_t bucket = sv.bucketStartMs;
-      if (bucket == 0) {
-        // No bucket basis: there is no bucket to close. Say so once rather
-        // than emitting nothing in silence.
+      bool unbucketed = (bucket == 0);
+      for (std::size_t i = 0; i < names_.size() && !unbucketed; ++i)
+        unbucketed = (st.stamp[i] == 0);
+      if (unbucketed) {
+        // Some field has no bucket basis — the arriving value or one already
+        // held: such a set can never share a bucket. Say so once rather than
+        // emitting nothing in silence.
         if (!warnedUnbucketed_.exchange(true, std::memory_order_relaxed))
           krn::util::logger().log(krn::util::LogLevel::Warn,
-            "Pack: emit onBucketClose but a complete input set carries no "
-            "bucketStartMs; nothing is emitted (feed the Pack from a bucketed "
+            "Pack: emit onBucketClose but a field of a complete input set "
+            "carries no bucketStartMs; nothing is emitted (feed every field from a bucketed "
             "source such as TumblingWindow or BucketTime)",
             {{"symbol", sv.symbol}});
         return;
