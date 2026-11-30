@@ -306,27 +306,17 @@ TEST(ClientSessionTest, SubscribeRejectsObListenerField) {
   stream.close(ws::close_code::normal, ec);
 }
 
-// ENC-1293 / SPEC specs/2026-09-20-krn-join-correctness D7: a request whose
-// terminal would receive a `Record` must round-trip as an `error` frame whose
-// `where` is "build", naming the reduction to apply.
-//
-// This is the acceptance criterion's frame half, proved over a real socket
-// rather than inferred from a thrown exception. The frame shape PRE-EXISTS —
-// `ClientSession::sendError` has written {"type","where","message"} since
-// ENC-48, and the "build" catch around `tree::buildForRequest` is the same one
-// the ENC-101 `ob.*` reject above rides. ENC-1293 adds no new frame type and no
-// new error path; it adds a throw that reaches the existing one.
-//
-// TEMPORARY: ENC-1295 (embassy) teaches the data path to consume a Record and
-// lifts the restriction. Delete this test with it.
-TEST(ClientSessionTest, SubscribeRejectsRecordValuedTerminal) {
+// ENC-1700 / SPEC specs/2026-11-30-manifest-view-plan D11: a request whose
+// terminal receives a `Record` SUBSCRIBES, and the Record reaches the client as
+// a JSON object on the ordinary `update` frame. (ENC-1293 used to refuse this
+// shape with a `where:"build"` error; krn is now consumer-agnostic and guards
+// nothing on a consumer's behalf.) Proved over a real socket, because the
+// serialiser that matters is ClientSession's `sendFn`, not a node.
+TEST(ClientSessionTest, SubscribeEmitsRecordValuedTerminalOnTheWire) {
   ServerHarness srv;
   asio::io_context clientIoc;
   auto stream = connect(clientIoc, srv.port());
 
-  // Pack -> Responder: the terminal receives a krn::Record, which GMA
-  // serializes as a JSON object and embassy's scalar-only asFloat32 drops with
-  // no log, no metric and no error.
   std::string req =
     R"({"type":"subscribe","requests":[{"key":1,"streamKey":"AAPL","field":"lastPrice",)"
     R"("pipeline":[{"type":"Pack","fields":{)"
@@ -334,27 +324,46 @@ TEST(ClientSessionTest, SubscribeRejectsRecordValuedTerminal) {
     R"("bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]}]})";
   stream.write(asio::buffer(req));
 
-  auto frame = readFrameBounded(stream, std::chrono::seconds(2));
-  ASSERT_FALSE(frame.empty()) << "expected an error frame; got nothing";
-  auto err = expectErrorFrame(frame);
-  EXPECT_EQ(err.where, "build")
-      << "the ENC-1293 reject is thrown from buildForRequest and caught by the "
-         "'build' catch in ClientSession; got where=" << err.where;
-  EXPECT_NE(err.message.find("Record"), std::string::npos)
-      << "message must say what was wrong with the value; got: " << err.message;
-  EXPECT_NE(err.message.find("Pack -> Field"), std::string::npos)
-      << "message must name the reduction to apply; got: " << err.message;
-  EXPECT_NE(err.message.find("ENC-1295"), std::string::npos)
-      << "message must name the ticket that lifts the restriction; got: "
-      << err.message;
+  ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
+      << "a Pack-terminated request must subscribe (ENC-1700)";
+
+  auto ev = std::make_shared<rapidjson::Document>();
+  ev->SetObject();
+  ev->AddMember("bid", 1000.0, ev->GetAllocator());
+  ev->AddMember("ask", 1000.5, ev->GetAllocator());
+  krn::Event tick;
+  tick.type    = "tick";
+  tick.symbol  = "AAPL";
+  tick.payload = std::move(ev);
+  srv.dispatcher->onTick(tick);
+
+  const std::string payload = readUntilType(stream, "update", std::chrono::seconds(2));
+  ASSERT_FALSE(payload.empty()) << "no 'update' frame for the Record";
+
+  rapidjson::Document upd;
+  upd.Parse(payload.c_str());
+  ASSERT_FALSE(upd.HasParseError()) << payload;
+  ASSERT_TRUE(upd.HasMember("value")) << payload;
+  const auto& v = upd["value"];
+  ASSERT_TRUE(v.IsObject()) << "a Record must serialise as a JSON object: " << payload;
+  ASSERT_EQ(v.MemberCount(), 2u) << payload;
+  auto m = v.MemberBegin();
+  EXPECT_STREQ(m->name.GetString(), "ask") << "declared field order is kept: " << payload;
+  EXPECT_DOUBLE_EQ(m->value.GetDouble(), 1000.5) << payload;
+  ++m;
+  EXPECT_STREQ(m->name.GetString(), "bid") << payload;
+  EXPECT_DOUBLE_EQ(m->value.GetDouble(), 1000.0) << payload;
+  ASSERT_TRUE(upd.HasMember("key") && upd["key"].IsInt()) << payload;
+  EXPECT_EQ(upd["key"].GetInt(), 1);
+  EXPECT_FALSE(upd.HasMember("bucketStartMs"))
+      << "an un-bucketed Record declares no bucket basis: " << payload;
 
   beast::error_code ec;
   stream.close(ws::close_code::normal, ec);
 }
 
-// The accept direction over the same socket: `Pack -> Field -> Responder` must
-// still subscribe successfully. Without this, the test above would be equally
-// satisfied by refusing every request containing a Pack.
+// The scalar reduction over the same socket: `Pack -> Field -> Responder`
+// subscribes too. Kept from ENC-1293 as the control for the test above.
 TEST(ClientSessionTest, SubscribeAcceptsPackFieldResponder) {
   ServerHarness srv;
   asio::io_context clientIoc;
@@ -370,8 +379,7 @@ TEST(ClientSessionTest, SubscribeAcceptsPackFieldResponder) {
 
   auto frame = readUntilType(stream, "subscribed", std::chrono::seconds(2));
   ASSERT_FALSE(frame.empty())
-      << "Pack -> Field -> Responder must still subscribe; the restriction is "
-         "on Record-valued TERMINALS, not on Pack";
+      << "Pack -> Field -> Responder must subscribe";
 
   beast::error_code ec;
   stream.close(ws::close_code::normal, ec);
@@ -766,6 +774,89 @@ TEST(ClientSessionTest, UnbucketedSubscriptionEmitsNoBucketStartMs) {
   stream.close(ws::close_code::normal, ec);
 }
 
+// ENC-1700 / SPEC specs/2026-11-30-manifest-view-plan D2, D11 — the bar
+// itself on the wire. TumblingWindow -> VectorReducer x4 -> Pack{o,h,l,c}: one
+// window (a `Let` binding) feeds four reducers, and the Pack is the terminal.
+// The client must receive ONE `update` frame whose `value` is the JSON object
+// {o,h,l,c} in that order and whose `bucketStartMs` is the bucket's exact,
+// grid-aligned epoch. Only one bucket is driven, so `Pack` completes exactly
+// once and the first frame IS the bar (RecordTerminalTest covers the
+// multi-bucket emission sequence).
+TEST(ClientSessionTest, OhlcPackTerminalPutsTheBarAndItsEpochOnTheWire) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  constexpr std::int64_t kPeriodMs = 200;
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  const std::string req =
+    R"({"type":"subscribe","requests":[{"id":"bars","streamKey":"OHLC","field":"px",)"
+    R"("node":{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":200}},)"
+    R"("body":{"type":"Pack","fields":{)"
+    R"("o":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"first"}]},)"
+    R"("h":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("l":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"min"}]},)"
+    R"("c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}}]})";
+  stream.write(asio::buffer(req));
+  ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
+      << "the OHLC Pack request must subscribe (ENC-1700)";
+
+  // Land all four prices early in ONE bucket of the wall-clock grid.
+  std::int64_t bucket = 0;
+  for (;;) {
+    const std::int64_t now = nowEpochMs();
+    if (now % kPeriodMs < kPeriodMs / 4) { bucket = now - now % kPeriodMs; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kPeriodMs - now % kPeriodMs + 1));
+  }
+  for (double px : {5.0, 9.0, 2.0, 7.0}) {
+    auto ev = std::make_shared<rapidjson::Document>();
+    ev->SetObject();
+    ev->AddMember("px", px, ev->GetAllocator());
+    krn::Event tick;
+    tick.type    = "tick";
+    tick.symbol  = "OHLC";
+    tick.payload = std::move(ev);
+    srv.dispatcher->onTick(tick);
+  }
+  ASSERT_LT(nowEpochMs(), bucket + kPeriodMs)
+      << "the ticks straddled a bucket boundary — the box is too loaded for a "
+         "200 ms grid; nothing here measured the bar";
+
+  const std::string payload = readUntilType(stream, "update", std::chrono::seconds(3));
+  ASSERT_FALSE(payload.empty()) << "no 'update' frame carried the bar";
+
+  rapidjson::Document upd;
+  upd.Parse(payload.c_str());
+  ASSERT_FALSE(upd.HasParseError()) << payload;
+
+  ASSERT_TRUE(upd.HasMember("bucketStartMs") && upd["bucketStartMs"].IsInt64())
+      << "the bar must carry its bucket epoch as an exact integer: " << payload;
+  EXPECT_EQ(upd["bucketStartMs"].GetInt64(), bucket)
+      << "the bar must be stamped with the bucket its prices landed in: " << payload;
+
+  ASSERT_TRUE(upd.HasMember("value") && upd["value"].IsObject())
+      << "the bar must arrive as a JSON object: " << payload;
+  const auto& v = upd["value"];
+  ASSERT_EQ(v.MemberCount(), 4u) << payload;
+  const char*  names[]  = {"o", "h", "l", "c"};
+  const double values[] = {5.0, 9.0, 2.0, 7.0};
+  auto m = v.MemberBegin();
+  for (int i = 0; i < 4; ++i, ++m) {
+    EXPECT_STREQ(m->name.GetString(), names[i]) << "field order: " << payload;
+    ASSERT_TRUE(m->value.IsNumber()) << payload;
+    EXPECT_DOUBLE_EQ(m->value.GetDouble(), values[i]) << names[i] << ": " << payload;
+  }
+  ASSERT_TRUE(upd.HasMember("requestId") && upd["requestId"].IsString()) << payload;
+  EXPECT_STREQ(upd["requestId"].GetString(), "bars");
+  EXPECT_STREQ(upd["streamKey"].GetString(), "OHLC");
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
 // ---------------------------------------------------------------------------
 // ENC-1396: a rejection must name the request it belongs to.
 //
@@ -777,8 +868,9 @@ TEST(ClientSessionTest, UnbucketedSubscriptionEmitsNoBucketStartMs) {
 // `subscribed` ack never arrived.
 //
 // The batch below is the case that matters: two requests, one good and one that
-// throws out of `buildForRequest` (a `Pack`-valued terminal, the ENC-1293 reject
-// reused from SubscribeRejectsRecordValuedTerminal above). The error frame must
+// throws out of `buildForRequest` (a fan-in placed as a pipeline stage under a
+// `node`, the ENC-1336 refusal; this used ENC-1293's Record-terminal reject
+// until ENC-1700 removed it). The error frame must
 // name key 7, and the surviving request must still be acked — a fix that refused
 // the whole batch would pass a weaker assertion.
 // ---------------------------------------------------------------------------
@@ -787,14 +879,15 @@ TEST(ClientSessionTest, BuildErrorInABatchNamesTheFailingRequest) {
   asio::io_context clientIoc;
   auto stream = connect(clientIoc, srv.port());
 
-  // key 6 is well-formed; key 7's Pack-valued terminal throws in buildForRequest.
+  // key 6 is well-formed; key 7's misplaced fan-in throws in buildForRequest.
   std::string req =
     R"({"type":"subscribe","requests":[)"
     R"({"key":6,"streamKey":"AAPL","field":"lastPrice"},)"
     R"({"key":7,"streamKey":"AAPL","field":"lastPrice",)"
-    R"("pipeline":[{"type":"Pack","fields":{)"
-    R"("ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},)"
-    R"("bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]}]})";
+    R"("node":{"type":"Worker","fn":"last"},)"
+    R"("pipeline":[{"type":"Aggregate","arity":2,"inputs":[)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"ask"},)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"bid"}]}]}]})";
   stream.write(asio::buffer(req));
 
   // Collect both the error and the ack, in whichever order they arrive.
@@ -818,7 +911,7 @@ TEST(ClientSessionTest, BuildErrorInABatchNamesTheFailingRequest) {
     }
   }
 
-  ASSERT_TRUE(sawError) << "expected an error frame for the Pack-terminal request";
+  ASSERT_TRUE(sawError) << "expected an error frame for the misplaced fan-in request";
   EXPECT_EQ(err.where, "build")
       << "the reject is thrown from buildForRequest and caught by the 'build' "
          "catch; got where=" << err.where;
@@ -852,12 +945,15 @@ TEST(ClientSessionTest, BuildErrorOnStringIdRequestNamesRequestId) {
   asio::io_context clientIoc;
   auto stream = connect(clientIoc, srv.port());
 
+  // A misplaced fan-in (ENC-1336) is the build error; this used ENC-1293's
+  // Record-terminal reject until ENC-1700 removed it.
   std::string req =
     R"({"type":"subscribe","requests":[)"
     R"({"id":"r-AAPL-packed","streamKey":"AAPL","field":"lastPrice",)"
-    R"("pipeline":[{"type":"Pack","fields":{)"
-    R"("ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},)"
-    R"("bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]}]})";
+    R"("node":{"type":"Worker","fn":"last"},)"
+    R"("pipeline":[{"type":"Aggregate","arity":2,"inputs":[)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"ask"},)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"bid"}]}]}]})";
   stream.write(asio::buffer(req));
 
   auto frame = readFrameBounded(stream, std::chrono::seconds(2));

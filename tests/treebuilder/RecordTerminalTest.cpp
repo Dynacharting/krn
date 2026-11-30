@@ -1,48 +1,38 @@
-// ENC-1293 — a Record-valued terminal is a BUILD-TIME error.
-// SPEC specs/2026-09-20-krn-join-correctness D7, §3.
+// ENC-1700 — a Record-valued terminal BUILDS AND EMITS.
+// SPEC specs/2026-11-30-manifest-view-plan/SPEC.md D2, D11.
 //
 // ─────────────────────────────────────────────────────────────────────────────
-// THE DEFECT THIS CLOSES IS SILENT, AND IT SPANS TWO REPOS.
+// WHAT CHANGED. ENC-1293 (SPEC specs/2026-09-20-krn-join-correctness D7) made a
+// Record-valued terminal a build-time error, because embassy's inbound path was
+// scalar-only and dropped a JSON object in silence. This file used to prove
+// that rejection. ENC-1700 removed it, and this file now proves the opposite:
+// a request whose terminal receives a `krn::Record` builds, and the Record
+// reaches the terminal intact.
 //
-// `Pack` emits a `krn::Record`. `util::writeArgTypeJson`
-// (include/krn/util/JsonUtil.hpp) serializes a Record as a JSON **object** onto
-// the live update frame written by `src/server/ClientSession.cpp`'s `sendFn`
-// — which is the production outbound path (`src/ws/WSResponder.cpp` is dead
-// code: `WSResponder` is constructed only by `src/ws/WsBridge.cpp`, and
-// `WsBridge` is constructed only in `tests/ws/WsBridgeTest.cpp`).
+// WHY. D11: krn is consumer-agnostic. It does not care who asks and expects
+// nothing; it computes what is requested. Whether a consumer can draw a record
+// is the consumer's concern, so krn carries no guard for it. D2: a bar is a krn
+// product, and a `Pack` record IS the bar, so it has to get out of krn.
 //
-// embassy then drops it on the floor without a sound. `asFloat32`
-// (embassy/internal/gma/types.go) decodes `number | string | boolean` and
-// returns false for a JSON object; its caller in `internal/gma/client.go` is
-// literally `v, ok := asFloat32(p.Value); if !ok { return }` — no log, no
-// metric, no error — and the whole downstream contract is
-// `ValueHandler func(value float32)`. The user sees an empty chart and there is
-// no diagnostic anywhere, in either repo.
-//
-// So this file's job is to prove the failure is now LOUD and SINGLE-REPO.
+// NOT JUST OHLC. The bar is the worked example, not the feature. The feature is
+// "any `Pack` may terminate a request": a joined quote, a nested record, a
+// record behind a pass-through `Filter`, a record per bucket. The generic shapes
+// come first below, then the bucketed bar.
 //
 // ─────────────────────────────────────────────────────────────────────────────
-// TEMPORARY. ENC-1295 (embassy) teaches the data path to consume a Record, and
-// lifts this restriction. When it lands, delete this file together with the
-// `shapeInto` / `recordTerminalMessage` block in `src/core/TreeBuilder.cpp` and
-// its call site in `buildForRequest`.
+// BOTH DIRECTIONS ARE STILL ASSERTED, because a test that can only pass gates
+// nothing (ENC-1289):
 //
-// ─────────────────────────────────────────────────────────────────────────────
-// BOTH DIRECTIONS ARE ASSERTED, because a check that can only fail gates
-// nothing (the lesson ENC-1289 spent a ticket on — `chain.head != nullptr`
-// inside a try/catch was a build smoke test wearing a correctness test's name):
+//   EMIT     — each Record-terminated shape builds AND the terminal receives the
+//              exact Record, field names and order included. Build success alone
+//              is not accepted as proof.
+//   CONTROL  — the scalar reductions (`Pack -> Field`, `Pack -> Expr`) still
+//              deliver a scalar and no Record, so "the terminal saw a Record" is
+//              a property of the request, not of the harness.
+//   NEUTRAL  — all 272 checked-in corpus requests still build.
 //
-//   REJECT   — a Record-valued terminal throws, with the specific message that
-//              names the reduction to apply. The full WS round-trip proving the
-//              resulting `{"type":"error","where":"build",...}` frame reaches
-//              the client lives in `tests/ws/ClientSessionTest.cpp`
-//              (`SubscribeRejectsRecordValuedTerminal`), next to the harness.
-//   ACCEPT   — `Pack -> Field -> Responder` still builds AND still emits, with
-//              the emitted values pinned exactly. Build success alone is not
-//              accepted as proof here.
-//   NEUTRAL  — all 272 checked-in corpus requests still build. If this ever
-//              starts refusing one, that entry's chart is silently empty today
-//              and the number belongs in the SPEC.
+// The wire half (the Record serialised as a JSON object on the `update` frame,
+// with `bucketStartMs`) is `ClientSessionTest.SubscribeEmitsRecordValuedTerminalOnTheWire`.
 
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"
@@ -58,11 +48,16 @@
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
 
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -71,36 +66,106 @@ namespace {
 
 using namespace krn;
 
+// One emitted value, as the terminal saw it.
+struct Seen {
+  std::string  symbol;
+  ArgType      value;
+  std::int64_t bucketStartMs{0};
+};
+
 // ─── Recording terminal ──────────────────────────────────────────────────────
-// Records the *shape* as well as the value, so "it emitted something" can never
-// be mistaken for "it emitted a number".
+// Records the whole StreamValue — value, symbol and bucket stamp — so "it
+// emitted something" can never be mistaken for "it emitted the right record".
 class Sink final : public INode {
 public:
   void onValue(const StreamValue& sv) override {
     std::lock_guard<std::mutex> lk(mx_);
-    if (const double* d = std::get_if<double>(&sv.value)) doubles_.push_back(*d);
-    else if (std::get_if<Record>(&sv.value))              ++records_;
-    else                                                  ++other_;
+    seen_.push_back(Seen{sv.symbol, sv.value, sv.bucketStartMs});
   }
   void shutdown() noexcept override {}
 
-  std::vector<double> doubles() const {
-    std::lock_guard<std::mutex> lk(mx_); return doubles_;
+  std::vector<Seen> seen() const { std::lock_guard<std::mutex> lk(mx_); return seen_; }
+
+  std::vector<Record> records() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    std::vector<Record> out;
+    for (const auto& s : seen_)
+      if (const Record* r = std::get_if<Record>(&s.value)) out.push_back(*r);
+    return out;
   }
-  std::size_t records() const { std::lock_guard<std::mutex> lk(mx_); return records_; }
-  std::size_t other()   const { std::lock_guard<std::mutex> lk(mx_); return other_;   }
+  std::vector<double> doubles() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    std::vector<double> out;
+    for (const auto& s : seen_)
+      if (const double* d = std::get_if<double>(&s.value)) out.push_back(*d);
+    return out;
+  }
 
 private:
-  mutable std::mutex  mx_;
-  std::vector<double> doubles_;
-  std::size_t         records_{0};
-  std::size_t         other_{0};
+  mutable std::mutex mx_;
+  std::vector<Seen>  seen_;
 };
+
+// "{ask=1000.02, bid=1000}" — for failure messages; nested records recurse.
+std::string render(const ArgType& v);
+std::string render(const Record& r) {
+  std::ostringstream os;
+  os << "{";
+  for (std::size_t i = 0; i < r.fields.size(); ++i)
+    os << (i ? ", " : "") << r.fields[i].name << "=" << render(r.fields[i].value.value);
+  os << "}";
+  return os.str();
+}
+std::string render(const ArgType& v) {
+  if (const double* d = std::get_if<double>(&v)) {
+    std::ostringstream os; os << *d; return os.str();
+  }
+  if (const Record* r = std::get_if<Record>(&v)) return render(*r);
+  return "<non-double scalar/vector>";
+}
+
+// Assert `r` is exactly `expected`: same field names, same ORDER (the order is
+// the declared `fields` order and is what the wire serialises), same values.
+void expectRecord(const Record& r,
+                  std::initializer_list<std::pair<const char*, double>> expected,
+                  const std::string& what) {
+  ASSERT_EQ(r.fields.size(), expected.size()) << what << ": " << render(r);
+  std::size_t i = 0;
+  for (const auto& [name, value] : expected) {
+    EXPECT_EQ(r.fields[i].name, name) << what << " field " << i << ": " << render(r);
+    const double* d = std::get_if<double>(&r.fields[i].value.value);
+    ASSERT_NE(d, nullptr) << what << " field '" << name << "' is not a double: "
+                          << render(r);
+    EXPECT_DOUBLE_EQ(*d, value) << what << " field '" << name << "': " << render(r);
+    ++i;
+  }
+}
+
+std::int64_t nowEpochMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// Block until the wall clock is in the first `slackMs` of a `periodMs` bucket
+// that starts AFTER `notBeforeMs`, and return that bucket's start.
+// TumblingWindow aligns to the wall-clock grid (BucketTime::nextAlignedAfter),
+// so this is how a test puts a burst of ticks into ONE known bucket without a
+// race.
+std::int64_t waitForBucketStart(std::int64_t periodMs, std::int64_t slackMs,
+                                std::int64_t notBeforeMs = 0) {
+  for (;;) {
+    const std::int64_t now   = nowEpochMs();
+    const std::int64_t into  = now % periodMs;
+    const std::int64_t start = now - into;
+    if (into < slackMs && start >= notBeforeMs) return start;
+    std::this_thread::sleep_for(std::chrono::milliseconds(periodMs - into + 1));
+  }
+}
 
 // ─── Fixture ────────────────────────────────────────────────────────────────
 // One worker thread: nothing here is a race test, and a single FIFO worker
-// makes `Dispatcher::onTick`'s notification order deterministic (the inner
-// listener container is a std::map, so "ask" precedes "bid").
+// makes delivery order deterministic.
 class RecordTerminal : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -120,21 +185,24 @@ protected:
     gThreadPool = prevPool_;
   }
 
-  // Build `json` as a request. Returns the thrown message, or "" on success.
-  // Always tears the chain down so no Listener/Interval thread outlives it.
-  std::string buildAndReport(const char* json) {
+  // Build `json`; fail the test if it throws. The caller owns teardown.
+  tree::BuiltChain build(const char* json, std::shared_ptr<Sink> sink) {
     rapidjson::Document d;
     d.Parse(json);
     EXPECT_FALSE(d.HasParseError()) << "test JSON is malformed: " << json;
-    auto sink = std::make_shared<Sink>();
+    tree::BuiltChain chain;
     try {
-      auto chain = tree::buildForRequest(d, deps_, sink);
-      for (auto& n : chain.keepAlive) if (n) n->shutdown();
-      if (chain.head) chain.head->shutdown();
-      return "";
+      chain = tree::buildForRequest(d, deps_, std::move(sink));
     } catch (const std::exception& ex) {
-      return ex.what();
+      ADD_FAILURE() << "a Record-valued terminal must BUILD (ENC-1700, SPEC "
+                       "D11: krn is consumer-agnostic); it threw: " << ex.what();
     }
+    return chain;
+  }
+
+  static void teardown(tree::BuiltChain& chain) {
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
   }
 
   void tick(const char* symbol,
@@ -150,215 +218,305 @@ protected:
     dispatcher_->onTick(ev);
   }
 
-  AtomicStore                   store_;
+  AtomicStore                     store_;
   std::shared_ptr<rt::ThreadPool> pool_;
   std::shared_ptr<rt::ThreadPool> prevPool_;
-  std::unique_ptr<Dispatcher>   dispatcher_;
-  tree::Deps                    deps_;
+  std::unique_ptr<Dispatcher>     dispatcher_;
+  tree::Deps                      deps_;
 };
 
-// Every rejection must carry the reduction to apply and say it is temporary —
-// an error the reader cannot act on is barely better than the silent drop.
-void expectCanonicalRejection(const std::string& msg, const char* what) {
-  ASSERT_FALSE(msg.empty()) << what << " built successfully; it must not";
-  EXPECT_NE(msg.find("Record"), std::string::npos)      << what << ": " << msg;
-  EXPECT_NE(msg.find("Pack -> Field"), std::string::npos)
-      << what << " must name the Field reduction: " << msg;
-  EXPECT_NE(msg.find("Pack -> Expr"), std::string::npos)
-      << what << " must name the Expr reduction: " << msg;
-  EXPECT_NE(msg.find("TEMPORARY"), std::string::npos)
-      << what << " must say the restriction is temporary: " << msg;
-  EXPECT_NE(msg.find("ENC-1295"), std::string::npos)
-      << what << " must name the ticket that lifts it: " << msg;
-}
+// ═══ 1. THE GENERIC PATTERN — any Pack may terminate a request ═══════════════
+//
+// Each of these was REFUSED under ENC-1293. Each now builds and delivers the
+// exact Record. One tick carries both sides, so `Pack` completes exactly once
+// (on whichever field arrives last) and the terminal sees exactly one Record.
 
-// ═══ DIRECTION 1 — REJECT ════════════════════════════════════════════════════
-
-// The flagship case: the shape the join work makes attractive.
-TEST_F(RecordTerminal, PackAtTheTerminalIsRejected) {
-  const std::string msg = buildAndReport(R"({
+TEST_F(RecordTerminal, PackAtPipelineZeroEmitsTheRecord) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "pipeline":[{"type":"Pack","fields":{
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]
-  })");
-  expectCanonicalRejection(msg, "Pack -> Responder");
+  })", sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
+  pool_->drain();
+
+  const auto recs = sink->records();
+  EXPECT_TRUE(sink->doubles().empty()) << "the terminal must see the Record, not a scalar";
+  ASSERT_EQ(recs.size(), 1u) << "expected exactly one assembled Record";
+  expectRecord(recs[0], {{"ask", 1000.02}, {"bid", 1000.00}}, "Pack{ask,bid}");
+  EXPECT_EQ(sink->seen()[0].symbol, "AAPL");
+  EXPECT_EQ(sink->seen()[0].bucketStartMs, 0)
+      << "an un-bucketed Record declares no bucket basis";
+
+  teardown(chain);
 }
 
-// The same node reached through `node` rather than `pipeline`. With NO
-// pipeline the `node` subtree's output is what reaches the terminal, so it is
-// still analysed after ENC-1290 narrowed the check to the composed tail.
-// `ComposedChainTest.NodePackPipelineFieldIsAcceptedAndEmits` is the other
-// half: once a pipeline IS present, the node feeds the pipeline and not the
-// terminal, and `node:Pack` + `pipeline:[Field]` must be ACCEPTED.
-TEST_F(RecordTerminal, PackUnderNodeKeyIsRejected) {
-  const std::string msg = buildAndReport(R"({
+TEST_F(RecordTerminal, PackUnderNodeKeyEmitsTheRecord) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Pack","fields":{
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}
-  })");
-  expectCanonicalRejection(msg, "node:Pack -> Responder");
+  })", sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
+  pool_->drain();
+
+  const auto recs = sink->records();
+  ASSERT_EQ(recs.size(), 1u);
+  expectRecord(recs[0], {{"ask", 1000.02}, {"bid", 1000.00}}, "node:Pack{ask,bid}");
+
+  teardown(chain);
 }
 
-// `Filter` forwards its input unchanged, so it does not launder a Record.
-TEST_F(RecordTerminal, PackBehindAPassThroughFilterIsRejected) {
-  const std::string msg = buildAndReport(R"({
+// `Filter` forwards its input unchanged, so a Record passes through it and the
+// predicate reads the Record's own fields (Expr `ref`).
+TEST_F(RecordTerminal, PackBehindAPassThroughFilterEmitsOnlyPassingRecords) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "pipeline":[
       {"type":"Pack","fields":{
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
-      {"type":"Filter","when":{"op":"gt","args":[{"ref":"bid"},0]}}]
-  })");
-  expectCanonicalRejection(msg, "Pack -> Filter -> Responder");
+      {"type":"Filter","when":{"op":"gt","args":[{"ref":"bid"},1000.5]}}]
+  })", sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});   // bid fails the predicate
+  pool_->drain();
+  EXPECT_TRUE(sink->records().empty()) << "the Filter must still filter Records";
+
+  // Field-at-a-time arrival into a retained record: ask (bid still 1000.00,
+  // filtered), then bid=1001 (passes).
+  tick("AAPL", {{"bid", 1001.00}, {"ask", 1001.02}});
+  pool_->drain();
+
+  const auto recs = sink->records();
+  ASSERT_EQ(recs.size(), 1u) << "exactly one record clears the predicate";
+  expectRecord(recs[0], {{"ask", 1001.02}, {"bid", 1001.00}}, "Pack -> Filter");
+
+  teardown(chain);
 }
 
-// A `Tee` builds EVERY branch into the shared downstream, so one Record-valued
-// branch poisons the terminal even when its sibling is a clean scalar.
-TEST_F(RecordTerminal, TeeWithOneRecordBranchIsRejected) {
-  const std::string msg = buildAndReport(R"({
+// A Record whose field is itself a Record: the shape a richer stream (a bar
+// plus its volume profile, a quote plus its book summary) takes.
+TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
-    "pipeline":[{"type":"Tee","outputs":[
-      {"type":"Worker","fn":"last"},
-      {"type":"Pack","fields":{
-        "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
-        "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]}]
-  })");
-  expectCanonicalRejection(msg, "Tee{scalar, Pack} -> Responder");
+    "node":{"type":"Pack","fields":{
+        "quote":{"type":"Pack","fields":{
+          "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
+          "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
+        "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}}
+  })", sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"trade", 10.5}});
+  pool_->drain();
+
+  // The Dispatcher delivers a tick's fields in key order (ask, bid, trade), so
+  // the inner Pack completes on `bid` and the outer one on `trade`: exactly
+  // one outer record. (The field is not called `last`: that is also a builtin
+  // derived atomic the Dispatcher writes and notifies under its bare name
+  // (ENC-1008), so a Listener on it fires more than once per tick.)
+  const auto recs = sink->records();
+  {
+    std::string all;
+    for (const auto& x : recs) all += render(x) + " ";
+    ASSERT_EQ(recs.size(), 1u) << "the outer Pack must complete exactly once: " << all;
+  }
+  const Record& r = recs.back();
+  ASSERT_EQ(r.fields.size(), 2u) << render(r);
+  EXPECT_EQ(r.fields[0].name, "quote");
+  EXPECT_EQ(r.fields[1].name, "trade");
+  const Record* inner = std::get_if<Record>(&r.fields[0].value.value);
+  ASSERT_NE(inner, nullptr) << "field 'quote' must be a nested Record: " << render(r);
+  expectRecord(*inner, {{"ask", 11.0}, {"bid", 10.0}}, "inner quote");
+  const double* trade = std::get_if<double>(&r.fields[1].value.value);
+  ASSERT_NE(trade, nullptr) << render(r);
+  EXPECT_DOUBLE_EQ(*trade, 10.5);
+
+  teardown(chain);
 }
 
-// The reject must happen BEFORE anything is constructed: the Listener,
-// Interval and BucketTime builders call start() and spawn threads, so a reject
-// after the fact would leak live work for a request that is never served.
-// A Pack fed by an Interval-driven subtree is the cheap way to notice: if the
-// analysis ran after the build, this would leave a timer thread ticking.
-TEST_F(RecordTerminal, RejectionHappensBeforeAnyNodeIsConstructed) {
-  const std::string msg = buildAndReport(R"({
-    "key":1,"streamKey":"AAPL","field":"lastPrice",
-    "pipeline":[{"type":"Pack","fields":{
-        "a":{"type":"Interval","ms":10,
-             "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"bid"}},
-        "b":{"type":"Listener","streamKey":"AAPL","field":"ask"}}}]
-  })");
-  expectCanonicalRejection(msg, "Pack{Interval,...} -> Responder");
+// ═══ 2. THE WORKED EXAMPLE — a Pack-terminated OHLC bar per bucket ═══════════
+//
+// SPEC D2's shape: TumblingWindow -> VectorReducer x4 -> Pack{o,h,l,c}. ONE
+// window (a `Let` binding) feeds four reducers through `Ref`s, so all four see
+// the same bucket's vector under the same `bucketStartMs`; the Pack is the
+// terminal. The request's head Listener (AAPL, px) clocks the window, so `px`
+// ticks are the bar's raw prices.
+//
+// What is pinned, per bucket:
+//   * the LAST record stamped with that bucket is exactly {o:first, h:max,
+//     l:min, c:last} of the prices that landed in it, in that field order;
+//   * every record carries that bucket's grid-aligned epoch (`bucketStartMs`),
+//     which `Pack` takes from the field that completed it (ENC-1280).
+//
+// What is MEASURED and pinned as-is, not endorsed: `Pack` is combineLatest
+// (ENC-643) — once complete it emits on EVERY field arrival. In the first bucket
+// that is one record (the fourth reducer completes it). In every later bucket
+// it is four, and the first three mix the new bucket's leading fields with the
+// previous bucket's trailing ones while already carrying the new bucket's stamp.
+// The last record per bucket is the true bar. A consumer that keys on
+// `bucketStartMs` and keeps the last value per bucket draws correct bars; one
+// that appends every frame draws three torn bars per bucket. That is a Pack
+// semantics question, raised on ENC-1700 rather than changed here (changing
+// what a stored graph means is not this ticket's to decide). If Pack gains
+// bucket-aligned emission, `kRecordsPerLaterBucket` is the line that moves.
+constexpr const char* kOhlcRequest = R"({
+  "key":1,"streamKey":"AAPL","field":"px",
+  "node":{"type":"Let",
+    "bindings":{"w":{"type":"TumblingWindow","periodMs":200}},
+    "body":{"type":"Pack","fields":{
+      "o":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"first"}]},
+      "h":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},
+      "l":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"min"}]},
+      "c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}
+})";
+constexpr std::int64_t kOhlcPeriodMs          = 200;
+constexpr std::size_t  kRecordsPerLaterBucket = 4;
+
+TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(kOhlcRequest, sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
+  // pool pointer, so the chain must be torn down (timer joined) and the pool
+  // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
+  // load flake becomes a use-after-free instead of a readable failure.
+  struct ChainGuard {
+    tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
+    void now() { if (!done) { done = true; teardown(c); p.drain(); } }
+    ~ChainGuard() { now(); }
+  } guard{chain, *pool_};
+
+  // Bucket A: open 5, high 9, low 2, close 7.
+  const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
+  for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
+  pool_->drain();
+  ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketA)
+      << "bucket A's ticks straddled a boundary — the box is too loaded for a "
+         "200 ms grid; nothing here measured the bar";
+
+  // Bucket B, the next one: open 10, high 12, low 8, close 11.
+  const std::int64_t bucketB =
+      waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
+  ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
+  for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
+  pool_->drain();
+  ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
+      << "bucket B's ticks straddled a boundary";
+
+  // Let bucket B close and its emission run. Poll (bounded) for bar B's
+  // stamp rather than sleeping a fixed amount: a late timer on a loaded box
+  // then delays the test instead of failing it.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (;;) {
+    pool_->drain();
+    bool sawB = false;
+    for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
+    if (sawB || std::chrono::steady_clock::now() > deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
+  // so once its stamp is seen and the pool is drained again (drain also waits
+  // for the in-flight task), all 4 records are in.
+  pool_->drain();
+  guard.now();
+
+  const auto seen = sink->seen();
+  std::map<std::int64_t, std::vector<Record>> byBucket;
+  for (const auto& s : seen) {
+    const Record* r = std::get_if<Record>(&s.value);
+    ASSERT_NE(r, nullptr) << "the terminal received a non-Record value: " << render(s.value);
+    EXPECT_EQ(s.symbol, "AAPL");
+    EXPECT_NE(s.bucketStartMs, 0) << "a bucketed bar lost its epoch";
+    EXPECT_EQ(s.bucketStartMs % kOhlcPeriodMs, 0)
+        << "epoch " << s.bucketStartMs << " is off the " << kOhlcPeriodMs << " ms grid";
+    byBucket[s.bucketStartMs].push_back(*r);
+  }
+
+  ASSERT_EQ(byBucket.size(), 2u) << "expected bars for exactly buckets A and B";
+  ASSERT_EQ(byBucket.count(bucketA), 1u) << "no bar stamped with bucket A's epoch";
+  ASSERT_EQ(byBucket.count(bucketB), 1u) << "no bar stamped with bucket B's epoch";
+
+  expectRecord(byBucket[bucketA].back(), {{"o", 5.0}, {"h", 9.0}, {"l", 2.0}, {"c", 7.0}},
+               "bar A");
+  expectRecord(byBucket[bucketB].back(), {{"o", 10.0}, {"h", 12.0}, {"l", 8.0}, {"c", 11.0}},
+               "bar B");
+
+  EXPECT_EQ(byBucket[bucketA].size(), 1u)
+      << "the first bucket completes the Pack exactly once";
+  EXPECT_EQ(byBucket[bucketB].size(), kRecordsPerLaterBucket)
+      << "Pack's combineLatest emission per later bucket changed — see the "
+         "comment above kOhlcRequest";
 }
 
-// ═══ DIRECTION 2 — ACCEPT, AND EMIT ══════════════════════════════════════════
+// ═══ 3. CONTROLS — a scalar reduction still delivers a scalar ═══════════════
 
-// The acceptance criterion, in full. Build success alone is NOT the assertion:
-// real ticks go in through `Dispatcher::onTick` and the emitted value is
-// pinned exactly.
-TEST_F(RecordTerminal, PackFieldResponderBuildsAndEmitsTheExactValue) {
-  const char* kRequest = R"({
+TEST_F(RecordTerminal, PackFieldResponderEmitsTheProjectedScalar) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "pipeline":[
       {"type":"Pack","fields":{
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
       {"type":"Field","name":"bid"}]
-  })";
-
-  rapidjson::Document d;
-  d.Parse(kRequest);
-  ASSERT_FALSE(d.HasParseError());
-
-  auto sink = std::make_shared<Sink>();
-  tree::BuiltChain chain;
-  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink))
-      << "Pack -> Field -> Responder must still build; the restriction is on "
-         "Record-valued TERMINALS, not on Pack";
+  })", sink);
   ASSERT_NE(chain.head, nullptr);
 
-  // One tick carrying both sides. `Pack` completes on the field that arrives
-  // last, so exactly one Record is assembled and exactly one `bid` is
-  // projected out of it. Driving `bid`/`ask` only leaves the outer
-  // Listener(AAPL,lastPrice) silent, so the terminal stream is unambiguously
-  // the pipeline's output (the same sidestep ENC-1289 uses for SPEC defect 1).
   tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
   pool_->drain();
 
-  auto vals = sink->doubles();
-  EXPECT_EQ(sink->records(), 0u)
-      << "a Record reached the terminal — the rejection is not doing its job";
-  EXPECT_EQ(sink->other(), 0u);
-  ASSERT_EQ(vals.size(), 1u) << "expected exactly one projected value";
-  EXPECT_DOUBLE_EQ(vals[0], 1000.00)
-      << "Field{name:'bid'} must project the bid, not the ask";
+  EXPECT_TRUE(sink->records().empty()) << "Field must reduce the Record to a scalar";
+  const auto vals = sink->doubles();
+  ASSERT_EQ(vals.size(), 1u);
+  EXPECT_DOUBLE_EQ(vals[0], 1000.00);
 
-  // A second tick re-completes the record twice (ask arrives against the
-  // retained bid, then bid arrives) — last-value-wins, which is Pack's
-  // documented behaviour. Both projections are the bid at that moment.
-  tick("AAPL", {{"bid", 1001.00}, {"ask", 1001.02}});
-  pool_->drain();
-
-  vals = sink->doubles();
-  ASSERT_EQ(vals.size(), 3u) << "Pack emits once per arrival once complete";
-  EXPECT_DOUBLE_EQ(vals[1], 1000.00) << "ask arrived against the retained bid";
-  EXPECT_DOUBLE_EQ(vals[2], 1001.00) << "then the new bid completed the record";
-  EXPECT_EQ(sink->records(), 0u);
-
-  for (auto& n : chain.keepAlive) if (n) n->shutdown();
-  chain.head->shutdown();
+  teardown(chain);
 }
 
-// The other canonical reduction named in the error message. Kept separate so a
-// regression in `Expr` cannot be read as a regression in the rejection.
-TEST_F(RecordTerminal, PackExprResponderBuildsAndEmitsTheExactValue) {
-  const char* kRequest = R"({
+TEST_F(RecordTerminal, PackExprResponderEmitsTheComputedScalar) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "pipeline":[
       {"type":"Pack","fields":{
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
       {"type":"Expr","expr":{"op":"sub","args":[{"ref":"ask"},{"ref":"bid"}]}}]
-  })";
-
-  rapidjson::Document d;
-  d.Parse(kRequest);
-  ASSERT_FALSE(d.HasParseError());
-
-  auto sink = std::make_shared<Sink>();
-  tree::BuiltChain chain;
-  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
+  })", sink);
   ASSERT_NE(chain.head, nullptr);
 
   tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
   pool_->drain();
 
-  auto vals = sink->doubles();
-  EXPECT_EQ(sink->records(), 0u);
+  EXPECT_TRUE(sink->records().empty());
+  const auto vals = sink->doubles();
   ASSERT_EQ(vals.size(), 1u);
-  EXPECT_NEAR(vals[0], 0.02, 1e-9)
-      << "Pack -> Expr must reduce the record to the spread";
+  EXPECT_NEAR(vals[0], 0.02, 1e-9);
 
-  for (auto& n : chain.keepAlive) if (n) n->shutdown();
-  chain.head->shutdown();
+  teardown(chain);
 }
 
-// A plain scalar pipeline is untouched — the narrowest possible control that
-// the rejection is not simply refusing everything.
-TEST_F(RecordTerminal, OrdinaryScalarRequestIsUnaffected) {
-  EXPECT_EQ(buildAndReport(R"({
-    "key":1,"streamKey":"AAPL","field":"lastPrice",
-    "pipeline":[{"type":"Worker","fn":"last"}]
-  })"), "");
-}
-
-// ═══ DIRECTION 3 — THE REAL CORPUS ═══════════════════════════════════════════
+// ═══ 4. THE REAL CORPUS ══════════════════════════════════════════════════════
 //
-// `AllCorpusRequestsBuild` (tests/treebuilder/CorpusTest.cpp) already fails if
-// any of the 272 entries stops building. This test says the quantity out loud
-// so the number is in the record rather than inferred from a green suite, and
-// NAMES any entry it refuses.
-//
-// Measured when this landed: 0 of 272. The corpus authors only Worker,
-// AtomicAccessor, Listener, Aggregate, Interval and SymbolSplit — it constructs
-// no Record anywhere. A non-zero count here is a significant finding: it means
-// checked-in corpus entries are rendering silently empty charts today, and it
-// belongs on ENC-1293 and in the SPEC.
-TEST_F(RecordTerminal, NoCheckedInCorpusRequestIsRefused) {
-  // ENC-1340: one resolver, one diagnostic — tests/support/CorpusPath.hpp.
+// `AllCorpusRequestsBuild` (tests/treebuilder/CorpusTest.cpp) is the gate; this
+// says the quantity out loud. Removing a refusal can only widen what builds, so
+// 272 of 272 is the expected count, measured the same way ENC-1293 measured its
+// 0-of-272 refusals.
+TEST_F(RecordTerminal, EveryCheckedInCorpusRequestBuilds) {
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
   ASSERT_TRUE(ifs.is_open())
       << "a missing corpus must not silently green this gate (ENC-807 L17).\n"
@@ -370,11 +528,9 @@ TEST_F(RecordTerminal, NoCheckedInCorpusRequestIsRefused) {
   ifs.close();
   ASSERT_FALSE(doc.HasParseError());
   ASSERT_TRUE(doc.IsArray());
-  ASSERT_EQ(doc.Size(), 272u)
-      << "the corpus changed size; re-measure the refusal count and update "
-         "ENC-1293 / the SPEC";
+  ASSERT_EQ(doc.Size(), 272u) << "the corpus changed size; re-measure";
 
-  int refused = 0;
+  int built = 0;
   for (const auto& entry : doc.GetArray()) {
     if (!entry.IsObject() || !entry.HasMember("request")) continue;
     const int id = (entry.HasMember("corpus_id") && entry["corpus_id"].IsInt())
@@ -382,22 +538,13 @@ TEST_F(RecordTerminal, NoCheckedInCorpusRequestIsRefused) {
     auto sink = std::make_shared<Sink>();
     try {
       auto chain = tree::buildForRequest(entry["request"], deps_, sink);
-      for (auto& n : chain.keepAlive) if (n) n->shutdown();
-      if (chain.head) chain.head->shutdown();
+      teardown(chain);
+      ++built;
     } catch (const std::exception& ex) {
-      const std::string what = ex.what();
-      // Only OUR rejection counts here; any other build failure is
-      // AllCorpusRequestsBuild's business and is reported there.
-      if (what.find("would receive a Record") == std::string::npos) continue;
-      ++refused;
-      ADD_FAILURE() << "corpus_id " << id << " is refused by the ENC-1293 "
-                       "Record-terminal rejection: " << what;
+      ADD_FAILURE() << "corpus_id " << id << " no longer builds: " << ex.what();
     }
   }
-  EXPECT_EQ(refused, 0)
-      << refused << " checked-in corpus request(s) terminate in a Record and "
-                    "render a silently empty chart today — record this on "
-                    "ENC-1293 and in the SPEC before changing this expectation";
+  EXPECT_EQ(built, 272);
 }
 
 } // namespace
