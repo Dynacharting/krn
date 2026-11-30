@@ -322,8 +322,11 @@ TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
   tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"last", 10.5}});
   pool_->drain();
 
+  // The Dispatcher delivers a tick's fields in key order (ask, bid, last), so
+  // the inner Pack completes on `bid` and the outer one on `last`: exactly one
+  // outer record.
   const auto recs = sink->records();
-  ASSERT_FALSE(recs.empty()) << "the outer Pack never completed";
+  ASSERT_EQ(recs.size(), 1u) << "the outer Pack must complete exactly once";
   const Record& r = recs.back();
   ASSERT_EQ(r.fields.size(), 2u) << render(r);
   EXPECT_EQ(r.fields[0].name, "quote");
@@ -381,6 +384,16 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
   auto chain = build(kOhlcRequest, sink);
   ASSERT_NE(chain.head, nullptr);
 
+  // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
+  // pool pointer, so the chain must be torn down (timer joined) and the pool
+  // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
+  // load flake becomes a use-after-free instead of a readable failure.
+  struct ChainGuard {
+    tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
+    void now() { if (!done) { done = true; teardown(c); p.drain(); } }
+    ~ChainGuard() { now(); }
+  } guard{chain, *pool_};
+
   // Bucket A: open 5, high 9, low 2, close 7.
   const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
   for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
@@ -398,12 +411,22 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
   ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
       << "bucket B's ticks straddled a boundary";
 
-  // Let bucket B close and its emission run.
-  waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketB + kOhlcPeriodMs);
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // Let bucket B close and its emission run. Poll (bounded) for bar B's
+  // stamp rather than sleeping a fixed amount: a late timer on a loaded box
+  // then delays the test instead of failing it.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (;;) {
+    pool_->drain();
+    bool sawB = false;
+    for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
+    if (sawB || std::chrono::steady_clock::now() > deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
+  // so once its stamp is seen and the pool is drained again (drain also waits
+  // for the in-flight task), all 4 records are in.
   pool_->drain();
-  teardown(chain);
-  pool_->drain();
+  guard.now();
 
   const auto seen = sink->seen();
   std::map<std::int64_t, std::vector<Record>> byBucket;
