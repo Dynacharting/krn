@@ -8,6 +8,7 @@
 
 #include "krn/Span.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/nodes/EmitPolicy.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/rt/Strand.hpp"
 #include "krn/rt/ThreadPool.hpp"
@@ -93,6 +94,13 @@ namespace tree {
     // it travels the strand like everything else. The gap is specifically a
     // DAG that declares a timer node of its own.
     std::shared_ptr<rt::Strand> strand;
+
+    // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the request's
+    // declared emit policy for its Record (`Pack`) producers. Set by
+    // `buildForRequest` from the request's top-level `emit` member; sub-builds
+    // copy `Deps`, so every Pack in the DAG (Let bindings, fan-in inputs,
+    // GroupSplit children) sees the same policy. See krn/nodes/EmitPolicy.hpp.
+    EmitPolicy emit { EmitPolicy::OnUpdate };
   };
 
   // Result of buildForRequest – head plus the downstream chain.

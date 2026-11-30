@@ -24,6 +24,7 @@
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
 #include "krn/nodes/Pack.hpp"
+#include "krn/JsonValidator.hpp"
 #include "krn/nodes/Field.hpp"
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"

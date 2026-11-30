@@ -28,6 +28,9 @@ void JsonValidator::validateRequest(const rapidjson::Document& doc) {
   // ENC-1715: optional opaque `name` / `kind` labels (D9, D11).
   (void)parseStreamLabels(doc);
 
+  // ENC-1720: optional `emit` policy for Record (Pack) producers (D13).
+  (void)parseEmitPolicy(doc);
+
   if (!doc.HasMember("tree") || !doc["tree"].IsObject()) {
     throw std::runtime_error("Request missing 'tree' object");
   }
@@ -77,6 +80,29 @@ JsonValidator::parseStreamLabels(const rapidjson::Value& request) {
   out.name = parseLabel(request, "name", MAX_STRING_LEN);
   out.kind = parseLabel(request, "kind", MAX_STRING_LEN);
   return out;
+}
+
+EmitPolicy JsonValidator::parseEmitPolicy(const rapidjson::Value& request) {
+  if (!request.IsObject()) return EmitPolicy::OnUpdate;
+  auto it = request.FindMember("emit");
+  if (it == request.MemberEnd()) return EmitPolicy::OnUpdate;
+  const auto& v = it->value;
+  static const char* const kAccepted =
+      "field 'emit' must be one of \"onUpdate\" or \"onBucketClose\"";
+  if (!v.IsString()) {
+    throw std::runtime_error(std::string(kAccepted) + " (got a non-string)");
+  }
+  // Compare the full JSON string (GetStringLength), so an embedded NUL cannot
+  // turn "onUpdate\0junk" into a match.
+  const std::string s(v.GetString(), v.GetStringLength());
+  if (s == "onUpdate")      return EmitPolicy::OnUpdate;
+  if (s == "onBucketClose") return EmitPolicy::OnBucketClose;
+  // Do not echo an arbitrarily long client string into the error frame.
+  constexpr std::size_t kEchoMax = 64;
+  std::string shown = s.size() > kEchoMax ? s.substr(0, kEchoMax) + "..." : s;
+  for (char& c : shown)
+    if (static_cast<unsigned char>(c) < 0x20) c = '?';
+  throw std::runtime_error(std::string(kAccepted) + " (got \"" + shown + "\")");
 }
 
 void JsonValidator::validateNode(const rapidjson::Value& v) {
