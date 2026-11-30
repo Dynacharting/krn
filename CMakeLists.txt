@@ -488,6 +488,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/ListenerMultiplicityTest.cpp
     tests/dispatch/ListenerSnapshotTest.cpp
     tests/dispatch/RecordIngressEngineTest.cpp
+    tests/dispatch/RecordEventTypeTest.cpp
     tests/engine/ConnectorLifecycleTest.cpp
     tests/engine/EngineRegistriesShapeTest.cpp
     tests/engine/EventComputerCacheTest.cpp
