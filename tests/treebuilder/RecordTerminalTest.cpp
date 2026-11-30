@@ -385,9 +385,32 @@ constexpr const char* kOhlcRequest = R"({
 constexpr std::int64_t kOhlcPeriodMs          = 200;
 constexpr std::size_t  kRecordsPerLaterBucket = 4;
 
-TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
+// ENC-1720 / SPEC D13: the same request with an explicit emit policy. The
+// policy is a top-level request member, so it is spliced in front of "key".
+std::string ohlcRequestWithEmit(const char* policy) {
+  std::string json = kOhlcRequest;
+  const std::string at = R"("key":1,)";
+  json.insert(json.find(at), std::string(R"("emit":")") + policy + R"(",)");
+  return json;
+}
+
+// What driving buckets A and B through a request produced: every record
+// grouped by its bucket stamp, in arrival order.
+struct TwoBuckets {
+  std::int64_t bucketA{0};
+  std::int64_t bucketB{0};
+  std::map<std::int64_t, std::vector<Record>> byBucket;
+  bool ok{false};   // false: a fatal assertion fired inside the driver
+};
+
+// Drives bucket A {5,9,2,7} and bucket B {10,12,8,11} through `json` and
+// collects what the terminal saw. Shared by the default, explicit-onUpdate
+// and onBucketClose cases so the three differ ONLY in the request.
+class RecordTerminalOhlc : public RecordTerminal {
+protected:
+  void drive(const std::string& json, TwoBuckets& out) {
   auto sink = std::make_shared<Sink>();
-  auto chain = build(kOhlcRequest, sink);
+  auto chain = build(json.c_str(), sink);
   ASSERT_NE(chain.head, nullptr);
 
   // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
