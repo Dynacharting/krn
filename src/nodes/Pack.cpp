@@ -7,9 +7,10 @@ namespace krn {
 Pack::Pack(std::vector<std::string> names,
            std::shared_ptr<INode> downstream,
            JoinBy by,
-           std::string outStreamKey)
+           std::string outStreamKey,
+           EmitPolicy emit)
   : names_(std::move(names)), by_(by), outKey_(std::move(outStreamKey)),
-    downstream_(std::move(downstream)) {
+    emit_(emit), downstream_(std::move(downstream)) {
   if (names_.empty())
     throw std::invalid_argument("Pack: at least one field required");
 
