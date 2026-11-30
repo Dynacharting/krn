@@ -205,7 +205,21 @@ public:
   // key to route on, and routing under "" would be wrong rather than
   // degraded). Single-threaded ingress is a precondition here for exactly the
   // reason it is on `onTick` — see that method's ORDERED DELIVERY note.
+  //
+  // This two-argument form routes to `recordEventType()` ("tick"), the record
+  // twin of `Event::type`'s default. A record of any other type uses the
+  // overload below.
   void onRecord(data::SymbolId symbolId, const engine::FieldSource& fields);
+
+  // ENC-1605. The same path for a record of an explicit event type: it reaches
+  // exactly the computers an `Event` with `type == eventType` reaches, through
+  // the same `ingest` body, so a connector with its own record type (one whose
+  // computer is registered under its own name) needs no engine change. The
+  // engine attaches no meaning to the string; it only selects computer sets.
+  // Refusals and preconditions are those of the two-argument form.
+  void onRecord(data::SymbolId symbolId,
+                const std::string& eventType,
+                const engine::FieldSource& fields);
 
   // ENC-1486. Installs the `symbolId` -> ticker resolver the record path needs.
   // Non-owning; the table must outlive every `onRecord` call. Set once at
@@ -213,15 +227,14 @@ public:
   // install is not a data race, but the table itself is only read here.
   void setSymbolTable(const data::SymbolTable* symbols);
 
-  // ENC-1486. The event type a record routes to, i.e. which
-  // `IEventComputer`s see it. A record IS the resolved form of a
-  // `tick`, so it must reach exactly the computers an `Event{sym, payload}`
-  // reaches — `Event::type` defaults to "tick" and krn-common's `MarketConnector`
-  // registers its computer factory under "tick". Deliberately NOT
-  // configurable: a knob here would let a record reach a different computer
-  // set than its equivalent Event, which is the one thing this path must
-  // never do. Exposed so the parity test asserts the two agree instead of
-  // restating the literal.
+  // ENC-1486. The event type the two-argument `onRecord` routes to, i.e. which
+  // `IEventComputer`s see a record that names no type. It is the default of
+  // `Event::type` ("tick"), so an untyped record reaches exactly the computers
+  // an untyped `Event{sym, payload}` reaches. Not a knob: changing it would
+  // split the two defaults apart. A record of another type does not change
+  // this; it carries its own type through the three-argument `onRecord`
+  // (ENC-1605), exactly as an `Event` carries `type`. Exposed so the parity
+  // test asserts the two defaults agree instead of restating the literal.
   static const std::string& recordEventType();
 
   // Public hook that IEventComputer implementations call to deliver a computed
