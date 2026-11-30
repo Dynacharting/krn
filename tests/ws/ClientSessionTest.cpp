@@ -804,12 +804,17 @@ TEST(ClientSessionTest, OhlcPackTerminalPutsTheBarAndItsEpochOnTheWire) {
   ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
       << "the OHLC Pack request must subscribe (ENC-1700)";
 
-  // Land all four prices early in ONE bucket of the wall-clock grid.
+  // Land all four prices early in ONE bucket of the wall-clock grid — but not
+  // in its first 10 ms: the previous bucket's timer flush must fire first, or
+  // ticks sent 1 ms past the boundary are counted in that previous bucket
+  // (seen once on a loaded box, ENC-1720).
   std::int64_t bucket = 0;
   for (;;) {
-    const std::int64_t now = nowEpochMs();
-    if (now % kPeriodMs < kPeriodMs / 4) { bucket = now - now % kPeriodMs; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(kPeriodMs - now % kPeriodMs + 1));
+    const std::int64_t now  = nowEpochMs();
+    const std::int64_t into = now % kPeriodMs;
+    if (into >= 10 && into < kPeriodMs / 4) { bucket = now - into; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(
+        into < 10 ? 10 - into : kPeriodMs - into + 10));
   }
   for (double px : {5.0, 9.0, 2.0, 7.0}) {
     auto ev = std::make_shared<rapidjson::Document>();
