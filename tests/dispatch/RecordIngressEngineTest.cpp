@@ -326,6 +326,12 @@ TEST(RecordPathIsJsonFreeTest, RecordPathTranslationUnitNamesNoJson) {
   const std::string scrubbed = scrubComments(src);
   const std::string body = functionBody(scrubbed, "onRecord");
   ASSERT_FALSE(body.empty()) << "could not locate Dispatcher::onRecord";
+  // There are two overloads (ENC-1605) and `functionBody` takes the first.
+  // It must be the real one — the one that resolves the symbol and calls
+  // `ingest` — not the one-line delegator, or this check sees nothing.
+  ASSERT_NE(body.find("symbols->name"), std::string::npos)
+      << "the first Dispatcher::onRecord in DispatcherRecord.cpp is not the "
+         "body that resolves the symbol; the check below would be vacuous";
 
   auto found = jsonTokensIn(body);
   EXPECT_TRUE(found.empty())
