@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace beast = boost::beast;
 namespace asio  = boost::asio;
@@ -907,6 +908,153 @@ TEST(ClientSessionTest, ConnectionLevelErrorsCarryNoRequestKey) {
       << "this reject fires because there IS no valid key — it cannot name one";
   EXPECT_FALSE(e2.hasRequestId)
       << "this reject fires because there IS no valid key — it cannot name one";
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// ---------------------------------------------------------------------------
+// ENC-1715 / SPEC specs/2026-11-30-manifest-view-plan D9, D11: a request may
+// carry optional opaque `name` (logical stream name) and `kind` (data type)
+// labels. krn validates them, interprets neither, and echoes both in the
+// `subscribed` ack so a consumer can recover them from krn itself.
+// ---------------------------------------------------------------------------
+
+TEST(ClientSessionTest, SubscribeWithNameAndKindEchoesBothInAck) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"id":"r-bars","streamKey":"LBL","field":"px",)"
+    R"("name":"bars","kind":"ohlc-bars"}]})")));
+
+  std::string ackPayload = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  ASSERT_FALSE(ackPayload.empty()) << "no 'subscribed' ack received";
+
+  rapidjson::Document ack; ack.Parse(ackPayload.c_str());
+  ASSERT_FALSE(ack.HasParseError()) << ackPayload;
+  ASSERT_TRUE(ack.HasMember("requestId") && ack["requestId"].IsString()) << ackPayload;
+  EXPECT_STREQ(ack["requestId"].GetString(), "r-bars");
+  ASSERT_TRUE(ack.HasMember("name") && ack["name"].IsString()) << ackPayload;
+  EXPECT_STREQ(ack["name"].GetString(), "bars");
+  ASSERT_TRUE(ack.HasMember("kind") && ack["kind"].IsString()) << ackPayload;
+  EXPECT_STREQ(ack["kind"].GetString(), "ohlc-bars");
+
+  // The labels are opaque: the subscription works exactly like an unlabelled
+  // one, and the value frame's shape is unchanged (no labels on updates).
+  auto ev = std::make_shared<rapidjson::Document>();
+  ev->SetObject();
+  ev->AddMember("px", 3.25, ev->GetAllocator());
+  krn::Event tick;
+  tick.type = "tick";
+  tick.symbol = "LBL";
+  tick.payload = std::move(ev);
+  srv.dispatcher->onTick(tick);
+
+  std::string updatePayload = readUntilType(stream, "update", std::chrono::seconds(2));
+  ASSERT_FALSE(updatePayload.empty()) << "no 'update' frame received";
+  rapidjson::Document upd; upd.Parse(updatePayload.c_str());
+  EXPECT_FALSE(upd.HasMember("name")) << updatePayload;
+  EXPECT_FALSE(upd.HasMember("kind")) << updatePayload;
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// An int-keyed request carries the labels too; either label may appear alone.
+TEST(ClientSessionTest, SubscribeWithNameOnlyOnIntKeyEchoesName) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"key":11,"streamKey":"LBL2","field":"px","name":"bars"}]})")));
+
+  std::string ackPayload = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  ASSERT_FALSE(ackPayload.empty()) << "no 'subscribed' ack received";
+  rapidjson::Document ack; ack.Parse(ackPayload.c_str());
+  ASSERT_TRUE(ack.HasMember("key") && ack["key"].IsInt()) << ackPayload;
+  EXPECT_EQ(ack["key"].GetInt(), 11);
+  ASSERT_TRUE(ack.HasMember("name") && ack["name"].IsString()) << ackPayload;
+  EXPECT_STREQ(ack["name"].GetString(), "bars");
+  EXPECT_FALSE(ack.HasMember("kind")) << ackPayload;
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// A request without labels gets the exact ack it got before ENC-1715.
+TEST(ClientSessionTest, SubscribeWithoutLabelsAckIsUnchanged) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"id":"r-plain","streamKey":"LBL3","field":"px"}]})")));
+  std::string a1 = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  EXPECT_EQ(a1, R"({"type":"subscribed","requestId":"r-plain"})");
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"key":12,"streamKey":"LBL3","field":"px"}]})")));
+  std::string a2 = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  EXPECT_EQ(a2, R"({"type":"subscribed","key":12})");
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// A malformed label rejects that request (attributed to it, naming the
+// field) and subscribes nothing; the next request in the batch still runs.
+TEST(ClientSessionTest, SubscribeRejectsBadLabelsNamingTheField) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  struct Case { std::string labels; const char* field; };
+  const std::string overLong(4097, 'x');
+  const std::vector<Case> cases = {
+    {R"("name":42)", "name"},
+    {R"("name":null)", "name"},
+    {R"("name":"")", "name"},
+    {R"("name":")" + overLong + R"(")", "name"},
+    {R"("kind":{"a":1})", "kind"},
+    {R"("kind":")" + overLong + R"(")", "kind"},
+  };
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  for (const auto& c : cases) {
+    const std::string req =
+      R"({"type":"subscribe","requests":[{"id":"bad","streamKey":"LBL4","field":"px",)"
+      + c.labels + R"(}]})";
+    stream.write(asio::buffer(req));
+    auto frame = readFrameBounded(stream, std::chrono::seconds(2));
+    ASSERT_FALSE(frame.empty()) << "no frame for " << c.labels;
+    auto err = expectErrorFrame(frame);
+    EXPECT_EQ(err.where, "subscribe") << c.labels;
+    EXPECT_NE(err.message.find(std::string("'") + c.field + "'"), std::string::npos)
+        << "message must name '" << c.field << "': " << err.message;
+    EXPECT_TRUE(err.hasRequestId) << "the rejection belongs to the request";
+    EXPECT_EQ(err.requestId, "bad");
+  }
+
+  // Still a usable session, and nothing was subscribed under "bad": a valid
+  // request now acks normally.
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"id":"good","streamKey":"LBL4","field":"px","kind":"k"}]})")));
+  std::string ack = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  EXPECT_EQ(ack, R"({"type":"subscribed","requestId":"good","kind":"k"})");
 
   beast::error_code ec;
   stream.close(ws::close_code::normal, ec);
