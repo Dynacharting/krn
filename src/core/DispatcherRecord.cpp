@@ -47,17 +47,21 @@ void Dispatcher::setSymbolTable(const data::SymbolTable* symbols) {
 }
 
 const std::string& Dispatcher::recordEventType() {
-  // "tick", spelled once. A record is the resolved form of a tick, so it
-  // must reach exactly the computers `Event{sym, payload}` reaches:
-  // `Event::type` defaults to "tick" and krn-common's MarketConnector registers its
-  // computer factory under "tick". A function-local static rather than a
-  // temporary per record, because `ingest` takes a `const std::string&` and
-  // the typed-computer cache is keyed by `std::string`.
-  static const std::string kTick = "tick";
-  return kTick;
+  // The default of `Event::type`, spelled once for the record path, so an
+  // untyped record reaches exactly the computers an untyped event reaches.
+  // A record of any other type names it through the three-argument
+  // `onRecord` (ENC-1605). A function-local static rather than a temporary
+  // per record, because `ingest` takes a `const std::string&` and the
+  // typed-computer cache is keyed by `std::string`.
+  static const std::string kDefaultType = "tick";
+  return kDefaultType;
 }
 
+// The typed form comes FIRST in this file on purpose: the JSON-free gate in
+// tests/dispatch/RecordIngressEngineTest.cpp locates the first
+// `Dispatcher::onRecord(` and checks that body, which must be the real one.
 void Dispatcher::onRecord(data::SymbolId symbolId,
+                          const std::string& eventType,
                           const engine::FieldSource& fields) {
   const data::SymbolTable* symbols = _symbols.load(std::memory_order_acquire);
   if (!symbols) {
@@ -143,7 +147,12 @@ void Dispatcher::onRecord(data::SymbolId symbolId,
   // `RecordFieldSource` (krn-data's data/include/krn/data/RecordFieldSource.hpp), whose
   // mapping table also *defines* "the equivalent tick" the parity test drives
   // down the JSON path.
-  ingest(symbol, recordEventType(), fields);
+  ingest(symbol, eventType, fields);
+}
+
+void Dispatcher::onRecord(data::SymbolId symbolId,
+                          const engine::FieldSource& fields) {
+  onRecord(symbolId, recordEventType(), fields);
 }
 
 } // namespace krn

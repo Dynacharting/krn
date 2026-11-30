@@ -138,8 +138,17 @@ Key semantics:
 void onTick  (const Event& tick);                 // JSON DOM — the legacy TCP
                                                   //   feed + market.wsclient
 void onRecord(data::SymbolId symbolId,            // resolved fields, no DOM
-              const engine::FieldSource& fields);
+              const engine::FieldSource& fields); //   routes to "tick"
+void onRecord(data::SymbolId symbolId,            // ENC-1605: a record of its
+              const std::string& eventType,       //   own type reaches the
+              const engine::FieldSource& fields); //   computers for that type
 ```
+
+The two-argument `onRecord` routes to `Dispatcher::recordEventType()`, which is
+`Event::type`'s default (`"tick"`), so an untyped record and an untyped event
+reach the same computers. A connector with its own record type passes that type
+explicitly, exactly as an `Event` carries `type`, and needs no engine change
+(pinned by `tests/dispatch/RecordEventTypeTest.cpp`).
 
 `onTick`'s unit of work is a `shared_ptr<rapidjson::Document>`: it walks every
 member constructing a `std::string` per member per tick for the raw-admission
