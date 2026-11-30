@@ -165,12 +165,17 @@ def market_only_engine_types() -> set[str]:
     out: set[str] = set()
     prefix = f"{MARKET_SHA}:"
     for t, where in defs.items():
-        res = subprocess.run(
-            ["git", "-C", REPO, "grep", "-l", "-w", "-F", "-e", t, MARKET_SHA,
-             "--", *CODE_GLOBS], capture_output=True, text=True, check=False)
+        try:
+            res = subprocess.run(
+                ["git", "-C", REPO, "grep", "-l", "-w", "-F", "-e", t,
+                 MARKET_SHA, "--", *CODE_GLOBS],
+                capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise DeriveError(f"cannot run git: {exc}") from exc
+        # 1 is "no match"; anything else is a failure.
         if res.returncode not in (0, 1):
             raise DeriveError(f"git grep {t}: {res.stderr.strip()}")
-        users = [ln[len(prefix):] for ln in res.stdout.split()
+        users = [ln[len(prefix):] for ln in res.stdout.splitlines()
                  if ln.startswith(prefix)]
         users = [u for u in users if u not in where]
         if users and all(u.startswith(MARKET_DIR + "/") for u in users):
