@@ -145,190 +145,34 @@ inline krn::JoinBy joinByFor(const rapidjson::Value& v,
 } // namespace
 
 //
-// ---------- ENC-1293: Record-valued terminal rejection ----------
+// ---------- Record-valued terminals are ACCEPTED (ENC-1700) ----------
 //
-// SPEC specs/2026-09-20-krn-join-correctness D7.
+// ENC-1293 (SPEC specs/2026-09-20-krn-join-correctness D7) used to refuse, at
+// build time, any request whose terminal would receive a `krn::Record` — a
+// `Pack`-terminated tree — because embassy's inbound path was scalar-only and
+// would have dropped the JSON object in silence. ENC-1700 removed that check.
 //
-// **THIS RESTRICTION IS DELIBERATELY TEMPORARY. ENC-1295 (embassy) lifts it.**
-// Delete this whole block, its call site in `buildForRequest`, and
-// `tests/treebuilder/RecordTerminalTest.cpp` once embassy consumes a
-// Record-valued update instead of dropping it.
+// SPEC specs/2026-11-30-manifest-view-plan/SPEC.md D11: krn is
+// CONSUMER-AGNOSTIC. It does not care who asks and expects nothing; it computes
+// what is requested, `Pack` record terminals included. Whether a consumer can
+// draw a record is the consumer's concern, so there is deliberately no krn-side
+// guard and no session mode here. D2 is why the record must get through: a bar
+// is a krn product, and the record IS the bar. A Record-valued terminal is
+// serialised by `util::writeArgTypeJson` as a JSON object on the ordinary
+// `update` frame, with the bucket's `bucketStartMs` beside it when the value is
+// bucketed. Pinned by tests/treebuilder/RecordTerminalTest.cpp and
+// `ClientSessionTest.SubscribeEmitsRecordValuedTerminalOnTheWire`.
 //
-// WHY IT EXISTS. `Pack` emits a `krn::Record`; `util::writeArgTypeJson`
-// (include/krn/util/JsonUtil.hpp) serializes a Record as a JSON **object** onto
-// the live update frame (`src/server/ClientSession.cpp`'s `sendFn`). embassy's
-// inbound path is scalar-only: `asFloat32` (embassy/internal/gma/types.go)
-// decodes `number | string | boolean` and returns false for an object, and its
-// caller in `internal/gma/client.go` does `if !ok { return }` — **no log, no
-// metric, no error**, and the whole downstream contract is
-// `ValueHandler func(value float32)`. So a `Pack`-terminated pipeline renders
-// an empty chart with no diagnostic anywhere **in two repos**. Rejecting at
-// build time converts that silent cross-repo failure into a loud single-repo
-// one, on a frame the client already understands.
-//
-// WHAT IT IS, PRECISELY. A conservative static shape analysis of the request
-// JSON, run BEFORE a single node is constructed (Listener/Interval/BucketTime
-// all spawn threads in their builders, so rejecting afterwards would leak
-// work). It answers one question: *is the value arriving at the terminal
-// statically certain to be a Record?* Certain — never "probably". A false
-// positive would refuse a request that works today; a false negative only
-// leaves the pre-existing silent drop in place, which is the strictly safer
-// direction while the restriction is temporary.
-//
-// Measured against the checked-in corpus at the commit that introduced this:
-// **0 of 272 `tests/treebuilder/corpus_requests.json` entries are refused** —
-// the corpus uses only Worker / AtomicAccessor / Listener / Aggregate /
-// Interval / SymbolSplit, and constructs no Record at all.
-//
-// KNOWN CONSERVATIVE GAPS, recorded rather than hidden. Each of these emits a
-// Record the analysis calls `Opaque`, so the silent drop survives there:
-//   * `Field` projecting a nested Record out of a `Pack{a: Pack{...}}`.
-//   * `Worker` / `Expr` / `AtomicAccessor` / `Listener`, whose runtime value
-//     is a feed- or function-supplied `ArgType` this analysis cannot see.
-// None is reachable from anything the corpus or forum authors today, and all
-// of them stop mattering when ENC-1295 lands.
-//
+// Do not reintroduce a shape analysis that refuses Records "for the consumer's
+// sake": that is exactly the guard D11 rules out.
+
 namespace {
 
-// What a node emits into its `downstream`.
-//   Record — statically certain to be a `krn::Record`.
-//   Opaque — everything else (scalar, vector, or not knowable here).
-enum class ValueShape { Opaque, Record };
-
-// Build-time `Let` scope, so a `Ref` in terminal position resolves to the
-// producer that will actually feed the terminal.
-struct ShapeScope {
-  const rapidjson::Value* bindings { nullptr };
-  const ShapeScope*       parent   { nullptr };
-};
-
-// Mirrors JsonValidator::MAX_TREE_DEPTH's role: a guard, not a semantic limit.
-// Exceeding it yields Opaque — buildOne still runs and reports the real error.
+// Guard for the recursive JSON walks below (`findFanInWithUpstream`,
+// `declaredInputIsSelfClocked`). Mirrors JsonValidator::MAX_TREE_DEPTH's role:
+// a guard, not a semantic limit — past it the walk gives up conservatively and
+// `buildOne` still runs and reports the real error.
 constexpr int kMaxShapeDepth = 64;
-
-ValueShape shapeInto(const rapidjson::Value& spec,
-                     ValueShape              upstream,
-                     const ShapeScope*       scope,
-                     int                     depth,
-                     std::string*            culprit) {
-  if (depth > kMaxShapeDepth) return ValueShape::Opaque;
-  if (!spec.IsObject() || !spec.HasMember("type") || !spec["type"].IsString())
-    return ValueShape::Opaque;            // malformed — buildOne throws its own error
-
-  const std::string type = spec["type"].GetString();
-
-  auto record = [&](const char* t) {
-    if (culprit && culprit->empty()) *culprit = t;
-    return ValueShape::Record;
-  };
-
-  // The only node that CONSTRUCTS a Record (src/nodes/Pack.cpp).
-  if (type == "Pack") return record("Pack");
-
-  // Pass-through: forwards the value it received, unchanged
-  // (src/nodes/Filter.cpp `ds->onValue(sv)`).
-  if (type == "Filter") return upstream;
-
-  // Aggregate re-emits its buffered INPUT values one at a time
-  // (src/nodes/Aggregate.cpp), so its shape is its inputs' shape. Its inputs
-  // are built terminating in the Aggregate, whose own upstream is this node's.
-  if (type == "Aggregate") {
-    ValueShape out = ValueShape::Opaque;
-    if (spec.HasMember("inputs") && spec["inputs"].IsArray())
-      for (const auto& in : spec["inputs"].GetArray())
-        if (shapeInto(in, upstream, scope, depth + 1, culprit) == ValueShape::Record)
-          out = ValueShape::Record;
-    return out;
-  }
-
-  // Chain threads its stages upstream -> downstream; the last one feeds
-  // `downstream`, so thread the shape through in the same order.
-  if (type == "Chain") {
-    ValueShape cur = upstream;
-    if (spec.HasMember("stages") && spec["stages"].IsArray())
-      for (const auto& st : spec["stages"].GetArray())
-        cur = shapeInto(st, cur, scope, depth + 1, culprit);
-    return cur;
-  }
-
-  // Tee and Switch build EVERY branch terminating in the shared `downstream`,
-  // so one Record-valued branch is enough to poison the terminal.
-  if (type == "Tee" || type == "Switch") {
-    const char* key = (type == "Tee") ? "outputs" : "cases";
-    ValueShape out = ValueShape::Opaque;
-    if (spec.HasMember(key) && spec[key].IsArray())
-      for (const auto& b : spec[key].GetArray())
-        if (shapeInto(b, upstream, scope, depth + 1, culprit) == ValueShape::Record)
-          out = ValueShape::Record;
-    if (type == "Switch" && spec.HasMember("default") &&
-        shapeInto(spec["default"], upstream, scope, depth + 1, culprit)
-          == ValueShape::Record)
-      out = ValueShape::Record;
-    return out;
-  }
-
-  // GroupSplit builds its child per group, terminating in `downstream`.
-  if (type == "GroupSplit" || type == "SymbolSplit")
-    return spec.HasMember("child")
-             ? shapeInto(spec["child"], upstream, scope, depth + 1, culprit)
-             : ValueShape::Opaque;
-
-  // Both timers tick `StreamValue{"", 0.0}` into their child
-  // (src/nodes/Interval.cpp `timerLoop`), so the child's upstream is a scalar
-  // regardless of what reached the timer.
-  if (type == "Interval" || type == "BucketTime")
-    return spec.HasMember("child")
-             ? shapeInto(spec["child"], ValueShape::Opaque, scope, depth + 1, culprit)
-             : ValueShape::Opaque;
-
-  // Let builds its body with `downstream`; a Ref sitting in terminal position
-  // is fed by its binding's producer, so resolve through the scope chain.
-  if (type == "Let") {
-    ShapeScope s;
-    s.bindings = (spec.HasMember("bindings") && spec["bindings"].IsObject())
-                   ? &spec["bindings"] : nullptr;
-    s.parent   = scope;
-    return spec.HasMember("body")
-             ? shapeInto(spec["body"], upstream, &s, depth + 1, culprit)
-             : ValueShape::Opaque;
-  }
-
-  if (type == "Ref") {
-    const std::string name = strOr(spec, "name", "");
-    if (name.empty()) return ValueShape::Opaque;
-    for (const ShapeScope* s = scope; s; s = s->parent) {
-      if (!s->bindings || !s->bindings->HasMember(name.c_str())) continue;
-      // Producers see the OUTER scope only (see the "Let" builder's comment),
-      // so resolve the producer against `s->parent`, not `s`.
-      return shapeInto((*s->bindings)[name.c_str()], ValueShape::Opaque,
-                       s->parent, depth + 1, culprit);
-    }
-    return ValueShape::Opaque;
-  }
-
-  // Everything else emits a scalar or a vector:
-  //   Listener / AtomicAccessor  — a pushed or stored feed value
-  //   Worker / Expr / VectorReducer — a computed number
-  //   TumblingWindow             — vector<double>
-  //   Field                      — one field PROJECTED OUT of a Record, which
-  //                                is exactly the reduction this rejection
-  //                                tells the author to apply
-  return ValueShape::Opaque;
-}
-
-std::string recordTerminalMessage(const std::string& culprit) {
-  return "buildForRequest: this request's terminal would receive a Record value"
-         " (produced by node type '" + (culprit.empty() ? std::string("Pack") : culprit) +
-         "'), which GMA serializes as a JSON object. That is rejected at build time"
-         " because embassy's inbound path is scalar-only — asFloat32 decodes"
-         " number|string|boolean and its caller drops anything else with no log, no"
-         " metric and no error — so this request would render an EMPTY CHART with no"
-         " diagnostic in either repo. Reduce the Record to a scalar before the"
-         " terminal: the canonical shapes are Pack -> Expr -> Responder and"
-         " Pack -> Field -> Responder. This restriction is TEMPORARY (ENC-1293) and"
-         " is lifted by ENC-1295 once embassy consumes a Record; see"
-         " specs/2026-09-20-krn-join-correctness/SPEC.md D7.";
-}
 
 } // namespace
 
@@ -1258,16 +1102,15 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // `isFanInType` above for why this is a refusal rather than a documented
   // behaviour, and for the one placement that stays legal.
   //
-  // Like D7's check below, this is STRUCTURAL and reads only the request JSON,
-  // and it runs BEFORE a single node is constructed — the Listener / Interval /
-  // BucketTime builders spawn threads and call start(), so a late reject leaks
-  // live work for a request that is never served (SPEC §1.5).
+  // It is STRUCTURAL and reads only the request JSON, and it runs BEFORE a
+  // single node is constructed — the Listener / Interval / BucketTime builders
+  // spawn threads and call start(), so a late reject leaks live work for a
+  // request that is never served (SPEC §1.5).
   //
-  // It runs BEFORE D7's Record check deliberately: a misplaced `Pack` trips
-  // both, and WHERE the stage sits is the more specific diagnosis — moving it
-  // is the fix, and D7 will still speak up afterwards if the terminal really
-  // would receive a Record. It is also the permanent rule of the two; D7's
-  // block is scheduled for deletion by ENC-1295 and nothing here moves with it.
+  // (D7's Record-terminal check, which used to run right after this one, was
+  // removed by ENC-1700 — see "Record-valued terminals are ACCEPTED" above.
+  // This rule never depended on it: a misplaced `Pack` is refused here for
+  // WHERE it sits, whatever its terminal receives.)
   {
     const bool hasNode = rq.HasMember("node") && rq["node"].IsObject();
     FanInPlacement found;
@@ -1330,48 +1173,6 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
         }
       }
     }
-  }
-  // ENC-1293 / SPEC specs/2026-09-20-krn-join-correctness D7 — TEMPORARY, and
-  // lifted by ENC-1295 (embassy). See the long comment on `shapeInto` above for
-  // why a Record reaching the terminal is a SILENT failure in two repos.
-  //
-  // This runs before anything is constructed: the Listener / Interval /
-  // BucketTime builders spawn threads and call start(), so a reject after the
-  // fact would leak live work for a request that is never going to be served.
-  //
-  // NARROWED BY ENC-1290 (SPEC D5, §5 Q1 "Consequence for D7 and ENC-1293").
-  //
-  // This used to analyse `node` and the pipeline as two INDEPENDENT feeders of
-  // the terminal, which was correct while they were two live chains (SPEC §1.1
-  // defect 1). They are now ONE chain — `node` subtree -> pipeline stages ->
-  // terminal — so exactly one thing feeds the terminal: the LAST pipeline stage
-  // when a pipeline is present, the `node` subtree's output when it is not.
-  //
-  // Threading the node's output shape INTO the pipeline (rather than starting
-  // the pipeline from Opaque and OR-ing the two verdicts) is the whole point:
-  // it is what lets `node:Pack` + `pipeline:[Field]` through. That is the
-  // canonical shape D7 blesses one line above its own restriction, and the old
-  // form rejected it. Nothing in the corpus goes red on the day that becomes
-  // wrong — the 272 entries construct no Record at all — so the gate is
-  // `NodePackPipelineFieldIsAcceptedAndEmits` in
-  // tests/treebuilder/ComposedChainTest.cpp, not a corpus count.
-  {
-    std::string culprit;
-    // The chain's own upstream is the head Listener, which emits a scalar.
-    ValueShape intoTerminal = ValueShape::Opaque;
-
-    if (rq.HasMember("node") && rq["node"].IsObject())
-      intoTerminal = shapeInto(rq["node"], intoTerminal, nullptr, 0, &culprit);
-
-    for (const char* k : {"pipeline", "stages"}) {
-      if (!rq.HasMember(k) || !rq[k].IsArray()) continue;
-      for (const auto& stage : rq[k].GetArray())
-        intoTerminal = shapeInto(stage, intoTerminal, nullptr, 0, &culprit);
-      break;                                // mirrors the build loop: first key wins
-    }
-
-    if (intoTerminal == ValueShape::Record)
-      throw std::runtime_error(recordTerminalMessage(culprit));
   }
 
   // Collect every node so callers can keep them alive (all use weak_ptr downstream).

@@ -730,20 +730,16 @@ TEST_F(ComposedChain, NodeOnlyCorpusRequestsAreUnaffected) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 6. ENC-1293's CHECK, NARROWED — `node:Pack` + `pipeline:[Field]` is LEGAL
+// 6. `node` FEEDS THE PIPELINE — `node:Pack` + `pipeline:[Field]` projects
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// D7 rejects a Record-valued TERMINAL and blesses `Pack -> Field -> scalar ->
-// Responder` one line above its own restriction. ENC-1293's check analysed
-// `node` and `pipeline` as two independent feeders, which was right while they
-// were two chains — and which rejects exactly that canonical shape the moment
-// they become one.
-//
-// Nothing in the corpus goes red on the day that becomes wrong: all 272 entries
-// construct no `Record` at all (Worker, AtomicAccessor, Listener, Aggregate,
-// Interval, SymbolSplit only), so `AllCorpusRequestsBuild` and
-// `NoCheckedInCorpusRequestIsRefused` would both stay green while the check
-// refused something it should accept. This test is the gate instead.
+// Written for ENC-1293's (since removed) Record-terminal check, which once
+// analysed `node` and `pipeline` as two independent feeders of the terminal.
+// The composition property it pinned outlives that check: with a pipeline
+// present, the `node` subtree's Record goes THROUGH the pipeline, so a `Field`
+// stage reduces it and the terminal sees the scalar. ENC-1700 removed the
+// check (SPEC specs/2026-11-30-manifest-view-plan D11); the companion below now
+// proves the no-pipeline form delivers the Record itself.
 TEST_F(ComposedChain, NodePackPipelineFieldIsAcceptedAndEmits) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -760,10 +756,7 @@ TEST_F(ComposedChain, NodePackPipelineFieldIsAcceptedAndEmits) {
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
   ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink))
-      << "node:Pack + pipeline:[Field] is the canonical D7 shape and must build. "
-         "If this throws the Record-terminal check is still analysing `node` as "
-         "a direct feeder of the terminal (ENC-1293's call site), which "
-         "ENC-1290 composed away.";
+      << "node:Pack + pipeline:[Field] must build.";
   ASSERT_NE(chain.head, nullptr);
 
   tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
@@ -771,7 +764,8 @@ TEST_F(ComposedChain, NodePackPipelineFieldIsAcceptedAndEmits) {
 
   const auto vals = sink->values();
   EXPECT_EQ(sink->nonNumeric(), 0u)
-      << "a Record reached the terminal — the rejection is not doing its job";
+      << "a Record reached the terminal — the `node` output bypassed the "
+         "pipeline's Field stage instead of flowing through it (ENC-1290)";
   ASSERT_EQ(vals.size(), 1u) << "expected exactly one projected value: " << render(vals);
   EXPECT_DOUBLE_EQ(vals[0], 1000.00) << "Field{name:'bid'} must project the bid";
 
@@ -779,10 +773,11 @@ TEST_F(ComposedChain, NodePackPipelineFieldIsAcceptedAndEmits) {
   chain.head->shutdown();
 }
 
-// The other direction, so §6 cannot be read as "the check was switched off":
-// with NO pipeline, the `node` subtree IS what feeds the terminal and a Pack
-// there is still refused.
-TEST_F(ComposedChain, NodePackWithNoPipelineIsStillRejected) {
+// The other direction: with NO pipeline, the `node` subtree IS what feeds the
+// terminal, so the terminal receives the Record itself. ENC-1293 refused this;
+// ENC-1700 (SPEC specs/2026-11-30-manifest-view-plan D11) accepts it, and the
+// pair together pins that the Field above is what made the difference.
+TEST_F(ComposedChain, NodePackWithNoPipelineDeliversTheRecord) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Pack","fields":{
@@ -793,16 +788,21 @@ TEST_F(ComposedChain, NodePackWithNoPipelineIsStillRejected) {
   d.Parse(kRequest);
   ASSERT_FALSE(d.HasParseError());
   auto sink = std::make_shared<Sink>();
-  try {
-    auto chain = tree::buildForRequest(d, deps_, sink);
-    for (auto& n : chain.keepAlive) if (n) n->shutdown();
-    if (chain.head) chain.head->shutdown();
-    FAIL() << "node:Pack with no pipeline must still be refused — it is the "
-              "thing feeding the terminal";
-  } catch (const std::exception& ex) {
-    EXPECT_NE(std::string(ex.what()).find("would receive a Record"),
-              std::string::npos) << ex.what();
-  }
+  tree::BuiltChain chain;
+  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink))
+      << "a Record-valued terminal must build (ENC-1700)";
+  ASSERT_NE(chain.head, nullptr);
+
+  tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
+  pool_->drain();
+
+  EXPECT_TRUE(sink->values().empty())
+      << "with no pipeline nothing reduces the Record: " << render(sink->values());
+  EXPECT_EQ(sink->nonNumeric(), 1u)
+      << "the terminal must receive exactly the one assembled Record";
+
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  chain.head->shutdown();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1285,8 +1285,9 @@ TEST_F(ComposedChain, FanInAsFirstPipelineStageWithNoNodeIsWiredExactlyLikeTheNo
 
 // A `Pack` at `pipeline[0]` with no `node` is the form `RecordTerminalTest` and
 // `ClientSessionTest` are both written in. If the placement rule were one
-// condition too broad it would refuse them, and the refusal would arrive as a
-// DIFFERENT message than D7's — so this pins which rule owns that shape.
+// condition too broad it would refuse them. Until ENC-1700 this shape was
+// refused by D7's Record-terminal check instead, so the test only pinned WHICH
+// rule refused it; with that check gone it must simply build.
 TEST_F(ComposedChain, PackAtPipelineZeroWithNoNodeIsNotAPlacementError) {
   const std::string msg = buildAndReportJson(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -1294,12 +1295,10 @@ TEST_F(ComposedChain, PackAtPipelineZeroWithNoNodeIsNotAPlacementError) {
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]
   })", deps_);
-  ASSERT_FALSE(msg.empty()) << "D7 still rejects a Record-valued terminal";
   EXPECT_EQ(msg.find("FAN-IN"), std::string::npos)
-      << "Pack at pipeline[0] with no `node` is the ACCEPTED placement; the "
-         "only thing wrong with it is D7's Record terminal: " << msg;
-  EXPECT_NE(msg.find("Record"), std::string::npos)
-      << "expected D7's message, got: " << msg;
+      << "Pack at pipeline[0] with no `node` is the ACCEPTED placement: " << msg;
+  EXPECT_TRUE(msg.empty())
+      << "a Record-valued terminal must build (ENC-1700); got: " << msg;
 }
 
 // ─── THE CORPUS GATE ────────────────────────────────────────────────────────
