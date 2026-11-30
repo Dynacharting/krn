@@ -144,6 +144,37 @@ inline krn::JoinBy joinByFor(const rapidjson::Value& v,
 
 } // namespace
 
+//
+// ---------- Record-valued terminals are ACCEPTED (ENC-1700) ----------
+//
+// ENC-1293 (SPEC specs/2026-09-20-krn-join-correctness D7) used to refuse, at
+// build time, any request whose terminal would receive a `krn::Record` — a
+// `Pack`-terminated tree — because embassy's inbound path was scalar-only and
+// would have dropped the JSON object in silence. ENC-1700 removed that check.
+//
+// SPEC specs/2026-11-30-manifest-view-plan/SPEC.md D11: krn is
+// CONSUMER-AGNOSTIC. It does not care who asks and expects nothing; it computes
+// what is requested, `Pack` record terminals included. Whether a consumer can
+// draw a record is the consumer's concern, so there is deliberately no krn-side
+// guard and no session mode here. D2 is why the record must get through: a bar
+// is a krn product, and the record IS the bar. A Record-valued terminal is
+// serialised by `util::writeArgTypeJson` as a JSON object on the ordinary
+// `update` frame, with the bucket's `bucketStartMs` beside it when the value is
+// bucketed. Pinned by tests/treebuilder/RecordTerminalTest.cpp and
+// `ClientSessionTest.SubscribeEmitsRecordValuedTerminalOnTheWire`.
+//
+// Do not reintroduce a shape analysis that refuses Records "for the consumer's
+// sake": that is exactly the guard D11 rules out.
+
+namespace {
+
+// Guard for the recursive JSON walks below (`findFanInWithUpstream`,
+// `declaredInputIsSelfClocked`). Mirrors JsonValidator::MAX_TREE_DEPTH's role:
+// a guard, not a semantic limit — past it the walk gives up conservatively and
+// `buildOne` still runs and reports the real error.
+constexpr int kMaxShapeDepth = 64;
+
+} // namespace
 
 //
 // ---------- ENC-1336: a fan-in as a pipeline stage with something upstream ----------
@@ -1071,16 +1102,15 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // `isFanInType` above for why this is a refusal rather than a documented
   // behaviour, and for the one placement that stays legal.
   //
-  // Like D7's check below, this is STRUCTURAL and reads only the request JSON,
-  // and it runs BEFORE a single node is constructed — the Listener / Interval /
-  // BucketTime builders spawn threads and call start(), so a late reject leaks
-  // live work for a request that is never served (SPEC §1.5).
+  // It is STRUCTURAL and reads only the request JSON, and it runs BEFORE a
+  // single node is constructed — the Listener / Interval / BucketTime builders
+  // spawn threads and call start(), so a late reject leaks live work for a
+  // request that is never served (SPEC §1.5).
   //
-  // It runs BEFORE D7's Record check deliberately: a misplaced `Pack` trips
-  // both, and WHERE the stage sits is the more specific diagnosis — moving it
-  // is the fix, and D7 will still speak up afterwards if the terminal really
-  // would receive a Record. It is also the permanent rule of the two; D7's
-  // block is scheduled for deletion by ENC-1295 and nothing here moves with it.
+  // (D7's Record-terminal check, which used to run right after this one, was
+  // removed by ENC-1700 — see "Record-valued terminals are ACCEPTED" above.
+  // This rule never depended on it: a misplaced `Pack` is refused here for
+  // WHERE it sits, whatever its terminal receives.)
   {
     const bool hasNode = rq.HasMember("node") && rq["node"].IsObject();
     FanInPlacement found;
@@ -1143,48 +1173,6 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
         }
       }
     }
-  }
-  // ENC-1293 / SPEC specs/2026-09-20-krn-join-correctness D7 — TEMPORARY, and
-  // lifted by ENC-1295 (embassy). See the long comment on `shapeInto` above for
-  // why a Record reaching the terminal is a SILENT failure in two repos.
-  //
-  // This runs before anything is constructed: the Listener / Interval /
-  // BucketTime builders spawn threads and call start(), so a reject after the
-  // fact would leak live work for a request that is never going to be served.
-  //
-  // NARROWED BY ENC-1290 (SPEC D5, §5 Q1 "Consequence for D7 and ENC-1293").
-  //
-  // This used to analyse `node` and the pipeline as two INDEPENDENT feeders of
-  // the terminal, which was correct while they were two live chains (SPEC §1.1
-  // defect 1). They are now ONE chain — `node` subtree -> pipeline stages ->
-  // terminal — so exactly one thing feeds the terminal: the LAST pipeline stage
-  // when a pipeline is present, the `node` subtree's output when it is not.
-  //
-  // Threading the node's output shape INTO the pipeline (rather than starting
-  // the pipeline from Opaque and OR-ing the two verdicts) is the whole point:
-  // it is what lets `node:Pack` + `pipeline:[Field]` through. That is the
-  // canonical shape D7 blesses one line above its own restriction, and the old
-  // form rejected it. Nothing in the corpus goes red on the day that becomes
-  // wrong — the 272 entries construct no Record at all — so the gate is
-  // `NodePackPipelineFieldIsAcceptedAndEmits` in
-  // tests/treebuilder/ComposedChainTest.cpp, not a corpus count.
-  {
-    std::string culprit;
-    // The chain's own upstream is the head Listener, which emits a scalar.
-    ValueShape intoTerminal = ValueShape::Opaque;
-
-    if (rq.HasMember("node") && rq["node"].IsObject())
-      intoTerminal = shapeInto(rq["node"], intoTerminal, nullptr, 0, &culprit);
-
-    for (const char* k : {"pipeline", "stages"}) {
-      if (!rq.HasMember(k) || !rq[k].IsArray()) continue;
-      for (const auto& stage : rq[k].GetArray())
-        intoTerminal = shapeInto(stage, intoTerminal, nullptr, 0, &culprit);
-      break;                                // mirrors the build loop: first key wins
-    }
-
-    if (intoTerminal == ValueShape::Record)
-      throw std::runtime_error(recordTerminalMessage(culprit));
   }
 
   // Collect every node so callers can keep them alive (all use weak_ptr downstream).
