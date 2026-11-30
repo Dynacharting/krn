@@ -327,8 +327,9 @@ TEST_F(FanInJoinKey, ByNoneOutputIdentityIsTheRequestKeyNotInputZeros) {
 // Measured before ENC-1292: `Pack{a:AAPL, b:MSFT}` with 6 ticks each side
 // emitted 0 records, forever, silently.
 TEST_F(FanInJoinKey, ByNoneAlsoWorksForPack) {
-  // D7 forbids a Record reaching the terminal, so the canonical shape applies:
-  // Pack -> Field -> scalar.
+  // Projected to a scalar (Pack -> Field) so the assertions below compare
+  // numbers. (Written when D7 forbade a Record terminal; ENC-1700 lifted that,
+  // but the projection still keeps this test about the join key alone.)
   rapidjson::Document req = parse(R"({
     "key":1,"streamKey":"PAIR","field":"lastPrice",
     "node":{"type":"Pack","by":"none","fields":{

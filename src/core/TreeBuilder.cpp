@@ -1470,8 +1470,9 @@ void registerBuiltinNodeTypes() {
       // as they are constructed, so a late throw costs real work (SPEC section
       // 1.5 measured what a partially-built, rejected subscription used to
       // leave behind). The RAII `Unwind` guard in buildForRequest now cleans
-      // that up, but not building it in the first place is cheaper and is the
-      // order D7's check already established.
+      // that up, but not building it in the first place is cheaper — the
+      // validate-before-build order the request-level checks in
+      // buildForRequest also follow.
       // `sizeOr` gates on `IsUint()`, so a present-but-wrongly-typed `arity`
       // (`2.0`, `"2"`, `-1`) silently takes the default and used to be reported
       // as "positive 'arity' required" — true, but it sends the author looking

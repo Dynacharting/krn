@@ -209,3 +209,83 @@ TEST(JsonValidatorExprTest, RejectsOverDeepExpression) {
     auto d = parseDoc(json);
     EXPECT_THROW(JsonValidator::validateTree(d), std::runtime_error);
 }
+
+// --- ENC-1715: optional opaque `name` / `kind` labels (SPEC
+// 2026-11-30-manifest-view-plan D9, D11) ---
+
+TEST(JsonValidatorStreamLabelsTest, AbsentLabelsAreNullopt) {
+    auto d = parseDoc(R"({"id":"r1","streamKey":"S","field":"f"})");
+    auto l = JsonValidator::parseStreamLabels(d);
+    EXPECT_FALSE(l.name.has_value());
+    EXPECT_FALSE(l.kind.has_value());
+}
+
+TEST(JsonValidatorStreamLabelsTest, PresentLabelsAreReturnedVerbatim) {
+    auto d = parseDoc(R"({"id":"r1","name":"bars","kind":"ohlc-bars"})");
+    auto l = JsonValidator::parseStreamLabels(d);
+    ASSERT_TRUE(l.name.has_value());
+    ASSERT_TRUE(l.kind.has_value());
+    EXPECT_EQ(*l.name, "bars");
+    EXPECT_EQ(*l.kind, "ohlc-bars");
+}
+
+TEST(JsonValidatorStreamLabelsTest, EitherLabelAlone) {
+    auto dn = parseDoc(R"({"name":"bars"})");
+    auto ln = JsonValidator::parseStreamLabels(dn);
+    EXPECT_EQ(ln.name.value_or(""), "bars");
+    EXPECT_FALSE(ln.kind.has_value());
+
+    auto dk = parseDoc(R"({"kind":"ohlc-bars"})");
+    auto lk = JsonValidator::parseStreamLabels(dk);
+    EXPECT_FALSE(lk.name.has_value());
+    EXPECT_EQ(lk.kind.value_or(""), "ohlc-bars");
+}
+
+// Every rejection names the offending field.
+static void expectLabelRejected(const std::string& json, const char* field) {
+    auto d = parseDoc(json);
+    try {
+        (void)JsonValidator::parseStreamLabels(d);
+        ADD_FAILURE() << "expected a throw for: " << json;
+    } catch (const std::runtime_error& ex) {
+        EXPECT_NE(std::string(ex.what()).find(std::string("'") + field + "'"),
+                  std::string::npos)
+            << "message must name field '" << field << "': " << ex.what();
+    }
+}
+
+TEST(JsonValidatorStreamLabelsTest, NonStringLabelsAreRejectedNamingTheField) {
+    expectLabelRejected(R"({"name":42})", "name");
+    expectLabelRejected(R"({"name":null})", "name");
+    expectLabelRejected(R"({"name":true})", "name");
+    expectLabelRejected(R"({"name":{"a":"b"}})", "name");
+    expectLabelRejected(R"({"name":["bars"]})", "name");
+    expectLabelRejected(R"({"kind":42})", "kind");
+    expectLabelRejected(R"({"kind":null})", "kind");
+    expectLabelRejected(R"({"name":"bars","kind":{}})", "kind");
+}
+
+TEST(JsonValidatorStreamLabelsTest, EmptyLabelsAreRejectedNamingTheField) {
+    expectLabelRejected(R"({"name":""})", "name");
+    expectLabelRejected(R"({"kind":""})", "kind");
+}
+
+TEST(JsonValidatorStreamLabelsTest, LengthBoundIsMaxStringLen) {
+    // MAX_STRING_LEN is 4096: exactly at the bound is accepted, one over is not.
+    const std::string atBound(4096, 'n');
+    const std::string over(4097, 'n');
+    auto ok = parseDoc(R"({"name":")" + atBound + R"(","kind":")" + atBound + R"("})");
+    auto l = JsonValidator::parseStreamLabels(ok);
+    EXPECT_EQ(l.name.value_or("").size(), 4096u);
+    EXPECT_EQ(l.kind.value_or("").size(), 4096u);
+
+    expectLabelRejected(R"({"name":")" + over + R"("})", "name");
+    expectLabelRejected(R"({"kind":")" + over + R"("})", "kind");
+}
+
+TEST(JsonValidatorStreamLabelsTest, ValidateRequestAcceptsAndChecksLabels) {
+    auto ok = parseDoc(R"({"id":"r1","name":"bars","kind":"ohlc-bars","tree":{}})");
+    EXPECT_NO_THROW(JsonValidator::validateRequest(ok));
+    auto bad = parseDoc(R"({"id":"r1","name":7,"tree":{}})");
+    EXPECT_THROW(JsonValidator::validateRequest(bad), std::runtime_error);
+}

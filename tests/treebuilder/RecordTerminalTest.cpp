@@ -147,15 +147,18 @@ std::int64_t nowEpochMs() {
       .count();
 }
 
-// Block until the wall clock is in the first `slackMs` of a `periodMs` bucket,
-// and return that bucket's start. TumblingWindow aligns to the wall-clock grid
-// (BucketTime::nextAlignedAfter), so this is how a test puts a burst of ticks
-// into ONE known bucket without a race.
-std::int64_t waitForBucketStart(std::int64_t periodMs, std::int64_t slackMs) {
+// Block until the wall clock is in the first `slackMs` of a `periodMs` bucket
+// that starts AFTER `notBeforeMs`, and return that bucket's start.
+// TumblingWindow aligns to the wall-clock grid (BucketTime::nextAlignedAfter),
+// so this is how a test puts a burst of ticks into ONE known bucket without a
+// race.
+std::int64_t waitForBucketStart(std::int64_t periodMs, std::int64_t slackMs,
+                                std::int64_t notBeforeMs = 0) {
   for (;;) {
-    const std::int64_t now = nowEpochMs();
-    const std::int64_t into = now % periodMs;
-    if (into < slackMs) return now - into;
+    const std::int64_t now   = nowEpochMs();
+    const std::int64_t into  = now % periodMs;
+    const std::int64_t start = now - into;
+    if (into < slackMs && start >= notBeforeMs) return start;
     std::this_thread::sleep_for(std::chrono::milliseconds(periodMs - into + 1));
   }
 }
@@ -387,7 +390,8 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
          "200 ms grid; nothing here measured the bar";
 
   // Bucket B, the next one: open 10, high 12, low 8, close 11.
-  const std::int64_t bucketB = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
+  const std::int64_t bucketB =
+      waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
   ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
   for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
   pool_->drain();
@@ -395,7 +399,7 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
       << "bucket B's ticks straddled a boundary";
 
   // Let bucket B close and its emission run.
-  waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
+  waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketB + kOhlcPeriodMs);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   pool_->drain();
   teardown(chain);
