@@ -150,4 +150,9 @@ void Dispatcher::onRecord(data::SymbolId symbolId,
   ingest(symbol, eventType, fields);
 }
 
+void Dispatcher::onRecord(data::SymbolId symbolId,
+                          const engine::FieldSource& fields) {
+  onRecord(symbolId, recordEventType(), fields);
+}
+
 } // namespace krn
