@@ -1285,8 +1285,9 @@ TEST_F(ComposedChain, FanInAsFirstPipelineStageWithNoNodeIsWiredExactlyLikeTheNo
 
 // A `Pack` at `pipeline[0]` with no `node` is the form `RecordTerminalTest` and
 // `ClientSessionTest` are both written in. If the placement rule were one
-// condition too broad it would refuse them, and the refusal would arrive as a
-// DIFFERENT message than D7's — so this pins which rule owns that shape.
+// condition too broad it would refuse them. Until ENC-1700 this shape was
+// refused by D7's Record-terminal check instead, so the test only pinned WHICH
+// rule refused it; with that check gone it must simply build.
 TEST_F(ComposedChain, PackAtPipelineZeroWithNoNodeIsNotAPlacementError) {
   const std::string msg = buildAndReportJson(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -1294,12 +1295,10 @@ TEST_F(ComposedChain, PackAtPipelineZeroWithNoNodeIsNotAPlacementError) {
         "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]
   })", deps_);
-  ASSERT_FALSE(msg.empty()) << "D7 still rejects a Record-valued terminal";
   EXPECT_EQ(msg.find("FAN-IN"), std::string::npos)
-      << "Pack at pipeline[0] with no `node` is the ACCEPTED placement; the "
-         "only thing wrong with it is D7's Record terminal: " << msg;
-  EXPECT_NE(msg.find("Record"), std::string::npos)
-      << "expected D7's message, got: " << msg;
+      << "Pack at pipeline[0] with no `node` is the ACCEPTED placement: " << msg;
+  EXPECT_TRUE(msg.empty())
+      << "a Record-valued terminal must build (ENC-1700); got: " << msg;
 }
 
 // ─── THE CORPUS GATE ────────────────────────────────────────────────────────
