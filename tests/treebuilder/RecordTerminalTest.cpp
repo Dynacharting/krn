@@ -315,25 +315,34 @@ TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
         "quote":{"type":"Pack","fields":{
           "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
           "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
-        "last":{"type":"Listener","streamKey":"AAPL","field":"last"}}}
+        "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}}
   })", sink);
   ASSERT_NE(chain.head, nullptr);
 
-  tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"last", 10.5}});
+  tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"trade", 10.5}});
   pool_->drain();
 
+  // The Dispatcher delivers a tick's fields in key order (ask, bid, trade), so
+  // the inner Pack completes on `bid` and the outer one on `trade`: exactly
+  // one outer record. (The field is not called `last`: that is also a builtin
+  // derived atomic the Dispatcher writes and notifies under its bare name
+  // (ENC-1008), so a Listener on it fires more than once per tick.)
   const auto recs = sink->records();
-  ASSERT_FALSE(recs.empty()) << "the outer Pack never completed";
+  {
+    std::string all;
+    for (const auto& x : recs) all += render(x) + " ";
+    ASSERT_EQ(recs.size(), 1u) << "the outer Pack must complete exactly once: " << all;
+  }
   const Record& r = recs.back();
   ASSERT_EQ(r.fields.size(), 2u) << render(r);
   EXPECT_EQ(r.fields[0].name, "quote");
-  EXPECT_EQ(r.fields[1].name, "last");
+  EXPECT_EQ(r.fields[1].name, "trade");
   const Record* inner = std::get_if<Record>(&r.fields[0].value.value);
   ASSERT_NE(inner, nullptr) << "field 'quote' must be a nested Record: " << render(r);
   expectRecord(*inner, {{"ask", 11.0}, {"bid", 10.0}}, "inner quote");
-  const double* last = std::get_if<double>(&r.fields[1].value.value);
-  ASSERT_NE(last, nullptr) << render(r);
-  EXPECT_DOUBLE_EQ(*last, 10.5);
+  const double* trade = std::get_if<double>(&r.fields[1].value.value);
+  ASSERT_NE(trade, nullptr) << render(r);
+  EXPECT_DOUBLE_EQ(*trade, 10.5);
 
   teardown(chain);
 }
@@ -381,6 +390,16 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
   auto chain = build(kOhlcRequest, sink);
   ASSERT_NE(chain.head, nullptr);
 
+  // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
+  // pool pointer, so the chain must be torn down (timer joined) and the pool
+  // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
+  // load flake becomes a use-after-free instead of a readable failure.
+  struct ChainGuard {
+    tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
+    void now() { if (!done) { done = true; teardown(c); p.drain(); } }
+    ~ChainGuard() { now(); }
+  } guard{chain, *pool_};
+
   // Bucket A: open 5, high 9, low 2, close 7.
   const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
   for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
@@ -398,12 +417,22 @@ TEST_F(RecordTerminal, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
   ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
       << "bucket B's ticks straddled a boundary";
 
-  // Let bucket B close and its emission run.
-  waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketB + kOhlcPeriodMs);
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // Let bucket B close and its emission run. Poll (bounded) for bar B's
+  // stamp rather than sleeping a fixed amount: a late timer on a loaded box
+  // then delays the test instead of failing it.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (;;) {
+    pool_->drain();
+    bool sawB = false;
+    for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
+    if (sawB || std::chrono::steady_clock::now() > deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
+  // so once its stamp is seen and the pool is drained again (drain also waits
+  // for the in-flight task), all 4 records are in.
   pool_->drain();
-  teardown(chain);
-  pool_->drain();
+  guard.now();
 
   const auto seen = sink->seen();
   std::map<std::int64_t, std::vector<Record>> byBucket;

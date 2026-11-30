@@ -1133,12 +1133,12 @@ TEST_F(ComposedChain, FanInAsAPipelineStageUnderANodeIsRefused_AllThreeTypes) {
   })", deps_);
   expectFanInRefusal(agg, "node + pipeline:[Aggregate]", "Aggregate", "pipeline[0]");
 
-  // NOTE — this case deliberately has NO trailing `Field`, so the terminal
-  // WOULD receive a Record and D7's check would fire on it too. That is what
-  // makes the `Record` assertion below load-bearing: it fails if the two checks
-  // are reordered. With a `Field` appended (as this test first had it) D7 never
-  // fires at all, the assertion is inert, and moving the ENC-1336 block after
-  // D7's killed no test — measured, mutation M8.
+  // A misplaced Pack with NO trailing `Field`: its terminal would receive a
+  // Record. Until ENC-1700 that also tripped D7's Record-terminal check, and an
+  // assertion here pinned that the placement rule ran first (mutation M8).
+  // That check is gone (SPEC specs/2026-11-30-manifest-view-plan D11), so the
+  // placement refusal is now the ONLY thing that stops this shape — which is
+  // what the assertion below pins instead.
   const std::string pack = buildAndReportJson(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Worker","fn":"last"},
@@ -1147,12 +1147,9 @@ TEST_F(ComposedChain, FanInAsAPipelineStageUnderANodeIsRefused_AllThreeTypes) {
         "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]
   })", deps_);
   expectFanInRefusal(pack, "node + pipeline:[Pack]", "Pack", "pipeline[0]");
-  EXPECT_EQ(pack.find("Record"), std::string::npos)
-      << "a MISPLACED Pack trips BOTH this rule and D7's Record-terminal rule. "
-         "It must be diagnosed as a placement problem: the fan-in check runs "
-         "first on purpose, because moving the stage is the fix and D7 will "
-         "still speak up afterwards if the terminal really would get a Record: "
-      << pack;
+  EXPECT_NE(pack.find("FAN-IN"), std::string::npos)
+      << "a MISPLACED Pack must still be refused for its placement even though "
+         "a Record-valued terminal is now legal (ENC-1700): " << pack;
 
   const std::string let = buildAndReportJson(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
