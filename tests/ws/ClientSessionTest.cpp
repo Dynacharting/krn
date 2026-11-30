@@ -784,8 +784,9 @@ TEST(ClientSessionTest, UnbucketedSubscriptionEmitsNoBucketStartMs) {
 // `subscribed` ack never arrived.
 //
 // The batch below is the case that matters: two requests, one good and one that
-// throws out of `buildForRequest` (a `Pack`-valued terminal, the ENC-1293 reject
-// reused from SubscribeRejectsRecordValuedTerminal above). The error frame must
+// throws out of `buildForRequest` (a fan-in placed as a pipeline stage under a
+// `node`, the ENC-1336 refusal; this used ENC-1293's Record-terminal reject
+// until ENC-1700 removed it). The error frame must
 // name key 7, and the surviving request must still be acked — a fix that refused
 // the whole batch would pass a weaker assertion.
 // ---------------------------------------------------------------------------
@@ -794,14 +795,15 @@ TEST(ClientSessionTest, BuildErrorInABatchNamesTheFailingRequest) {
   asio::io_context clientIoc;
   auto stream = connect(clientIoc, srv.port());
 
-  // key 6 is well-formed; key 7's Pack-valued terminal throws in buildForRequest.
+  // key 6 is well-formed; key 7's misplaced fan-in throws in buildForRequest.
   std::string req =
     R"({"type":"subscribe","requests":[)"
     R"({"key":6,"streamKey":"AAPL","field":"lastPrice"},)"
     R"({"key":7,"streamKey":"AAPL","field":"lastPrice",)"
-    R"("pipeline":[{"type":"Pack","fields":{)"
-    R"("ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},)"
-    R"("bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]}]})";
+    R"("node":{"type":"Worker","fn":"last"},)"
+    R"("pipeline":[{"type":"Aggregate","arity":2,"inputs":[)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"ask"},)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"bid"}]}]}]})";
   stream.write(asio::buffer(req));
 
   // Collect both the error and the ack, in whichever order they arrive.
@@ -825,7 +827,7 @@ TEST(ClientSessionTest, BuildErrorInABatchNamesTheFailingRequest) {
     }
   }
 
-  ASSERT_TRUE(sawError) << "expected an error frame for the Pack-terminal request";
+  ASSERT_TRUE(sawError) << "expected an error frame for the misplaced fan-in request";
   EXPECT_EQ(err.where, "build")
       << "the reject is thrown from buildForRequest and caught by the 'build' "
          "catch; got where=" << err.where;
