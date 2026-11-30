@@ -857,6 +857,137 @@ TEST(ClientSessionTest, OhlcPackTerminalPutsTheBarAndItsEpochOnTheWire) {
   stream.close(ws::close_code::normal, ec);
 }
 
+// ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the emit policy
+// over a real socket. Same OHLC request as above plus `"emit":"onBucketClose"`,
+// driven across TWO buckets. Under the default onUpdate the second bucket puts
+// four `update` frames on the wire, three of them torn (ENC-1700); under
+// onBucketClose the client must receive exactly one frame per bucket, each the
+// true bar stamped with its own bucket, and nothing more.
+TEST(ClientSessionTest, OnBucketCloseOhlcPutsExactlyOneBarPerBucketOnTheWire) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  constexpr std::int64_t kPeriodMs = 200;
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  const std::string req =
+    R"({"type":"subscribe","requests":[{"id":"bars","emit":"onBucketClose","streamKey":"OHLC2","field":"px",)"
+    R"("node":{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":200}},)"
+    R"("body":{"type":"Pack","fields":{)"
+    R"("o":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"first"}]},)"
+    R"("h":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("l":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"min"}]},)"
+    R"("c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}}]})";
+  stream.write(asio::buffer(req));
+  ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
+      << "the onBucketClose OHLC request must subscribe";
+
+  // Land a burst early in a bucket starting at or after `notBefore`.
+  auto landBurst = [&](std::int64_t notBefore,
+                       std::initializer_list<double> pxs) -> std::int64_t {
+    std::int64_t bucket = 0;
+    for (;;) {
+      const std::int64_t now = nowEpochMs();
+      const std::int64_t start = now - now % kPeriodMs;
+      if (now % kPeriodMs < kPeriodMs / 4 && start >= notBefore) { bucket = start; break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(kPeriodMs - now % kPeriodMs + 1));
+    }
+    for (double px : pxs) {
+      auto ev = std::make_shared<rapidjson::Document>();
+      ev->SetObject();
+      ev->AddMember("px", px, ev->GetAllocator());
+      krn::Event tick;
+      tick.type    = "tick";
+      tick.symbol  = "OHLC2";
+      tick.payload = std::move(ev);
+      srv.dispatcher->onTick(tick);
+    }
+    return bucket;
+  };
+
+  const std::int64_t bucketA = landBurst(0, {5.0, 9.0, 2.0, 7.0});
+  ASSERT_LT(nowEpochMs(), bucketA + kPeriodMs) << "bucket A straddled a boundary";
+  const std::int64_t bucketB = landBurst(bucketA + kPeriodMs, {10.0, 12.0, 8.0, 11.0});
+  ASSERT_EQ(bucketB, bucketA + kPeriodMs) << "skipped a bucket";
+  ASSERT_LT(nowEpochMs(), bucketB + kPeriodMs) << "bucket B straddled a boundary";
+
+  // Read every update until bucket B's bar is in, then one more bounded read
+  // that must come back empty: nothing further was driven, so any extra frame
+  // is a second record for a bucket.
+  std::vector<std::string> updates;
+  for (;;) {
+    std::string f = readUntilType(stream, "update", std::chrono::seconds(3));
+    ASSERT_FALSE(f.empty()) << "bucket B's bar never arrived; got " << updates.size();
+    updates.push_back(f);
+    rapidjson::Document d;
+    d.Parse(f.c_str());
+    if (d.IsObject() && d.HasMember("bucketStartMs") && d["bucketStartMs"].IsInt64() &&
+        d["bucketStartMs"].GetInt64() == bucketB)
+      break;
+    ASSERT_LT(updates.size(), 8u) << "runaway updates";
+  }
+  const std::string extra = readFrameBounded(stream, std::chrono::milliseconds(2 * kPeriodMs));
+  EXPECT_TRUE(extra.empty()) << "a further frame after bar B: " << extra;
+
+  ASSERT_EQ(updates.size(), 2u) << "expected exactly one update per bucket";
+  struct Bar { std::int64_t bucket; double o, h, l, c; };
+  const Bar expected[] = {{bucketA, 5, 9, 2, 7}, {bucketB, 10, 12, 8, 11}};
+  for (std::size_t i = 0; i < 2; ++i) {
+    rapidjson::Document upd;
+    upd.Parse(updates[i].c_str());
+    ASSERT_FALSE(upd.HasParseError()) << updates[i];
+    EXPECT_EQ(upd["bucketStartMs"].GetInt64(), expected[i].bucket) << updates[i];
+    ASSERT_TRUE(upd.HasMember("value") && upd["value"].IsObject()) << updates[i];
+    const auto& v = upd["value"];
+    EXPECT_DOUBLE_EQ(v["o"].GetDouble(), expected[i].o) << updates[i];
+    EXPECT_DOUBLE_EQ(v["h"].GetDouble(), expected[i].h) << updates[i];
+    EXPECT_DOUBLE_EQ(v["l"].GetDouble(), expected[i].l) << updates[i];
+    EXPECT_DOUBLE_EQ(v["c"].GetDouble(), expected[i].c) << updates[i];
+    EXPECT_STREQ(upd["requestId"].GetString(), "bars");
+  }
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// ENC-1720: an invalid emit policy rejects that request over the wire, naming
+// the field and attributed to the request; the session stays usable.
+TEST(ClientSessionTest, SubscribeRejectsInvalidEmitPolicyNamingTheField) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  for (const char* bad : {R"("emit":"sometimes")", R"("emit":7)",
+                          R"("emit":"onBucketClose")"}) {   // last: no Pack
+    const std::string req =
+      R"({"type":"subscribe","requests":[{"id":"bad","streamKey":"EMT","field":"px",)"
+      + std::string(bad) + R"(}]})";
+    stream.write(asio::buffer(req));
+    auto frame = readFrameBounded(stream, std::chrono::seconds(2));
+    ASSERT_FALSE(frame.empty()) << "no frame for " << bad;
+    auto err = expectErrorFrame(frame);
+    EXPECT_NE(err.message.find("'emit'"), std::string::npos)
+        << bad << " -> " << err.message;
+    EXPECT_TRUE(err.hasRequestId) << bad;
+    EXPECT_EQ(err.requestId, "bad");
+  }
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"id":"good","emit":"onUpdate","streamKey":"EMT","field":"px"}]})")));
+  EXPECT_EQ(readUntilType(stream, "subscribed", std::chrono::seconds(2)),
+            R"({"type":"subscribed","requestId":"good"})")
+      << "onUpdate is accepted and the ack is unchanged";
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
 // ---------------------------------------------------------------------------
 // ENC-1396: a rejection must name the request it belongs to.
 //
