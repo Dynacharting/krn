@@ -289,3 +289,34 @@ TEST(JsonValidatorStreamLabelsTest, ValidateRequestAcceptsAndChecksLabels) {
     auto bad = parseDoc(R"({"id":"r1","name":7,"tree":{}})");
     EXPECT_THROW(JsonValidator::validateRequest(bad), std::runtime_error);
 }
+
+// ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the emit policy.
+TEST(JsonValidatorEmitPolicyTest, AbsentIsOnUpdateAndBothSpellingsParse) {
+    EXPECT_EQ(JsonValidator::parseEmitPolicy(parseDoc(R"({})")), EmitPolicy::OnUpdate);
+    EXPECT_EQ(JsonValidator::parseEmitPolicy(parseDoc(R"({"emit":"onUpdate"})")),
+              EmitPolicy::OnUpdate);
+    EXPECT_EQ(JsonValidator::parseEmitPolicy(parseDoc(R"({"emit":"onBucketClose"})")),
+              EmitPolicy::OnBucketClose);
+}
+
+TEST(JsonValidatorEmitPolicyTest, InvalidPolicyIsRejectedNamingTheField) {
+    for (const char* bad : {R"({"emit":"onClose"})", R"({"emit":""})",
+                            R"({"emit":"onbucketclose"})", R"({"emit":1})",
+                            R"({"emit":null})", R"({"emit":["onUpdate"]})",
+                            R"({"emit":"onUpdate\u0000x"})"}) {
+        try {
+            (void)JsonValidator::parseEmitPolicy(parseDoc(bad));
+            ADD_FAILURE() << "accepted " << bad;
+        } catch (const std::runtime_error& ex) {
+            EXPECT_NE(std::string(ex.what()).find("'emit'"), std::string::npos)
+                << bad << " -> " << ex.what();
+        }
+    }
+}
+
+TEST(JsonValidatorEmitPolicyTest, ValidateRequestChecksEmit) {
+    EXPECT_NO_THROW(JsonValidator::validateRequest(
+        parseDoc(R"({"id":"r1","emit":"onBucketClose","tree":{}})")));
+    EXPECT_THROW(JsonValidator::validateRequest(
+        parseDoc(R"({"id":"r1","emit":"x","tree":{}})")), std::runtime_error);
+}

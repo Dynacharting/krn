@@ -885,15 +885,19 @@ TEST(ClientSessionTest, OnBucketCloseOhlcPutsExactlyOneBarPerBucketOnTheWire) {
   ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
       << "the onBucketClose OHLC request must subscribe";
 
-  // Land a burst early in a bucket starting at or after `notBefore`.
+  // Land a burst early in a bucket starting at or after `notBefore` — but not
+  // in its first 10 ms, so the previous bucket's timer flush has fired before
+  // these ticks reach the window (else they would be counted in that bucket).
   auto landBurst = [&](std::int64_t notBefore,
                        std::initializer_list<double> pxs) -> std::int64_t {
     std::int64_t bucket = 0;
     for (;;) {
       const std::int64_t now = nowEpochMs();
-      const std::int64_t start = now - now % kPeriodMs;
-      if (now % kPeriodMs < kPeriodMs / 4 && start >= notBefore) { bucket = start; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(kPeriodMs - now % kPeriodMs + 1));
+      const std::int64_t into = now % kPeriodMs;
+      const std::int64_t start = now - into;
+      if (into >= 10 && into < kPeriodMs / 4 && start >= notBefore) { bucket = start; break; }
+      const std::int64_t wait = into < 10 ? 10 - into : kPeriodMs - into + 10;
+      std::this_thread::sleep_for(std::chrono::milliseconds(wait));
     }
     for (double px : pxs) {
       auto ev = std::make_shared<rapidjson::Document>();
