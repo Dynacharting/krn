@@ -164,6 +164,13 @@ void WsBridge::handleSubscribe(const std::string& connId, const rapidjson::Docum
       node.CopyFrom(r["node"], a);
       rq.AddMember("node", node, a);
     }
+    // ENC-1720 (D13): forward the emit policy verbatim; buildForRequest
+    // validates and applies it.
+    if (r.HasMember("emit")) {
+      rapidjson::Value emit;
+      emit.CopyFrom(r["emit"], a);
+      rq.AddMember("emit", emit, a);
+    }
 
     // Validate pipeline/stages/node sub-trees before building.
     try {

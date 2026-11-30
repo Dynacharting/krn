@@ -731,6 +731,15 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
       node.CopyFrom(r["node"], a);
       rq.AddMember("node", node, a);
     }
+    // ENC-1720 / SPEC 2026-11-30-manifest-view-plan D13: the request's emit
+    // policy, forwarded verbatim (whatever its type) so `buildForRequest` is
+    // the one place that validates and applies it. Absent stays absent, so an
+    // undeclared request builds exactly as before.
+    if (r.HasMember("emit")) {
+      ::rapidjson::Value emit;
+      emit.CopyFrom(r["emit"], a);
+      rq.AddMember("emit", emit, a);
+    }
 
     // Validate pipeline/stages/node sub-trees before building
     try {
