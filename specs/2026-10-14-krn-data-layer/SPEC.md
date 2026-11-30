@@ -151,6 +151,16 @@ have run, **on the 2000-row real T5 sample only**. They give **no `B2 ≥ B1` ve
 transport choice**; both wait for a multi-granule sample, and B2 is re-measured after
 ENC-1631. Numbers and scope: §5, *B1 and B2 on the T5 sample*.
 
+*D13 amendment, 2026-11-30 — B2 step 4 is canceled (ENC-1626).* The B2 harness keeps steps
+1, 2, 3 and 5; it has no step 4 and none is owed. Step 4 (interned `SymbolId`s on the value
+path instead of ticker strings) was scoped at ~13–14h across krn and krn-data — four tickets,
+not one — for an expected gain of a few percent: tickers fit `std::string`'s small-string
+buffer, so the per-value "copy" is 32 bytes, not an allocation, and that gain would likely be
+invisible on the sample. The real per-call cost the scoping found was not symbol-related —
+`computeAndStoreAtomics` copying the whole listener map on every call — and that is already
+fixed by ENC-1634 (copy-on-write listener snapshots, krn #118). Reopen only if a multi-granule
+B2 profile shows symbol handling as a measurable share of the value path.
+
 **D14 — Two deployment profiles, so ClickHouse being required is not a contradiction.**
 Research/ingest runs a single-node self-hosted ClickHouse by design; the client profile is
 live-only or reads a central L1 over the wire with no local store. Parquet and DuckDB are
@@ -581,7 +591,7 @@ Follow-ups filed by T7/T9:
 |---|---|---|---|---|
 | ENC-1624 | ingest appends to history and recomputes atomics once per Listener — **Done**, krn #112 | krn | 2 | — |
 | ENC-1625 | B2 step 3 — inline DAG drive | krn | 4 | ENC-1631 |
-| ENC-1626 | B2 step 4 — interned symbols on the value path | krn | 4 | ENC-1631 |
+| ENC-1626 | B2 step 4 — interned symbols on the value path — **Canceled** 2026-11-30, see D13 | krn | 4 | ENC-1631 |
 | ENC-1627 | B2 step 5 — store-write elision | krn | 4 | ENC-1631 |
 | ENC-1628 | a `FieldSource` for BookRecords, so B2 can drive the mbo half | krn-data | 3 | — |
 | ENC-1629 | `check_no_compute.py` ignores `STACK_PORT_OFFSET` | krn-data | 1 | — |
