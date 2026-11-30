@@ -944,12 +944,15 @@ TEST(ClientSessionTest, BuildErrorOnStringIdRequestNamesRequestId) {
   asio::io_context clientIoc;
   auto stream = connect(clientIoc, srv.port());
 
+  // A misplaced fan-in (ENC-1336) is the build error; this used ENC-1293's
+  // Record-terminal reject until ENC-1700 removed it.
   std::string req =
     R"({"type":"subscribe","requests":[)"
     R"({"id":"r-AAPL-packed","streamKey":"AAPL","field":"lastPrice",)"
-    R"("pipeline":[{"type":"Pack","fields":{)"
-    R"("ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},)"
-    R"("bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}]}]})";
+    R"("node":{"type":"Worker","fn":"last"},)"
+    R"("pipeline":[{"type":"Aggregate","arity":2,"inputs":[)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"ask"},)"
+    R"({"type":"Listener","streamKey":"AAPL","field":"bid"}]}]}]})";
   stream.write(asio::buffer(req));
 
   auto frame = readFrameBounded(stream, std::chrono::seconds(2));
