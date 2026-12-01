@@ -45,11 +45,15 @@ public:
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
+  // How many input values `fn_` can see per symbol — the Worker's history
+  // depth for chart fill (ENC-1764, SPEC D-p).
+  static constexpr std::size_t kMaxAccumulated = 1000;
+
 private:
   Fn fn_;
   std::shared_ptr<INode> downstream_;
 
-  static constexpr std::size_t MAX_ACC     = 1000;
+  static constexpr std::size_t MAX_ACC     = kMaxAccumulated;
   static constexpr std::size_t MAX_SYMBOLS = 10000;
 
   std::atomic<bool> stopping_{false};

@@ -6,6 +6,8 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "krn/engine/FillDeclaration.hpp"
+
 namespace krn {
 
 // Minimal, thread-safe registry that lets AtomicAccessor resolve keys by namespace (prefix before first '.')
@@ -26,16 +28,57 @@ public:
     map()[ns] = std::move(fn);
   }
 
-  // Remove a namespace; returns true if something was erased
+  // ENC-1764 — register a provider together with its fill declaration
+  // (`krn/engine/FillDeclaration.hpp`). A provider registered through the
+  // two-argument overload above keeps whatever it had declared before.
+  static void registerNamespace(const std::string& ns, ProviderFn fn,
+                                engine::ComponentFillFn fill) {
+    std::lock_guard<std::mutex> lk(mx());
+    map()[ns] = std::move(fn);
+    if (fill) fills()[ns] = std::move(fill);
+  }
+
+  // Remove a namespace and its fill declaration; returns true if a provider
+  // was erased.
   static bool unregisterNamespace(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
+    fills().erase(ns);
     return map().erase(ns) > 0;
   }
 
-  // Clear all providers (primarily for tests or full reinit)
+  // Clear all providers and their fill declarations (tests or full reinit)
   static void clear() {
     std::lock_guard<std::mutex> lk(mx());
     map().clear();
+    fills().clear();
+  }
+
+  // ENC-1764 — declare whether namespace `ns`'s provider is replayable and its
+  // history depth. A provider is read when a value is read, with no event time
+  // of its own (SPEC §2.4 item 1), so it is replayable only when data triggers
+  // the read and its value is a function of the data replayed (D-o). A
+  // provider with no declaration makes every tree that reads it unfillable.
+  static void declareFill(const std::string& ns, engine::ComponentFillFn fill) {
+    if (!fill) return;
+    std::lock_guard<std::mutex> lk(mx());
+    fills()[ns] = std::move(fill);
+  }
+  static void declareFill(const std::string& ns, engine::FillDeclaration decl) {
+    declareFill(ns, engine::ComponentFillFn{
+                      [d = std::move(decl)](const util::Config&) { return d; }});
+  }
+
+  // True iff a provider is registered for namespace `ns` (no '.').
+  static bool hasNamespace(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    return map().count(ns) > 0;
+  }
+
+  // A copy of `ns`'s declaration, or an empty function when there is none.
+  static engine::ComponentFillFn fillDeclaration(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    auto it = fills().find(ns);
+    return it == fills().end() ? engine::ComponentFillFn{} : it->second;
   }
 
   // Try to resolve and evaluate a key of the form "<ns>.<rest>"
@@ -92,6 +135,10 @@ public:
   }
 
 private:
+  static std::unordered_map<std::string, engine::ComponentFillFn>& fills() {
+    static std::unordered_map<std::string, engine::ComponentFillFn> instance;
+    return instance;
+  }
   static std::unordered_set<std::string>& pipelineOnly() {
     static std::unordered_set<std::string> instance;
     return instance;
