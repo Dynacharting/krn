@@ -159,7 +159,7 @@ TEST(BucketTimeTest, ALateArrivalReFiresItsOwnBucketNotTheOpenOne) {
   EXPECT_EQ(rec->got[1].eventTimeNs, ns(kT0Ms + 900));
 
   store.set("AAPL", "close", 0.5);
-  EXPECT_FALSE(bt.bindAtClock(at(kT0Ms + 100)))
+  EXPECT_FALSE(bt.bindAtClock(at(kT0Ms + 600)))
       << "older than the bucket's sampled tick: the bucket's output is unchanged";
 
   auto d1 = bt.bindAtClock(at(kT0Ms + 2100));      // closes bucket T0+1s

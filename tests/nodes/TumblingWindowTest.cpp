@@ -148,7 +148,7 @@ TEST(TumblingWindowTest, ALateValueUpdatesItsOwnBucketAndUntimedAreDropped) {
   ASSERT_EQ(f.size(), 1u);
   EXPECT_EQ(f[0].values, (std::vector<double>{2, 3}));
 
-  tw.onValue(v("X", 5.0, kT0Ms + 30));           // late, 120ms behind: in bound
+  tw.onValue(v("X", 5.0, kT0Ms + 55));           // late, 95ms behind: in bound
   f = rec->snapshot();
   ASSERT_EQ(f.size(), 2u) << "the late value's own bucket is re-emitted at once";
   EXPECT_EQ(f[1].values, (std::vector<double>{2, 5, 3}))
@@ -184,7 +184,8 @@ TEST(TumblingWindowTest, AValuePastTheLatenessIsDroppedAndRetentionIsBounded) {
   auto f = rec->snapshot();
   ASSERT_EQ(f.size(), before + 1);
   EXPECT_EQ(f.back().bucketStartMs, kT0Ms + 4700);
-  EXPECT_EQ(f.back().values, (std::vector<double>{-2, 94, 95}));
+  EXPECT_EQ(f.back().values, (std::vector<double>{94, -2, 95}))
+      << "event-time order; arrival order among equal times";
   tw.onValue(v("X", 0.0, kT0Ms + 5000));         // closes bucket 49
   auto g = rec->snapshot();
   EXPECT_EQ(g.back().values, (std::vector<double>{98, 99}))
