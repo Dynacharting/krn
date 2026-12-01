@@ -366,6 +366,7 @@ set(KRN_SYNTHETIC_SOURCES
 list(TRANSFORM KRN_SYNTHETIC_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
 set(KRN_SYNTHETIC_HEADERS
   plugins/reference/include/krn/reference/ReferenceComputer.hpp
+  plugins/reference/include/krn/reference/LogicalClock.hpp
   plugins/reference/include/krn/reference/ReferenceConnector.hpp
   plugins/reference/include/krn/reference/SyntheticConnector.hpp
 )
@@ -466,6 +467,7 @@ if (KRN_BUILD_TESTS)
   # links krn_engine (ENC-1562; krn_engine_isolation check D enforces it).
   set(KRN_TEST_SOURCES
     tests/connection/ConnectionTest.cpp
+    tests/connectors/ConnectorEventTimeTest.cpp
     tests/connectors/SyntheticConnectorTest.cpp
     tests/context/ContextTest.cpp
     tests/core/AtomicStoreCapsTest.cpp
@@ -650,6 +652,14 @@ if (KRN_BUILD_TESTS AND TARGET krn_engine_server AND Python3_Interpreter_FOUND)
             "${PROJECT_SOURCE_DIR}/tests/scripts/engine_server_reference_test.py"
             "$<TARGET_FILE:krn_engine_server>")
   set_tests_properties(krn_engine_server_reference PROPERTIES TIMEOUT 120)
+
+  # ENC-1803: windows over the reference plugin's streams fire on the
+  # connectors' logical clock, identically across two server runs.
+  add_test(NAME krn_engine_server_window
+    COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/scripts/engine_server_window_test.py"
+            "$<TARGET_FILE:krn_engine_server>")
+  set_tests_properties(krn_engine_server_window PROPERTIES TIMEOUT 120)
 
   add_test(NAME krn_port_conflict_ws
     COMMAND "${Python3_EXECUTABLE}"
