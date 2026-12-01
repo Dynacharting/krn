@@ -35,7 +35,6 @@
 // keys through and its sub-nodes, if any, are not visited.
 
 #include <cstddef>
-#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,15 +61,8 @@ struct KeyFlowState {
   // build (`refuseMemberwise`). Never approximated. A node that buckets or
   // joins into one value per key (`BucketTime`, `TumblingWindow`, `Pack`)
   // clears it; every other node passes it on. Lift it once Q5 delivers a
-  // tuple as one unit. A Let binding read by two or more Refs is fanned out
-  // through a Tee too, so its Refs are member-wise the same way.
+  // tuple as one unit.
   std::string            memberwiseAt;
-  // ENC-1840 — every key a value here MAY carry at runtime: a superset of
-  // `keys`. `keys` is what every output reliably carries (the schema); a
-  // mid-chain Listener or a keyed branch merged beside a keyless one reports
-  // no keys, yet the keyed values still pass through with their bucket. The
-  // member-wise and rollup checks read this, so they cannot be hidden that way.
-  std::vector<OutputKey> mayKeys;
 };
 
 class KeyFlowContext {
@@ -92,10 +84,8 @@ public:
   // Let / Ref. `enterScope` makes `bindings` (a JSON object) visible to the
   // sub-flows that follow, each binding fed `in`; `leaveScope` pops it. A Ref
   // resolves to what its binding emits, evaluated in the binding's own scope.
-  // `body` (ENC-1840) is the Let's body: a binding that two or more of its
-  // Refs read is fanned out through a Tee, so those Refs are member-wise.
   void enterScope(const rapidjson::Value& bindings, const KeyFlowState& in,
-                  const std::string& path, const rapidjson::Value* body = nullptr);
+                  const std::string& path);
   void leaveScope();
   KeyFlowState ref(const std::string& name, const std::string& path);
 
@@ -105,21 +95,11 @@ public:
   static void refuseMemberwise(const KeyFlowState& in, const std::string& type,
                                const std::string& path);
 
-  // ENC-1840. Throws if `in` may carry an event-time key whose grid the
-  // window period `periodNs` of the rollup `type` at `path` is not a whole
-  // multiple of. Only then does an upstream bucket — whose emissions carry the
-  // event time of its latest value — always fall in ONE downstream bucket, so
-  // a re-sent copy replaces its earlier view instead of landing in another
-  // bucket and being counted twice.
-  static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
-                                     const std::string& type, const std::string& path);
-
 private:
   struct Scope {
     const rapidjson::Value* bindings;
     KeyFlowState            in;
     std::string             path;
-    const rapidjson::Value* body;   // for counting Refs (ENC-1840); may be null
   };
   std::vector<Scope> scopes_;
   int                depth_ { 0 };

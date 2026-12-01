@@ -1743,14 +1743,12 @@ void registerBuiltinNodeTypes() {
     // Mid-chain it also forwards what reaches it, so its output mixes keyed
     // and keyless values — which, as at any merge, carries no keys.
     // ENC-1840: a mid-chain Listener forwards what reaches it, so member-wise
-    // and keyed values (KeyFlowState::memberwiseAt, mayKeys) still pass
-    // through it, though its output reliably carries no key.
+    // values (KeyFlowState::memberwiseAt) still pass through it.
     NodeTypeRegistry::declareKeyFlow("Listener",
       [](const rapidjson::Value&, const KeyFlowState& in, KeyFlowContext&,
          const std::string&) {
         KeyFlowState out;
         out.memberwiseAt = in.memberwiseAt;
-        out.mayKeys      = in.mayKeys;
         return out;
       });
 
@@ -1815,7 +1813,7 @@ void registerBuiltinNodeTypes() {
         KeyFlowState out = ctx.merge(b);
         if (memberwiseType && b.size() >= 2) {
           bool keyed = false;
-          for (const auto& br : b) keyed = keyed || !br.second.mayKeys.empty();
+          for (const auto& br : b) keyed = keyed || !br.second.keys.empty();
           if (keyed) out.memberwiseAt = std::string(memberwiseType) + " at " + path;
         }
         return out;
@@ -1833,8 +1831,6 @@ void registerBuiltinNodeTypes() {
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
         KeyFlowContext::refuseMemberwise(in, "TumblingWindow", path);
-        const std::int64_t ms = intOr(v, "ms", intOr(v, "periodMs", 0));
-        KeyFlowContext::refuseMisalignedRollup(in, ms * 1'000'000, "TumblingWindow", path);
         return ctx.declared(v, path);
       });
     NodeTypeRegistry::declareKeyFlow("Worker",
@@ -1881,7 +1877,7 @@ void registerBuiltinNodeTypes() {
         auto bnd  = v.FindMember("bindings");
         auto body = v.FindMember("body");
         if (bnd == v.MemberEnd() || body == v.MemberEnd()) return in;
-        ctx.enterScope(bnd->value, in, path, &body->value);
+        ctx.enterScope(bnd->value, in, path);
         KeyFlowState out;
         try {
           out = ctx.flow(body->value, in, path + ".body");

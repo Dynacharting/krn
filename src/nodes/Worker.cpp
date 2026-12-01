@@ -1,6 +1,5 @@
 #include "krn/nodes/Worker.hpp"
 #include "krn/util/Logger.hpp"
-#include "krn/util/Metrics.hpp"
 
 #include <cstddef>
 #include <optional>
@@ -37,7 +36,6 @@ void Worker::onValue(const StreamValue& sv) {
     std::size_t i = a.vals.size();
     std::optional<ArgType> replaced;   // the old view, to undo on a throw
     std::int64_t replacedEt = 0;
-    bool tooLate = false;
     if (key != 0) {
       bool found = false;
       for (std::size_t j = a.keys.size(); j > 0; --j) {
@@ -54,31 +52,31 @@ void Worker::onValue(const StreamValue& sv) {
         while (i > 0 && a.keys[i - 1] > key) --i;
       }
     }
-    // A value whose output window reaches back past what was already trimmed
-    // cannot be recomputed as the newer-only run would (that run still held
-    // those entries). Only a re-send further back than MAX_ACC entries gets
-    // here: drop it, loudly, rather than emit a miscounted view.
-    if (a.trimmed && i + 1 < MAX_ACC) {
-      if (replaced) { a.vals[i] = std::move(*replaced); a.ets[i] = replacedEt; }
-      tooLate = true;
-    }
-    if (!tooLate && !replaced) {
+    if (!replaced) {
       a.vals.insert(a.vals.begin() + static_cast<std::ptrdiff_t>(i), sv.value);
       a.keys.insert(a.keys.begin() + static_cast<std::ptrdiff_t>(i), key);
       a.ets.insert(a.ets.begin() + static_cast<std::ptrdiff_t>(i), sv.eventTimeNs);
+    }
+
+    if (a.vals.size() > MAX_ACC) {
+      const std::size_t drop = a.vals.size() - MAX_ACC;
+      a.vals.erase(a.vals.begin(), a.vals.begin() + static_cast<std::ptrdiff_t>(drop));
+      a.keys.erase(a.keys.begin(), a.keys.begin() + static_cast<std::ptrdiff_t>(drop));
+      a.ets.erase(a.ets.begin(), a.ets.begin() + static_cast<std::ptrdiff_t>(drop));
+      // The new value itself fell off the front (an old key inserted into a
+      // full accumulator): no output's prefix holds it, so nothing changes.
+      if (i < drop) return;
+      i -= drop;
     }
 
     // Recompute this entry's output and, when it was not appended, every later
     // keyed entry's: their prefix changed with it. In key order, each under
     // its own key and event time — what the Worker emits for those keys had it
     // seen only this (newer) copy.
-    // Each output runs over its own last MAX_ACC entries, as it did when it
-    // was first emitted.
-    if (!tooLate) try {
+    try {
       for (std::size_t j = i; j < a.vals.size(); ++j) {
         if (j != i && a.keys[j] == 0) continue;   // an unkeyed output has no key to re-send
-        const std::size_t from = (j + 1 > MAX_ACC) ? j + 1 - MAX_ACC : 0;
-        ArgType out = fn_(Span<const ArgType>(a.vals.data() + from, j + 1 - from));
+        ArgType out = fn_(Span<const ArgType>(a.vals.data(), j + 1));
         // ENC-1280: the emit belongs to its entry's bucket even though the
         // accumulator spans several inputs.
         outs.push_back(StreamValue{ sv.symbol, std::move(out), a.keys[j], a.ets[j] });
@@ -99,31 +97,7 @@ void Worker::onValue(const StreamValue& sv) {
                               {{"symbol", sv.symbol}, {"err", ex.what()}});
       return;
     }
-    if (tooLate) {
-      // fall through to the warning below, outside the lock
-    } else {
-      // Hold MAX_ACC entries of history behind every re-sendable one. Trim
-      // only after the outputs are computed, so a throw above undoes cleanly.
-      if (a.vals.size() > HOLD) {
-        const auto drop = static_cast<std::ptrdiff_t>(a.vals.size() - HOLD);
-        a.vals.erase(a.vals.begin(), a.vals.begin() + drop);
-        a.keys.erase(a.keys.begin(), a.keys.begin() + drop);
-        a.ets.erase(a.ets.begin(), a.ets.begin() + drop);
-        a.trimmed = true;
-      }
-      ds = downstream_;
-    }
-  }
-
-  if (tooLate) {
-    lateDropped_.fetch_add(1, std::memory_order_relaxed);
-    krn::util::MetricRegistry::instance().increment("worker.late_dropped");
-    if (!warnedLate_.exchange(true, std::memory_order_relaxed))
-      krn::util::logger().log(krn::util::LogLevel::Warn,
-        "Worker: dropping a re-sent bucket older than its held history "
-        "(more than MAX_ACC entries back); counted in worker.late_dropped",
-        {{"symbol", sv.symbol}});
-    return;
+    ds = downstream_;
   }
 
   if (ds)

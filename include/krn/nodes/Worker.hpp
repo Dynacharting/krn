@@ -65,27 +65,12 @@ public:
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
-  // ENC-1840: re-sent buckets dropped because their output window reached
-  // back past the held history (see HOLD).
-  std::uint64_t lateDropped() const noexcept {
-    return lateDropped_.load(std::memory_order_relaxed);
-  }
-
 private:
   Fn fn_;
   std::shared_ptr<INode> downstream_;
 
   static constexpr std::size_t MAX_ACC     = 1000;
   static constexpr std::size_t MAX_SYMBOLS = 10000;
-  // ENC-1840: entries HELD per symbol. `fn_` still sees at most MAX_ACC (the
-  // window ending at each output's entry); the extra MAX_ACC is the history a
-  // re-sent older entry's window, and every later window, needs to be
-  // recomputed exactly. A re-send further back than that is dropped and
-  // counted, never miscounted.
-  static constexpr std::size_t HOLD        = 2 * MAX_ACC;
-
-  std::atomic<bool> warnedLate_{false};
-  std::atomic<std::uint64_t> lateDropped_{0};
 
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
@@ -95,7 +80,6 @@ private:
     std::vector<ArgType>      vals;
     std::vector<std::int64_t> keys;
     std::vector<std::int64_t> ets;
-    bool                      trimmed = false;   // anything ever dropped off the front
   };
   std::unordered_map<std::string, Acc> acc_;
 };
