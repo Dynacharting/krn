@@ -467,6 +467,7 @@ if (KRN_BUILD_TESTS)
   # links krn_engine (ENC-1562; krn_engine_isolation check D enforces it).
   set(KRN_TEST_SOURCES
     tests/connection/ConnectionTest.cpp
+    tests/connectors/ConnectorEventTimeTest.cpp
     tests/connectors/SyntheticConnectorTest.cpp
     tests/context/ContextTest.cpp
     tests/core/AtomicStoreCapsTest.cpp
