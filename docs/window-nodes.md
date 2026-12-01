@@ -130,7 +130,12 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   and the Dispatcher has already written it to the store when it arrives — so
   the pull child (an `AtomicAccessor`) is sampled at *every* value, on the
   clock's thread (ENC-1335), and the bucket keeps its latest sample. A minute's
-  bar shows that minute's last value, never the next minute's first.
+  bar shows that minute's last value, never the next minute's first. This
+  holds when the timer is clocked on the ingress thread — fed by the head
+  `Listener` or a join's clock, or anywhere in a pool-less / inline-drive
+  replay. A timer placed *after* a push node (a `Worker`, say) in a live pooled
+  session is clocked on the strand's executor, where the store may already hold
+  a later tick; there the sample is "as of when the executor ran".
 - **Empty buckets fire nothing**, exactly as `TumblingWindow` emits nothing for
   them. A gap of k boundaries is one pulse (the bucket that had data), so the
   work per value is bounded whatever the timestamp jump. Flat bars across a

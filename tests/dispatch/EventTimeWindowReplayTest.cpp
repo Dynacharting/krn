@@ -259,8 +259,14 @@ TEST(EventTimeWindowReplay, ATimerOnATimersBindPathIsRefused) {
     d.Parse(json);
     ASSERT_FALSE(d.HasParseError()) << json;
     const std::size_t before = disp.subscriptionCount();
-    EXPECT_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>()),
-                 std::exception) << json;
+    std::string why;
+    try {
+      tree::buildForRequest(d, deps, std::make_shared<Sink>());
+    } catch (const std::exception& ex) {
+      why = ex.what();
+    }
+    EXPECT_NE(why.find("event-time timer"), std::string::npos)
+        << "refused for the wrong reason (or not at all): '" << why << "' " << json;
     EXPECT_EQ(disp.subscriptionCount(), before)
         << "a refused build left a Listener subscribed: " << json;
   }
