@@ -119,7 +119,7 @@ TEST(BucketStartStampTest, StampIsTheFloorAlignedBucketContainingTheInstant) {
   const std::int64_t periodMs = 250;
   const std::int64_t base = 1789000000000LL;   // on the 250 ms grid
   for (std::int64_t off = 0; off < periodMs * 3; ++off) {
-    for (std::int64_t sub : {0LL, 1LL, kMsNs - 1}) {
+    for (std::int64_t sub : {std::int64_t{0}, std::int64_t{1}, kMsNs - 1}) {
       const std::int64_t tNs = (base + off) * kMsNs + sub;
       const auto startMs =
           eventtime::bucketStartMs(eventtime::bucketIndex(tNs, periodMs), periodMs);
