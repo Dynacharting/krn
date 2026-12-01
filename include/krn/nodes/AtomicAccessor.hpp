@@ -25,6 +25,10 @@ public:
   bool samplesAtClock() const noexcept override { return true; }
   std::function<void()> bindAtClock(const StreamValue& clock) override;
 
+  // ENC-1764: warmed up once its key has a value — the store's last value of
+  // a field may be arbitrarily old, so no span or count can plan it.
+  std::optional<bool> warmupSatisfied() const noexcept override;
+
 private:
   std::string symbol_;
   std::string field_;

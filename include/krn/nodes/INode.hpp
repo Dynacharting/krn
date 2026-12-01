@@ -1,6 +1,7 @@
 // include/krn/nodes/INode.hpp
 #pragma once
 #include <functional>
+#include <optional>
 
 #include "krn/StreamValue.hpp"
 #include "krn/AtomicStore.hpp"
@@ -121,6 +122,22 @@ public:
   // timer bound that way loses the pulses it fires. So a timer refuses such a
   // child on its bind path (the build fails loudly instead of emitting nothing).
   virtual bool bindAdvancesClock() const noexcept { return false; }
+
+  // ENC-1764 (chart-fill SPEC D-p, decision A): THE WARM-UP-SATISFIED CONTRACT.
+  // A node whose fill declaration sets `reportsWarmup` cannot have its warm-up
+  // planned from a span or a count — it holds state of unbounded age (a last
+  // value, a join barrier) or counts values that a filter or a window upstream
+  // re-rates. So it answers here, during replay: true once it has seen the
+  // history its declaration names, false until then. The region evaluator
+  // asks (through `engine::WarmupLedger`) when the replay reaches the region's
+  // lower edge, and widens the replay backward by whole ingested windows until
+  // every such node says true; if the data runs out first, the affected
+  // buckets are answered as no data.
+  //
+  // `nullopt` = this node does not report. For a node that declares
+  // `reportsWarmup`, that is a defect the ledger surfaces, never "satisfied".
+  // Called on the replay thread between values, never concurrently with them.
+  virtual std::optional<bool> warmupSatisfied() const noexcept { return std::nullopt; }
 };
 
 } // namespace krn

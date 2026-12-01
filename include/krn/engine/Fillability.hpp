@@ -1,4 +1,7 @@
 #pragma once
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -6,6 +9,7 @@
 
 #include "krn/engine/FillDeclaration.hpp"
 
+namespace krn { class INode; }
 namespace krn::util { class Config; }
 
 namespace krn::engine {
@@ -38,19 +42,77 @@ struct FillRefusal {
 };
 
 struct FillAnalysis {
-  // The summed warm-up (D-p). Meaningful only when `fillable()`.
+  // The PLANNED part of the warm-up (D-p). Meaningful only when `fillable()`.
   //
-  // Read it as: replay at least `spanNs` of event time before the region's
-  // lower edge, AND at least `count` records of the stream before that. It is
-  // an UPPER BOUND — every declared depth in the tree is added, parallel
-  // branches included, because summing everything can never come out short
-  // whatever the tree's shape, and knowing which branches are parallel would
-  // mean knowing each node type's shape. Inefficiency is accepted in v1
-  // (SPEC D-l: "keep it simple, accept inefficiency now").
+  //   * `warmup.spanNs` — the replay starts at least this much event time
+  //     before the region's lower edge: every declared span in the tree and
+  //     every computer's and read provider's span, summed.
+  //   * `warmup.count`  — and holds at least this many records of the stream
+  //     before that edge: every computer's and read provider's count, summed.
+  //     Node counts are NOT in it (they are values at a node's input, which
+  //     cannot be planned; see `reportsWarmup`).
+  //
+  // Summing everything, parallel branches included, can only over-warm,
+  // whatever the tree's shape; knowing which branches are parallel would mean
+  // knowing each node type's shape. Inefficiency is accepted in v1 (SPEC D-l).
   HistoryDepth              warmup;
+
+  // True when some node in the tree declares `reportsWarmup`: the planned
+  // warm-up is then only where the replay STARTS, and the evaluator must build
+  // the tree with a `WarmupLedger` and widen backward by whole ingested
+  // windows until `WarmupLedger::status().satisfied()` at the region's lower
+  // edge (decision A, 2026-12-01). Buckets it cannot warm before the data runs
+  // out are answered as no data (D-p, Nick 18:59Z).
+  bool                      nodesReportWarmup { false };
+
   std::vector<FillRefusal>  refusals;
 
   bool fillable() const noexcept { return refusals.empty(); }
+};
+
+// The runtime half of the warm-up contract (decision A for D-p). The region
+// evaluator creates one per replay and sets it on `tree::Deps::warmup`;
+// `tree::buildOne` then records every node it builds whose declaration sets
+// `reportsWarmup`. When the replay reaches the region's lower edge, the
+// evaluator asks `status()`:
+//
+//   * `satisfied()` — every recorded node says it has seen its history;
+//   * `pending`     — nodes that say not yet: widen the replay and run again;
+//   * `unreported`  — nodes that declare `reportsWarmup` but do not answer
+//     (`INode::warmupSatisfied()` returned nullopt): a defect in that node
+//     type, so the tree is treated as unfillable, never as satisfied.
+//
+// Entries are named "<type>#<n>", n counting from 0 in build order. Nodes are
+// held weakly; one that has been torn down is skipped. Thread-safe to record
+// into (GroupSplit builds children lazily); `status()` must be called between
+// values, on the replay thread.
+class WarmupLedger {
+public:
+  explicit WarmupLedger(const util::Config& cfg);
+  ~WarmupLedger();
+
+  void record(const std::string& type, const rapidjson::Value& spec,
+              const std::shared_ptr<INode>& node);
+
+  struct Status {
+    std::vector<std::string> pending;
+    std::vector<std::string> unreported;
+    bool satisfied() const noexcept { return pending.empty() && unreported.empty(); }
+  };
+  Status status() const;
+
+  // How many nodes are being tracked.
+  std::size_t tracked() const;
+
+private:
+  struct Entry {
+    std::string           name;
+    std::weak_ptr<INode>  node;
+  };
+  std::unique_ptr<util::Config> cfg_;
+  mutable std::mutex            mx_;
+  std::vector<Entry>            entries_;
+  std::size_t                   seen_ { 0 };
 };
 
 // The walk. Never throws: a malformed request is reported as a refusal.

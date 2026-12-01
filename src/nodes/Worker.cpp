@@ -56,4 +56,13 @@ void Worker::shutdown() noexcept {
   acc_.clear();
 }
 
+// ENC-1764: see Worker.hpp. Read on the replay thread between values.
+std::optional<bool> Worker::warmupSatisfied() const noexcept {
+  std::lock_guard<std::mutex> lk(mx_);
+  if (acc_.empty()) return false;
+  for (const auto& [sym, vec] : acc_)
+    if (vec.size() < MAX_ACC) return false;
+  return true;
+}
+
 } // namespace krn

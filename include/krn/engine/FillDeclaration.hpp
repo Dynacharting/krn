@@ -26,17 +26,20 @@ namespace krn::engine {
 // (SPEC D-e). A new type therefore needs no change anywhere in the fill path —
 // only its own declaration, written beside its registration.
 
-// How much history a component needs. Two independent components, because a
-// warm-up may be stated either way (D-p): a span of EVENT time, or a count.
+// How much history a component needs, as D-p states it: a span of EVENT time,
+// or a count.
 //
 //   * `spanNs` — event-time nanoseconds before the first output that must be
 //     correct (a window of period P needs P, to complete the bucket that
-//     straddles the region's lower edge).
-//   * `count`  — how many values the component must have seen. For a NODE it
-//     is values arriving at that node's
-//     input, which is a raw record only when nothing upstream re-rates the
-//     stream; `Fillability.cpp` documents how the walk bounds the other case.
-//     For an event computer or a provider it is raw records of the stream.
+//     straddles the region's lower edge). PLANNED: the replay starts at least
+//     the summed span before the region's lower edge.
+//   * `count`  — how many values the component must have seen.
+//       - For an event computer or a provider: raw records of the stream before
+//         the region's lower edge. PLANNED, and checked by the evaluator.
+//       - For a NODE: values arriving at that node's input. A filter, a sparse
+//         field or a window with empty buckets upstream re-rates those, so a
+//         node count cannot be planned; such a node sets `reportsWarmup` and
+//         the count is descriptive only.
 //
 // Both saturate rather than overflow, so "all of it" may be declared as the
 // maximum value.
@@ -66,6 +69,15 @@ struct FillDeclaration {
   HistoryDepth depth      {};
   std::string  reason     {};   // why not replayable; reported verbatim
 
+  // NODES ONLY — decision A for D-p (2026-12-01): warm-up that cannot be
+  // planned is CHECKED DURING REPLAY. A node that holds state of unbounded age
+  // (a last value, a join barrier) or counts values at its own input sets
+  // this and overrides `INode::warmupSatisfied()`; the region evaluator
+  // widens the replay backward by whole ingested windows until every such node
+  // reports true, and answers the buckets it cannot warm as no data. A node
+  // that sets this and does not override that method never reports satisfied.
+  bool reportsWarmup { false };
+
   // NODES ONLY — what the node reads at execution time, so the walk can follow
   // it to the components that produce it without knowing the node's shape.
   //   * `reads`   — atomic keys of the stream the node reads (pushed or
@@ -81,6 +93,11 @@ struct FillDeclaration {
     FillDeclaration f;
     f.replayable = true;
     f.depth      = d;
+    return f;
+  }
+  static FillDeclaration replayableReportingWarmup(HistoryDepth d = {}) {
+    auto f = replayableWith(d);
+    f.reportsWarmup = true;
     return f;
   }
   static FillDeclaration notReplayable(std::string why) {

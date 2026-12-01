@@ -19,6 +19,7 @@ namespace krn {
 // Forward declarations of runtime dependencies
 class AtomicStore;
 class Dispatcher;
+namespace engine { class WarmupLedger; }   // krn/engine/Fillability.hpp
 
 namespace tree {
 
@@ -89,6 +90,14 @@ namespace tree {
     // copy `Deps`, so every Pack in the DAG (Let bindings, fan-in inputs,
     // GroupSplit children) sees the same policy. See krn/nodes/EmitPolicy.hpp.
     EmitPolicy emit { EmitPolicy::OnUpdate };
+
+    // ENC-1764 (chart-fill D-p, decision A). Null in live. When set — by the
+    // region evaluator, per replay — `buildOne` records every node it builds
+    // whose fill declaration `reportsWarmup`, so the evaluator can ask whether
+    // the replay has warmed them all up (see `INode::warmupSatisfied`).
+    // Sub-builds copy `Deps`, so lazily built GroupSplit children are
+    // recorded too.
+    std::shared_ptr<engine::WarmupLedger> warmup;
   };
 
   // Result of buildForRequest – head plus the downstream chain.
