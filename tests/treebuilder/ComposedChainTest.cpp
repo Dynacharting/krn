@@ -177,6 +177,11 @@ bool hasPipeline(const rapidjson::Value& rq) {
   return false;
 }
 
+// Event times for the ENC-1761 cases: a minute-aligned epoch instant.
+constexpr std::int64_t kT0Ns      = 1'789'862'400'000'000'000LL;
+constexpr std::int64_t kSecondNs  = 1'000'000'000LL;
+constexpr std::int64_t kMinuteNs  = 60 * kSecondNs;
+
 // ─── Fixture ────────────────────────────────────────────────────────────────
 // One worker thread throughout. Nothing in this file is a race test, and a
 // single FIFO worker makes `Dispatcher::onTick`'s notification order
@@ -216,7 +221,8 @@ protected:
   }
 
   void tick(const std::string& symbol,
-            const std::vector<std::pair<std::string, double>>& fields) {
+            const std::vector<std::pair<std::string, double>>& fields,
+            std::int64_t eventTimeNs = 0) {
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     auto& al = payload->GetAllocator();
@@ -224,8 +230,9 @@ protected:
       payload->AddMember(rapidjson::Value(name.c_str(), al).Move(),
                          rapidjson::Value(value).Move(), al);
     Event ev;
-    ev.symbol  = symbol;
-    ev.payload = payload;
+    ev.symbol      = symbol;
+    ev.payload     = payload;
+    ev.eventTimeNs = eventTimeNs;   // ENC-1761: what moves a window's clock
     dispatcher_->onTick(ev);
   }
 
@@ -642,13 +649,13 @@ TEST_F(ComposedChain, EveryNodePlusPipelineEntryReachesTheTerminalOnlyViaThePipe
 // clause the rule would have broken all 162.
 //
 // ONE CORRECTION TO THE RULING, MEASURED HERE RATHER THAN ARGUED. §5 Q1 says
-// "for all 162 the head Listener IS the sole data source". That holds for 138
-// of them. It does not hold for the 24 whose head is an `Interval`:
-// `Interval::onValue` is an explicit no-op ("source node: no upstream input",
-// src/nodes/Interval.cpp) and a timer thread drives the child instead. Those 24
-// ignore the head Listener before this change and after it — which is still
-// "untouched", just not for the stated reason. The assertion below splits the
-// two groups rather than asserting the ruling's wording.
+// "for all 162 the head Listener IS the sole data source". Before ENC-1761
+// that held for 138 of them only: the 24 whose head is an `Interval` ignored
+// the head Listener and were driven by a wall-clock timer thread. Since
+// ENC-1761 (chart-fill D-f) there is no timer: the head Listener's EVENT TIME
+// is what fires an `Interval`, so the ruling now holds for all 162 — and the
+// ticks below carry event time one minute apart (every corpus period is at
+// most 60 s) so that it can be observed rather than assumed.
 TEST_F(ComposedChain, NodeOnlyCorpusRequestsAreUnaffected) {
   rapidjson::Document& doc = corpusDoc();
   ASSERT_FALSE(doc.IsNull()) << krn::testsupport::corpusNotFoundDiagnostic();
@@ -698,15 +705,19 @@ TEST_F(ComposedChain, NodeOnlyCorpusRequestsAreUnaffected) {
     // transform head that is the data source, so a value must come out.
     for (int rep = 0; rep < 3; ++rep)
       tick(rq["streamKey"].GetString(),
-           {{rq["field"].GetString(), 100.0 + rep}});
+           {{rq["field"].GetString(), 100.0 + rep}},
+           kT0Ns + rep * kMinuteNs);
     pool_->drain();
 
     const std::size_t n = sink->values().size();
     for (auto& x : chain.keepAlive) if (x) x->shutdown();
     if (chain.head) chain.head->shutdown();
 
-    if (headType == "Interval") { ++timerDriven; continue; }
-    if (n > 0) { ++driven; continue; }
+    if (n > 0) {
+      ++driven;
+      if (headType == "Interval") ++timerDriven;
+      continue;
+    }
     ++silent;
     detail += "\n      corpus_id " + std::to_string(id) + " (head " + headType +
               "): ticking the outer (" + rq["streamKey"].GetString() + ", " +
@@ -716,17 +727,17 @@ TEST_F(ComposedChain, NodeOnlyCorpusRequestsAreUnaffected) {
   EXPECT_EQ(seen, 162)
       << "expected 162 `node`-only corpus entries (SPEC §5 Q1); found " << seen;
   EXPECT_EQ(timerDriven, 24)
-      << "expected 24 Interval-headed entries, which are timer-driven and "
-         "correctly ignore the head Listener; found " << timerDriven;
+      << "expected all 24 Interval-headed entries to be fired by the head "
+         "Listener's event time; found " << timerDriven;
   EXPECT_EQ(silent, 0)
-      << silent << " of the " << (seen - timerDriven)
-      << " non-Interval `node`-only entries stopped being fed by their head "
-         "Listener.\n"
+      << silent << " of the " << seen
+      << " `node`-only entries stopped being fed by their head Listener.\n"
          "    The ENC-1290 clock rule is scoped to FAN-IN nodes; for a "
          "single-input transform the\n"
          "    outer Listener IS the data source and nothing about it may "
          "change." << detail;
-  EXPECT_EQ(driven, 138) << "138 = 47 Worker + 81 AtomicAccessor + 10 SymbolSplit";
+  EXPECT_EQ(driven, 162)
+      << "162 = 47 Worker + 81 AtomicAccessor + 24 Interval + 10 SymbolSplit";
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -930,31 +941,21 @@ TEST_F(ComposedChain, LetBoundPullOnlyJoinIsClocked) {
     EXPECT_NEAR(vals[i], kExpected[i], 1e-9) << "arrival " << i << " of " << render(vals);
 }
 
-// A timer-headed input IS self-clocked: `Interval`'s own thread drives its
-// child directly, so the request's head Listener must not drive it as well.
+// A timer-headed input is NOT self-clocked any more (ENC-1761, chart-fill
+// D-f). Before, `Interval`'s own wall-clock thread drove its child and its
+// `onValue` was a no-op, so `declaredInputIsSelfClocked` named it and the head
+// Listener never reached it. Now there is no timer: the `Interval`'s clock IS
+// the event time of the values delivered to it, so a timer-headed join input
+// must be clocked by the head Listener or it never fires at all.
 //
-// READ THIS BEFORE DELETING THE `Interval`/`BucketTime` CLAUSE FROM
-// `declaredInputIsSelfClocked`. **No behavioural test can gate that clause
-// today, and I checked** — removing it leaves this whole file green, because
-// `Interval::onValue` and `BucketTime::onValue` are explicit no-ops ("source
-// node: no upstream input"), so forwarding the clock to them is inert either
-// way. The clause is therefore DOCUMENTATION OF AN INVARIANT, not a behaviour
-// change: it says out loud what is currently true only by accident, and it is
-// what stops the next edit to `Interval::onValue` from silently double-firing
-// every timer-headed join input.
-//
-// `TimerOnValueIsANoOpWhichIsWhyTheClauseIsInert` below is the other half of
-// the pair: it pins the accident. Break the no-op and it goes red, and whoever
-// broke it lands here.
-//
-// This test pins the observable part: the accessor branch is clocked, the timer
-// branch is not driven by the clock, and with a period long enough never to
-// fire the join completes from neither.
-TEST_F(ComposedChain, TimerHeadedInputIsNotDrivenByTheClock) {
+// This pins both halves: the timer branch fires (5.0, the accessor's value,
+// reaches the join once the data's time passes a period boundary) and the
+// clock's own value never enters the join (no 99.0).
+TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Aggregate","arity":2,"inputs":[
-      {"type":"Interval","ms":3600000,
+      {"type":"Interval","ms":1000,
        "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"}},
       {"type":"Listener","streamKey":"AAPL","field":"ask"}]},
     "pipeline":[{"type":"Worker","fn":"last"}]
@@ -969,44 +970,44 @@ TEST_F(ComposedChain, TimerHeadedInputIsNotDrivenByTheClock) {
   tree::BuiltChain chain;
   ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
 
-  for (int n = 0; n < 4; ++n) tick("AAPL", {{"ask", 10.0 + n}, {"lastPrice", 99.0}});
+  for (int n = 0; n < 4; ++n)
+    tick("AAPL", {{"ask", 10.0 + n}, {"lastPrice", 99.0}},
+         kT0Ns + n * kSecondNs);
   pool_->drain();
 
-  // Four `ask` values, arity 2, one symbol -> two batches of two `ask`s
-  // (SPEC §1.1 defect 2, unchanged by this ticket). The point is what is NOT
-  // there: no 5.0 from the timer's accessor, because the clock did not drive
-  // it, and no 99.0 from the clock itself.
-  for (double v : sink->values()) {
-    EXPECT_NE(v, 5.0) << "the clock drove a timer-headed input, which the timer "
-                         "already drives — a double-fire";
-    EXPECT_NE(v, 99.0) << "the clock's own value entered the join";
-  }
-
+  const auto vals = sink->values();
   for (auto& n : chain.keepAlive) if (n) n->shutdown();
   if (chain.head) chain.head->shutdown();
+
+  bool sawTimer = false;
+  for (double v : vals) {
+    if (v == 5.0) sawTimer = true;
+    EXPECT_NE(v, 99.0) << "the clock's own value entered the join";
+  }
+  EXPECT_TRUE(sawTimer)
+      << "the Interval input never fired: the head Listener's event time did "
+         "not reach it. " << render(vals);
 }
 
-// The pinned accident. If either of these stops being a no-op, the
-// `Interval`/`BucketTime` clause in `declaredInputIsSelfClocked` stops being
-// inert documentation and becomes load-bearing — and a timer-headed join input
-// would otherwise be driven twice per period.
-TEST_F(ComposedChain, TimerOnValueIsANoOpWhichIsWhyTheClauseIsInert) {
+// The other half of the pair: the timer's `onValue` is its clock. An untimed
+// value moves nothing; a value past a boundary fires the child once. Before
+// ENC-1761 this pinned the opposite (an `onValue` no-op).
+TEST_F(ComposedChain, TimerOnValueIsItsEventTimeClock) {
   auto child = std::make_shared<Sink>();
+  store_.set("AAPL", "x", 1.0);
 
-  Interval interval(std::chrono::milliseconds(3600000), child, nullptr);
-  interval.onValue(StreamValue{"AAPL", 42.0});
-  EXPECT_EQ(child->values().size(), 0u)
-      << "Interval::onValue forwarded to its child. It is documented as a "
-         "source node with no upstream\n    input, and "
-         "`declaredInputIsSelfClocked` names `Interval` on that basis — see the "
-         "comment above\n    TimerHeadedInputIsNotDrivenByTheClock. A "
-         "timer-headed join input would now fire twice.";
+  Interval interval(std::chrono::milliseconds(1000), child);
+  interval.onValue(StreamValue{"AAPL", 42.0});              // untimed
+  EXPECT_EQ(child->values().size(), 0u);
+  interval.onValue(StreamValue{"AAPL", 42.0, 0, kT0Ns});    // starts the clock
+  interval.onValue(StreamValue{"AAPL", 42.0, 0, kT0Ns + kSecondNs});
+  EXPECT_EQ(child->values().size(), 1u) << "one boundary, one pulse";
   interval.shutdown();
 
-  BucketTime bucket(std::chrono::milliseconds(3600000), child, nullptr);
-  bucket.onValue(StreamValue{"AAPL", 42.0});
-  EXPECT_EQ(child->values().size(), 0u)
-      << "BucketTime::onValue forwarded to its child — same consequence.";
+  BucketTime bucket(std::chrono::milliseconds(1000), child);
+  bucket.onValue(StreamValue{"AAPL", 42.0, 0, kT0Ns});
+  bucket.onValue(StreamValue{"AAPL", 42.0, 0, kT0Ns + kSecondNs});
+  EXPECT_EQ(child->values().size(), 2u);
   bucket.shutdown();
 }
 
@@ -1053,7 +1054,7 @@ TEST_F(ComposedChain, TimerOnValueIsANoOpWhichIsWhyTheClauseIsInert) {
 // reader inherits a decision rather than a gap.
 
 // Build `json` as a request and return the thrown message, or "" on success.
-// Always tears the chain down, so no Listener/Interval thread outlives the call.
+// Always tears the chain down, so no Listener outlives the call.
 std::string buildAndReport(const rapidjson::Value& d,
                            const tree::Deps&       deps) {
   auto sink = std::make_shared<Sink>();
@@ -1193,14 +1194,15 @@ TEST_F(ComposedChain, FanInAsANonFirstStagesElementIsRefused) {
 }
 
 // The refusal must precede EVERY builder, not merely the fan-in's own: the
-// Listener / Interval / BucketTime builders call start() and spawn threads, so
-// a late reject leaks live work for a request that is never served (SPEC §1.5).
+// Listener builder subscribes to the Dispatcher (and, before ENC-1761, the
+// Interval / BucketTime builders spawned threads), so a late reject leaks live
+// work for a request that is never served (SPEC §1.5).
 //
 // This is checkable rather than asserted. The `node` below names a function
 // that does not exist, so `buildOne` throws "Worker: unknown fn" — and the
 // `node` is built LAST, after the whole pipeline. If the ENC-1336 check ran
 // anywhere other than before all construction, the message would be the
-// Worker's, and the pipeline's `Interval` and `Listener` would already be live.
+// Worker's, and the pipeline's `Listener` would already be live.
 TEST_F(ComposedChain, FanInRefusalPrecedesEveryBuilder) {
   const std::string msg = buildAndReportJson(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -1598,9 +1600,9 @@ TEST_F(ComposedChain, TheAcceptedPlacementIsStillAcceptedThroughAWrapper) {
 }
 
 // A TIMER IS A CLOCK, NOT A DATA SOURCE, so the fan-in under it is in the
-// accepted disposition. `Interval::onValue` is a documented no-op — the child
-// is driven by the timer thread — which is why the recursion enters a timer's
-// `child` with `hasUpstream = false`. Getting this wrong would refuse
+// accepted disposition. `Interval::onValue` consumes the upstream value as its
+// event-time clock and hands the child only its own pulses (ENC-1761) — which
+// is why the recursion enters a timer's `child` with `hasUpstream = false`. Getting this wrong would refuse
 // `Interval{child:Aggregate}`, the canonical "join on a clock" shape.
 TEST_F(ComposedChain, AFanInUnderATimerChildIsAccepted) {
   rapidjson::Document d;
