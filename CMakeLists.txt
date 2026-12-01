@@ -482,6 +482,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/AtomicKeyNamespaceTest.cpp
     tests/dispatch/ClockCoherentPullTest.cpp
     tests/dispatch/DispatchTest.cpp
+    tests/dispatch/EventTimePropagationTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp
     tests/dispatch/InlineDagDriveTest.cpp
     tests/dispatch/StoreWriteElisionTest.cpp
