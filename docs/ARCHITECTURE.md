@@ -376,9 +376,28 @@ Server replies (the id field mirrors the input — `key` for int subs,
 `requestId` for string subs):
 ```json
 {"type": "subscribed", "key": 1}
+{"type": "subscribed", "key": 2, "keys": [{"name": "time", "dtype": "STREAM_KEY_DTYPE_INT64", "kind": "STREAM_KEY_KIND_ORDERED", "grid": {"int64Value": "60000000000"}, "eventTime": true, "encoding": {"form": "STREAM_KEY_ENCODING_FORM_FULL"}}]}
 {"type": "update",     "key": 1, "streamKey": "AAPL", "value": 187.34}
 {"type": "update",     "key": 2, "streamKey": "AAPL", "value": 187.34, "bucketStartMs": 1789879372000, "watermarkNs": 1789879372999000000}
 ```
+
+**`keys` on `subscribed` — the output's key dimensions (ENC-1763, chart-fill
+SPEC D-k).** Present only when the tree buckets. Each node type that buckets
+declares its keys beside its builder
+(`engine::NodeTypeRegistry::declareOutputKeys`, a function of the node's JSON
+spec), and `tree::resolveOutputKeys` walks the request generically — `GroupSplit`
+children and `Let` bindings included — so a new type, a plugin's included, adds
+keys with that one registration. The array is treaty's
+`[]dataplane.v1.StreamKey` in protojson's JSON mapping (enum names, camelCase,
+int64 as a decimal string), so the agent copies it into `StreamSchema.keys` as
+is. Identical declarations are one key; two differing declarations of one key,
+two event-time keys, or a key that breaks treaty's per-key rules refuse the
+request at build (`{"type":"error","where":"build"}`) before any node is built.
+`TumblingWindow` and `BucketTime` declare `time`: ORDERED INT64 nanoseconds of
+event time, `eventTime: true`, grid = the period in ns, FULL encoding.
+`Interval` stamps no bucket and declares none. On `update` frames that key's
+value is `bucketStartMs × 1 000 000`, exact because every such grid is whole
+milliseconds.
 
 **`bucketStartMs` — the bar this value belongs to (ENC-1280).** Present only
 when the subscription's pipeline is bucketed by `TumblingWindow` or
