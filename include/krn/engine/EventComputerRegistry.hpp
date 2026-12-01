@@ -127,14 +127,26 @@ public:
     map().clear();
   }
 
-private:
   struct Entry {
     Factory         factory;
     std::string     name;   // ENC-1764: for the fill walk's report
     ComponentFillFn fill;   // ENC-1764: empty = undeclared
   };
-  static std::unordered_map<std::string, std::vector<Entry>>& map() {
-    static std::unordered_map<std::string, std::vector<Entry>> m;
+  using Table = std::unordered_map<std::string, std::vector<Entry>>;
+
+  // TESTS ONLY. Swaps the whole registry for `next` and returns what was
+  // there, so a test can see a known set of computers and then put the
+  // process's back. `clear()` cannot do that: there is no way to restore what
+  // it wiped, and other tests' factories live here for the whole binary.
+  static Table exchangeForTest(Table next) {
+    std::lock_guard lk(mx());
+    map().swap(next);
+    return next;
+  }
+
+private:
+  static Table& map() {
+    static Table m;
     return m;
   }
   static std::mutex& mx() {
