@@ -11,7 +11,7 @@ namespace krn {
 
 // Fan-out node: forwards each incoming StreamValue, unchanged, to every
 // downstream output. This is the data-plane multi-downstream primitive that
-// lets the request tree become a reuse DAG (let-bindings, ENC-647) and enables
+// enables
 // value-conditioned routing (Switch, ENC-650).
 //
 // Contrast with CompositeRoot (src/core/TreeBuilder.cpp): that is a
