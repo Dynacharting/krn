@@ -161,26 +161,38 @@ TEST(GroupSplitJoin, AGroupSplitInputOfAJoinFires_Pooled) {
   pool.shutdown();
 }
 
-// The split is per key: over a wildcard feed each symbol gets its own child,
-// and a `by:"streamKey"` join pairs each symbol's qty with its own px.
-TEST(GroupSplitJoin, AWildcardSplitJoinsEachSymbolWithItself) {
-  constexpr const char* kWildcard = R"({
-    "key":1,"streamKey":"*","field":"px",
+// Both inputs split. The split's key comes from the clock (the head Listener),
+// so each child listens to BTC; an interleaved ETH feed must not leak in, and
+// each tuple pairs one tick's qty with the same tick's px.
+TEST(GroupSplitJoin, TwoSplitInputsJoinOneTickWithItself) {
+  constexpr const char* kBoth = R"({
+    "key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"Aggregate","arity":2,"inputs":[
       {"type":"GroupSplit","child":{"type":"Listener","field":"qty"}},
-      {"type":"GroupSplit","child":{"type":"Listener","field":"px"}}]}})";
-  const auto out = run(kWildcard, {"BTC", "ETH"}, nullptr);
-  expectQtyPxTuples(out, "wildcard");
-  std::size_t btc = 0, eth = 0;
+      {"type":"SymbolSplit","child":{"type":"Listener","field":"px"}}]}})";
+  std::size_t after = 0;
+  const auto out = run(kBoth, {"BTC", "ETH"}, nullptr, nullptr, &after);
+  expectQtyPxTuples(out, "two splits");
+  ASSERT_EQ(out.size(), 2u * (kTicks - 1));
   for (std::size_t i = 0; i < out.size(); i += 2) {
-    EXPECT_EQ(out[i].symbol, out[i + 1].symbol);
+    EXPECT_EQ(out[i].symbol, "BTC");
+    EXPECT_EQ(out[i + 1].symbol, "BTC");
     // px(i) + qty(i) == 99 for every tick i: both members are from one tick.
     EXPECT_DOUBLE_EQ(out[i].value + out[i + 1].value, 99.0)
         << "qty and px of one tuple come from different ticks";
-    (out[i].symbol == "BTC" ? btc : eth)++;
   }
-  EXPECT_EQ(btc, static_cast<std::size_t>(kTicks - 1));
-  EXPECT_EQ(eth, static_cast<std::size_t>(kTicks - 1));
+  EXPECT_EQ(after, 0u);
+}
+
+// Outside a join, a split whose child is a pure transform is unchanged: the
+// upstream value is the child's data (corpus 136-145's shape).
+TEST(GroupSplitJoin, ASplitOverATransformStillReceivesItsUpstream) {
+  constexpr const char* kTransform = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Worker","fn":"last"}}})";
+  const auto out = run(kTransform, {"BTC"}, nullptr);
+  ASSERT_EQ(out.size(), static_cast<std::size_t>(kTicks));
+  for (int i = 0; i < kTicks; ++i) EXPECT_DOUBLE_EQ(out[i].value, pxAt(i));
 }
 
 // A GroupSplit whose child has no clock of its own still receives the clock,
