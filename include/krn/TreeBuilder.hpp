@@ -73,26 +73,14 @@ namespace tree {
     // deliberate and gated (`ACallerSuppliedStrandIsUsedNotReplaced`), so this
     // cannot be fixed by ignoring the field — only written down.
     //
-    // WHAT THIS DOES NOT COVER, STATED SO IT IS NOT MISTAKEN FOR COVERED.
-    // The strand orders every value that enters the DAG through a `Listener`,
-    // which is every value the Dispatcher pushes. It does NOT order the three
-    // nodes that carry their own `std::thread` and post straight to the pool:
-    // `Interval` (`src/nodes/Interval.cpp:48`), `BucketTime` (`:92`) and
-    // `TumblingWindow` (`:128`). A DAG containing one of those has a second,
-    // unordered producer inside it, and a value from that branch can still
-    // interleave with a Listener-driven one. Measured on a single
-    // `Tee{Listener, Interval}` DAG: 206 arrivals, **max 4 concurrent** — so
-    // "delivery is serialized per request DAG" is literally false for that
-    // shape, and nothing gates it.
-    //
-    // That is the SPEC's own descope, not an oversight:
-    // `specs/2026-09-20-krn-join-correctness/SPEC.md` §4 keeps the timer
-    // conversion out of this project because it collides file-for-line with
-    // ENC-1280 in the active *Timestamps on the wire* project. Note the case it
-    // does NOT leave open: a PULL-only fan-in input (`AtomicAccessor` and
-    // friends) is clocked by the head Listener under ENC-1290's clock rule, so
-    // it travels the strand like everything else. The gap is specifically a
-    // DAG that declares a timer node of its own.
+    // THE TIMER GAP IS CLOSED (ENC-1761). This used to say the strand did NOT
+    // order `Interval`, `BucketTime` and `TumblingWindow`, which carried their
+    // own `std::thread` and posted straight to the pool — a second, unordered
+    // producer inside the DAG (measured on `Tee{Listener, Interval}`: max 4
+    // concurrent arrivals). Under chart-fill D-f they own no thread: they run
+    // on event time, inside the `onValue` of the value that moves their clock,
+    // so every value in the DAG now enters through a `Listener` and travels
+    // the strand.
     std::shared_ptr<rt::Strand> strand;
 
     // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the request's

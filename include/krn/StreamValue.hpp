@@ -125,11 +125,11 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 //
 // `bucketStartMs` (ENC-1280, SPEC specs/2026-09-20-timestamps-on-the-wire D9/D10)
 // carries the *identity of the bar this value belongs to*: the epoch-ms start of
-// the wall-clock-aligned bucket that closed when the value was produced. It is
-// stamped by the two wall-clock-aligned timer nodes (`TumblingWindow` and
-// `BucketTime`) from the same `BucketTime::nextAlignedAfter` boundary they
-// already use as their `wait_until` deadline, and every value-transforming node
-// copies it through so it survives to the responder.
+// the epoch-aligned bucket that closed when the value was produced. It is
+// stamped by the two bucketing window nodes (`TumblingWindow` and
+// `BucketTime`) from the bucket of EVENT time the data closed (ENC-1761,
+// `krn/nodes/EventTimeGrid.hpp`; it was the wall clock before), and every
+// value-transforming node copies it through so it survives to the responder.
 //
 // **0 means "no bucket identity"** — the stream is not bucketed (the raw
 // `Listener`→`Responder` path, `Interval`, a `Dispatcher` push) and therefore
@@ -155,9 +155,10 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 //   * a value sampled on a clock (AtomicAccessor) carries the clock's;
 //   * a window (TumblingWindow) carries the latest event time it buffered.
 //
-// **0 means "no event time"** — an ingress that supplied none, or a pulse a
-// source node made up on its own (`BucketTime`, `Interval`; ENC-1761 moves
-// them onto event time). The engine names no timestamp field and reads no
+// A pulse from `BucketTime` / `Interval` carries the event time of the value
+// that fired it (ENC-1761).
+//
+// **0 means "no event time"** — an ingress that supplied none. The engine names no timestamp field and reads no
 // payload to find one: the connector that knows its feed hands the time over.
 struct StreamValue {
   std::string symbol;

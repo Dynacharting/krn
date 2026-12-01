@@ -1234,8 +1234,9 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // `shared_ptr<INode>` per subscription and the ONLY thing that unregisters is
   // `Listener::shutdown()` (`src/nodes/Listener.cpp`), so every Listener built
   // before a later builder throws would stay subscribed for the life of the
-  // process, with nothing left holding a handle to shut it down. `Interval` and
-  // `BucketTime` likewise have a live thread by the time their builder returns.
+  // process, with nothing left holding a handle to shut it down. (`Interval`
+  // and `BucketTime` used to have a live timer thread by then too; since
+  // ENC-1761 they own none.)
   //
   // That leak is older than ENC-1290 — the previous order leaked on the mirror
   // input (a good `node` followed by a bad pipeline stage) — but reversing the

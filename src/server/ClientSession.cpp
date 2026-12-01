@@ -198,8 +198,10 @@ void ClientSession::close() {
     // fixed Interval and ENC-1080 fixed TumblingWindow and BucketTime: none of
     // them holds a reference back to itself any more, so dropping the last
     // owner destroys the node and its destructor stops and joins the thread.
-    // The sweep is kept because it still stops timers *early* (at close, not
-    // at refcount zero) and covers any future node that needs the nudge.
+    // Since ENC-1761 those nodes own no thread at all (they run on event
+    // time). The sweep is kept because it still stops nodes *early* (at
+    // close, not at refcount zero) and covers any future node that needs the
+    // nudge.
     {
       std::lock_guard<std::mutex> lk(self->reqMu_);
       for (auto& kv : self->active_) {
@@ -674,9 +676,8 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         w.Key("streamKey"); w.String(sv.symbol.c_str());
         w.Key("value");  krn::util::writeArgTypeJson(w, sv.value);
         // ENC-1280 / SPEC specs/2026-09-20-timestamps-on-the-wire D9: the
-        // epoch-ms start of the wall-clock-aligned bucket this value belongs
-        // to, stamped by TumblingWindow / BucketTime from the same boundary
-        // they already align on. embassy derives baseMs (first bucket seen on
+        // epoch-ms start of the event-time bucket this value belongs to,
+        // stamped by TumblingWindow / BucketTime (ENC-1761). embassy derives baseMs (first bucket seen on
         // the stream) and the D7 bar ordinal from it.
         //
         // Emitted as a JSON integer, NOT through writeArgTypeJson's double
