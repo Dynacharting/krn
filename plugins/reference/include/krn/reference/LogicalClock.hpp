@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace krn::synthetic {
+
+// ENC-1803 / chart-fill SPEC D-f: the reference plugin's generators stamp
+// event time from their OWN logical clock, never the wall clock. Tick n of a
+// generator happens at
+//
+//     originNs + n * stepNs
+//
+// so the n-th value of a stream always carries the same timestamp, whatever
+// the machine, the start time or the pacing timer did. The steady_timer in
+// each connector only paces how fast ticks are emitted (a feed rate); it
+// never decides a timestamp.
+//
+// originNs must be > 0: an `eventTimeNs` of 0 means "the source supplied
+// none" (Event.hpp), and the window nodes drop untimed values.
+struct LogicalClock {
+  // 2026-01-01T00:00:00Z — a fixed, UTC-midnight origin, so every
+  // epoch-aligned grid (second, minute, hour, day) starts on tick 0.
+  static constexpr std::int64_t kDefaultOriginNs = 1'767'225'600'000'000'000LL;
+
+  std::int64_t originNs;
+  std::int64_t stepNs;
+
+  constexpr std::int64_t at(std::uint64_t n) const {
+    return originNs + static_cast<std::int64_t>(n) * stepNs;
+  }
+
+  // Throws on an origin that would make tick 0 read as untimed, or a step
+  // that would not move the clock forward.
+  static LogicalClock make(std::int64_t originNs, int tickMs, const char* who) {
+    if (originNs <= 0) {
+      throw std::invalid_argument(std::string(who) +
+                                  ": originNs must be > 0 (0 means untimed)");
+    }
+    if (tickMs <= 0) {
+      throw std::invalid_argument(std::string(who) + ": tickMs must be > 0");
+    }
+    return LogicalClock{originNs, static_cast<std::int64_t>(tickMs) * 1'000'000LL};
+  }
+};
+
+} // namespace krn::synthetic
