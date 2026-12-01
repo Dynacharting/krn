@@ -54,10 +54,13 @@ public:
   // request's declared emit policy (krn/nodes/EmitPolicy.hpp). OnUpdate, the
   // default, is the combineLatest behaviour above, unchanged. OnBucketClose
   // emits a record for a key only when every field's latest value carries the
-  // SAME non-zero `bucketStartMs` — the bucket of the arriving value — and at
-  // most once per bucket, never for a bucket older than the last one emitted.
-  // A complete set whose bucket stamp is 0 (no bucket basis, e.g. raw Listener
-  // inputs) emits nothing under OnBucketClose and is logged once per Pack.
+  // SAME non-zero `bucketStartMs` — the bucket of the arriving value. A
+  // closed bucket is only logical (ENC-1762, chart-fill SPEC D-g): a late
+  // straggler that completes a set for an already-emitted bucket, the same or
+  // an older one, emits it again, and the Responder gives that re-emission a
+  // strictly higher watermark. A complete set whose bucket stamp is 0 (no
+  // bucket basis, e.g. raw Listener inputs) emits nothing under OnBucketClose
+  // and is logged once per Pack.
   Pack(std::vector<std::string> names,
        std::shared_ptr<INode> downstream,
        JoinBy by = JoinBy::StreamKey,
