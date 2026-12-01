@@ -153,8 +153,8 @@ TEST(ReSentBucketReplay, ACountAndAMeanOverAWindowCountAReSentBucketOnce) {
 }
 
 // BucketTime re-fires a closed bucket when the straggler is its latest event;
-// a running count of the samples must count that bucket once.
-TEST(ReSentBucketReplay, ARunningCountOverBucketTimeCountsAReFiredBucketOnce) {
+// a running sum of the samples must count that bucket once.
+TEST(ReSentBucketReplay, ARunningSumOverBucketTimeCountsAReFiredBucketOnce) {
   constexpr const char* kJson = R"({
     "key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,
@@ -240,8 +240,9 @@ TEST(ReSentBucketReplay, KeyedTeeOutputIntoAWorkerIsRefused) {
 }
 
 // What stays legal: an unkeyed Aggregate (raw ticks — Worker appends them as
-// before), a keyed Pack (one record per bucket), and bucketing BELOW the join
-// (the window re-buckets, one value per key again).
+// before), a keyed Pack (one record per bucket), a keyed Aggregate into a
+// stateless step, a window fed by an UNKEYED join (it buckets the members as
+// raw values), and a Let binding read by two Refs that a Pack joins.
 TEST(ReSentBucketReplay, TheShapesThatKeepOneValuePerKeyStillBuild) {
   for (const char* json : {
          R"({"key":1,"streamKey":"BTC","field":"px",
@@ -257,7 +258,86 @@ TEST(ReSentBucketReplay, TheShapesThatKeepOneValuePerKeyStillBuild) {
          R"({"key":1,"streamKey":"BTC","field":"px",
              "node":)" KEYED_AGG R"(,
              "pipeline":[{"type":"VectorReducer","fn":"max"}]})",
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "node":{"type":"Aggregate","arity":2,"inputs":[
+               {"type":"Listener","streamKey":"BTC","field":"px"},
+               {"type":"Listener","streamKey":"BTC","field":"qty"}]},
+             "pipeline":[{"type":"TumblingWindow","periodMs":60000}]})",
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "node":{"type":"Let",
+               "bindings":{"x":{"type":"Chain","stages":[
+                  {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]}},
+               "body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"x"},
+                                               "b":{"type":"Ref","name":"x"}}}},
+             "pipeline":[{"type":"Field","name":"a"},{"type":"Worker","fn":"sum"}]})",
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "pipeline":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},
+                         {"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"sum"},
+                         {"type":"Worker","fn":"sum"}]})",
        }) {
     EXPECT_EQ(buildError(json), "") << json;
   }
+}
+
+// Review finding (ENC-1840): a mid-chain Listener reports no keys but forwards
+// the keyed values that reach it, so a Tee after it is still member-wise.
+TEST(ReSentBucketReplay, AMidChainListenerDoesNotHideKeyedTeeMembers) {
+  const auto err = buildError(R"({"key":1,"streamKey":"BTC","field":"px","pipeline":[
+    {"type":"TumblingWindow","periodMs":60000},
+    {"type":"VectorReducer","fn":"max"},
+    {"type":"Listener","streamKey":"BTC","field":"nosuchfield"},
+    {"type":"Tee","outputs":[{"type":"Expr","expr":{"ref":"value"}},
+                             {"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},100]}}]},
+    {"type":"Worker","fn":"sum"}]})");
+  EXPECT_NE(err.find("Tee at pipeline[3]"), std::string::npos) << err;
+}
+
+// Review finding (ENC-1840): a Let binding read by two Refs is built once and
+// fanned out through a Tee, so a Switch over those Refs still delivers two
+// different values per key.
+TEST(ReSentBucketReplay, ALetBindingReadByTwoRefsIsMemberWise) {
+  const auto err = buildError(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let",
+      "bindings":{"x":{"type":"Chain","stages":[
+         {"type":"TumblingWindow","periodMs":60000},
+         {"type":"VectorReducer","fn":"max"}]}},
+      "body":{"type":"Switch","select":0,"cases":[
+         {"type":"Chain","stages":[{"type":"Ref","name":"x"},{"type":"Expr","expr":{"ref":"value"}}]},
+         {"type":"Chain","stages":[{"type":"Ref","name":"x"},
+             {"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},100]}}]}]}},
+    "pipeline":[{"type":"Worker","fn":"sum"}]})");
+  EXPECT_NE(err.find("Let binding 'x' at node"), std::string::npos) << err;
+}
+
+// Review finding (ENC-1840): a rollup window whose period is not a whole
+// multiple of the upstream grid places a re-sent bar by its NEW latest event
+// time, possibly in another bucket than its first copy — counted twice.
+TEST(ReSentBucketReplay, AMisalignedRollupIsRefused) {
+  for (const char* period : {"30000", "90000"}) {
+    const std::string json = std::string(R"({"key":1,"streamKey":"BTC","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},
+      {"type":"TumblingWindow","periodMs":)") + period + R"(},{"type":"VectorReducer","fn":"count"}]})";
+    const auto err = buildError(json.c_str());
+    EXPECT_NE(err.find("TumblingWindow at pipeline[2]"), std::string::npos) << period << ": " << err;
+    EXPECT_NE(err.find("whole multiple"), std::string::npos) << err;
+  }
+}
+
+// An aligned rollup (60s into 300s) with a running sum on top: live, with a
+// straggler re-sending minute 0, merges to exactly the fill.
+TEST(ReSentBucketReplay, AnAlignedRollupThenARunningSumConvergesWithTheFill) {
+  constexpr const char* kJson = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":120000},
+                {"type":"VectorReducer","fn":"max"},
+                {"type":"TumblingWindow","periodMs":120000,"latenessMs":240000},
+                {"type":"VectorReducer","fn":"sum"},
+                {"type":"Worker","fn":"sum"}]})";
+  std::vector<Tick> live = kLive;
+  live.push_back({240'000, 60});
+  live.push_back({300'000, 70});
+  const auto l = runThroughResponder(kJson, live);
+  const auto f = runThroughResponder(kJson, inEventTimeOrder(live));
+  ASSERT_FALSE(f.merged.empty());
+  expectSameMerge(l, f);
 }

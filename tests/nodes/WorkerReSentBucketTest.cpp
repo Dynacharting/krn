@@ -165,3 +165,47 @@ TEST(WorkerReSentBucket, AThrowOnAReSendRestoresTheEarlierView) {
   EXPECT_EQ(all.size(), 3u) << "the throwing re-send emits nothing";
   EXPECT_EQ(live.at(K2), 7.0) << "K1 still holds its earlier view, 2";
 }
+
+// Review finding (ENC-1840): past MAX_ACC (1000) entries every output runs over
+// its own last-1000 window, so a re-sent entry and every later one must be
+// recomputed over THEIR windows, not a cut-down prefix.
+TEST(WorkerReSentBucket, AReSendInAFullAccumulatorRecomputesOverFullWindows) {
+  for (const std::size_t n : {std::size_t{1005}, std::size_t{2500}}) {
+    for (const auto& fn : {std::string("count"), std::string("sum"), std::string("first")}) {
+      std::vector<In> live, newer;
+      for (std::size_t k = 0; k < n; ++k) {
+        const In in{K0 + static_cast<std::int64_t>(k) * 60'000, static_cast<double>(k % 97)};
+        live.push_back(in);
+        newer.push_back(in);
+      }
+      // Re-send the bucket 3 from the end.
+      const std::size_t r = n - 3;
+      live.push_back({live[r].key, 500.0});
+      newer[r].v = 500.0;
+      EXPECT_EQ(run(builtin(fn), live), run(builtin(fn), newer)) << fn << " n=" << n;
+    }
+  }
+}
+
+// A re-send so far back that its window was already trimmed (more than
+// MAX_ACC entries behind the newest) cannot be recomputed exactly: dropped,
+// counted, and nothing emitted.
+TEST(WorkerReSentBucket, AReSendOlderThanTheHeldHistoryIsDroppedNotMiscounted) {
+  auto sink = std::make_shared<Sink>();
+  Worker w(builtin("count"), sink);
+  constexpr std::size_t n = 2500;
+  for (std::size_t k = 0; k < n; ++k) {
+    const std::int64_t key = K0 + static_cast<std::int64_t>(k) * 60'000;
+    w.onValue(StreamValue{"BTC", ArgType{1.0}, key, key * 1'000'000});
+  }
+  ASSERT_EQ(sink->got.size(), n);
+  const std::int64_t old = K0 + static_cast<std::int64_t>(n - 1500) * 60'000;
+  w.onValue(StreamValue{"BTC", ArgType{9.0}, old, old * 1'000'000});
+  EXPECT_EQ(sink->got.size(), n) << "nothing emitted for an unrecoverable re-send";
+  EXPECT_EQ(w.lateDropped(), 1u);
+  // A re-send inside the held history still works.
+  const std::int64_t near = K0 + static_cast<std::int64_t>(n - 2) * 60'000;
+  w.onValue(StreamValue{"BTC", ArgType{9.0}, near, near * 1'000'000});
+  EXPECT_EQ(sink->got.size(), n + 2);
+  EXPECT_EQ(asDouble(sink->got.back().value), 1000.0);
+}
