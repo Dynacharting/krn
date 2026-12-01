@@ -202,7 +202,9 @@ TEST(ResponderTest, StragglerReEmitsItsBucketWithAHigherWatermark) {
     for (std::size_t i = 0; i < c.out.size(); ++i) {
         EXPECT_NE(c.out[i].bucketStartMs, 0) << "at " << i;
         EXPECT_NE(c.out[i].watermarkNs, 0) << "at " << i;
-        if (i) EXPECT_GT(c.out[i].watermarkNs, c.out[i - 1].watermarkNs) << "at " << i;
+        if (i) {
+            EXPECT_GT(c.out[i].watermarkNs, c.out[i - 1].watermarkNs) << "at " << i;
+        }
     }
 
     // A straggler with NO later data in between (it re-emits bucket 2, the
