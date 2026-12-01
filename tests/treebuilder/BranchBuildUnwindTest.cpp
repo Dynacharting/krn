@@ -160,7 +160,7 @@ TEST(BranchBuildUnwind, AFailedSwitchCaseLeavesNoSubscription) {
 // --- A lazily built GroupSplit child ---------------------------------------
 
 // A GroupSplit builds its child per key, at tick time, so a half-built Tee
-// there leaked one subscription per new key rather than per subscribe.
+// there leaked one subscription per tick rather than per subscribe.
 TEST(BranchBuildUnwind, AFailedTeeInAGroupSplitChildLeavesNoSubscriptionPerKey) {
   constexpr const char* kBad = R"({
     "key":1,"streamKey":"BTC","field":"px",
