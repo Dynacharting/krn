@@ -158,7 +158,15 @@ std::vector<Out> runReference(std::int64_t originNs) {
   o.originNs  = originNs;
   synthetic::ReferenceConnector c(o);
   const std::string field(synthetic::ReferenceComputer::kInputField);
-  return runWindow(c, o.streamKey, field.c_str());
+  // registerWith() marks the `reference` namespace pipeline-only in a
+  // process-global registry; put it back as found so a later test (e.g.
+  // ListenerTest.ReferencePluginDeclaresItsNamespacePipelineOnly) sees the
+  // state it expects.
+  const std::string ns(synthetic::ReferenceConnector::kPipelineOnlyNamespace);
+  const bool wasMarked = AtomicProviderRegistry::isPipelineOnlyKey(ns + ".x");
+  auto out = runWindow(c, o.streamKey, field.c_str());
+  if (!wasMarked) AtomicProviderRegistry::unmarkPipelineOnly(ns);
+  return out;
 }
 
 // Bucket k holds ticks 10k..10k+9: its max input is valueOfTick(10k+9), its
