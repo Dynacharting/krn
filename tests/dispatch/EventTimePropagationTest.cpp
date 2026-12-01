@@ -365,42 +365,26 @@ TEST(EventTimePropagationTest, ListenerPoolPathKeepsTheTime) {
 }
 
 // TumblingWindow -> VectorReducer: a window is as late as its latest event
-// (max, not arrival order), and the reducer carries it on. The window still
-// CLOSES on the wall clock today — ENC-1761 moves that onto event time — so
-// which wall-clock window each value lands in is not controlled here. The
-// values 1, 2 and 4 make every window's sum name exactly which values it
-// holds, and each emitted window must carry the latest time among THOSE.
+// (max, not arrival order), and the reducer carries it on. Since ENC-1761 the
+// window closes on event time, so which window each value lands in IS
+// controlled: the three values share one 20 ms bucket, and a fourth value in
+// the next bucket closes it. The values 1, 2 and 4 make the window's sum name
+// exactly which values it holds.
 TEST(EventTimePropagationTest, WindowCarriesItsLatestEventTime) {
-  rt::ThreadPool pool(1);
   auto sink = std::make_shared<Sink>();
   auto reducer = std::make_shared<VectorReducer>(
       FunctionMap::instance().getFunction("sum"), sink);
   auto window = std::make_shared<TumblingWindow>(std::chrono::milliseconds(20),
-                                                 reducer, &pool);
-  window->start();
-  // Out of order on purpose: the middle value is the latest.
+                                                 reducer);
+  // Out of order on purpose: the middle value is the latest. All three are
+  // inside one 20 ms bucket (timeOf steps are far smaller than that).
   const std::vector<std::pair<double, std::int64_t>> in = {
       {1.0, timeOf(1)}, {2.0, timeOf(9)}, {4.0, timeOf(2)}};
   for (const auto& [v, t] : in) window->onValue(StreamValue{kSym, v, 0, t});
-
-  auto total = [&] {
-    double s = 0.0;
-    for (const auto& sv : sink->values()) s += std::get<double>(sv.value);
-    return s;
-  };
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (total() < 7.0 && std::chrono::steady_clock::now() < deadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  window->shutdown();
-  pool.drain();
+  window->onValue(StreamValue{kSym, 8.0, 0, timeOf(9) + 20'000'000});
 
   const auto got = sink->values();
-  ASSERT_DOUBLE_EQ(total(), 7.0) << "every buffered value must be flushed";
-  for (const auto& sv : got) {
-    const auto bits = static_cast<int>(std::get<double>(sv.value));
-    std::int64_t want = 0;
-    for (const auto& [v, t] : in)
-      if (bits & static_cast<int>(v)) want = std::max(want, t);
-    EXPECT_EQ(sv.eventTimeNs, want) << "window with sum " << bits;
-  }
+  ASSERT_EQ(got.size(), 1u);
+  EXPECT_DOUBLE_EQ(std::get<double>(got[0].value), 7.0);
+  EXPECT_EQ(got[0].eventTimeNs, timeOf(9));
 }
