@@ -934,12 +934,12 @@ bool valueReachesAListener(const rapidjson::Value& spec, int depth = 0) {
       if (valueReachesAListener(e, depth + 1)) return true;
     return false;
   };
-  if (std::strcmp(t, "Chain") == 0) {
-    if (!spec.HasMember("stages") || !spec["stages"].IsArray() ||
-        spec["stages"].Empty())
-      return false;
-    return valueReachesAListener(spec["stages"][0], depth + 1);
-  }
+  // A value entering a Chain flows through EVERY stage: a Worker or Filter at
+  // stages[0] forwards it to stages[1], and a Listener there forwards it on as
+  // its own data (review round 2: `Chain[Worker, Listener]` put the clock's px
+  // on the qty port). So any stage that reaches a Listener counts.
+  if (std::strcmp(t, "Chain") == 0)
+    return spec.HasMember("stages") && any(spec["stages"]);
   if (std::strcmp(t, "Tee") == 0)
     return spec.HasMember("outputs") && any(spec["outputs"]);
   if (std::strcmp(t, "Switch") == 0)
