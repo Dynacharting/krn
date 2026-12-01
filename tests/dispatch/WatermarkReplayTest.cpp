@@ -79,7 +79,7 @@ std::string render(const StreamValue& sv) {
 
 struct Replayed { std::vector<std::string> frames; std::vector<StreamValue> values; };
 
-Replayed replay(const char* json) {
+Replayed replay(const char* json, std::vector<Tick> in = input()) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
   tree::Deps deps;
@@ -99,7 +99,7 @@ Replayed replay(const char* json) {
       server::requestKeyInt(1));
   tree::BuiltChain chain = tree::buildForRequest(d, deps, responder);
 
-  for (const Tick& t : input()) {
+  for (const Tick& t : in) {
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     payload->AddMember("px", t.px, payload->GetAllocator());
@@ -178,4 +178,33 @@ TEST(WatermarkReplayTest, BucketedRecordsReplayByteIdentically) {
   expectStrictlyRising(a);
   expectPureFunctionOfEventTimes(a);
   expectPureFunctionOfEventTimes(b);
+}
+
+// SCRATCH PROBE — not committed. Live vs fill for the same bucket.
+TEST(WatermarkProbe, LiveVsFill) {
+  const std::int64_t s = 1'000'000'000, B = kT0Ms * kMsNs;
+  // (1) Same data, fill starts later (at minute 1): bucket 1 and 2 compare.
+  std::vector<Tick> full, late;
+  for (int m = 0; m < 4; ++m)
+    for (int k = 0; k < 4; ++k) {
+      Tick t{B + m * 60 * s + k * 15 * s, 100.0 + m * 4 + k};
+      full.push_back(t);
+      if (m >= 1) late.push_back(t);
+    }
+  const auto a = replay(kBars, full), b = replay(kBars, late);
+  for (const auto& sv : a.values) std::printf("FULL  %s\n", render(sv).c_str());
+  for (const auto& sv : b.values) std::printf("LATE  %s\n", render(sv).c_str());
+
+  // (2) Live missed a tick that L1 has, inside bucket 0 (not its last tick).
+  std::vector<Tick> live = {{B + 10 * s, 1}, {B + 40 * s, 2}, {B + 61 * s, 9}};
+  std::vector<Tick> fill = {{B + 10 * s, 1}, {B + 25 * s, 50}, {B + 40 * s, 2}, {B + 61 * s, 9}};
+  for (const auto& sv : replay(kBars, live).values) std::printf("LIVE  %s\n", render(sv).c_str());
+  for (const auto& sv : replay(kBars, fill).values) std::printf("FILL  %s\n", render(sv).c_str());
+
+  // (3) Live re-emits bucket 0 via a straggler AFTER bucket 1 closed: raw
+  // onUpdate stream so every tick is an output.
+  std::vector<Tick> liveRaw = {{B + 10 * s, 1}, {B + 70 * s, 3}, {B + 20 * s, 2}};
+  std::vector<Tick> fillRaw = {{B + 10 * s, 1}, {B + 20 * s, 2}};
+  for (const auto& sv : replay(kRaw, liveRaw).values) std::printf("LIVEraw %s\n", render(sv).c_str());
+  for (const auto& sv : replay(kRaw, fillRaw).values) std::printf("FILLraw %s\n", render(sv).c_str());
 }
