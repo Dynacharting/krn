@@ -21,10 +21,7 @@ std::function<void()> Interval::bindAtClock(const StreamValue& clock) {
   std::int64_t first = 0, count = 0;
   {
     std::lock_guard<std::mutex> lk(mx_);
-    eventtime::PulseClock pc{started_, bucket_};
-    count     = pc.advance(clock.eventTimeNs, periodMs_, first);
-    started_  = pc.started;
-    bucket_   = pc.bucket;
+    count = clock_.advance(clock.eventTimeNs, periodMs_, first);
   }
   return eventtime::bindPulses(child_, childSamplesAtClock_, first, count,
                                periodMs_, /*stampBucket=*/false,

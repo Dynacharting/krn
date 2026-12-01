@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/INode.hpp"
 
 namespace krn {
@@ -59,9 +60,8 @@ private:
   const bool childSamplesAtClock_;
 
   std::atomic<bool> stopping_{false};
-  std::mutex mx_;               // guards the clock below
-  bool started_{false};
-  std::int64_t bucket_{0};      // index of the bucket the clock is in
+  std::mutex mx_;                    // guards clock_
+  eventtime::BucketClock clock_;
 };
 
 } // namespace krn
