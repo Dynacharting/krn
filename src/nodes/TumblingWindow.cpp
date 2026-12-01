@@ -50,7 +50,7 @@ void TumblingWindow::SymBucket::insert(double x, std::int64_t et) {
     vals.insert(vals.begin() + pos, x);
     ts.insert(ts.begin() + pos, et);
   }
-  if (et > lastNs || lastNs == 0) lastNs = et;
+  if (ts.size() == 1 || et > lastNs) lastNs = et;
 }
 
 void TumblingWindow::onValue(const StreamValue& sv) {
