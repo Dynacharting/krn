@@ -242,7 +242,10 @@ TEST(PackTest, OnBucketCloseEmitsOneRecordPerBucketNeverMixingBuckets) {
   EXPECT_DOUBLE_EQ(field(sink->received[1], "c"), 4.0);
 }
 
-TEST(PackTest, OnBucketCloseEmitsABucketAtMostOnceAndNeverGoesBack) {
+// ENC-1762 / chart-fill SPEC D-g: a closed bucket is only logical. This test
+// replaced ENC-1720's "OnBucketCloseEmitsABucketAtMostOnceAndNeverGoesBack",
+// which pinned the lock D-g removes.
+TEST(PackTest, OnBucketCloseReEmitsAStragglerForAnAlreadyEmittedBucket) {
   auto sink = std::make_shared<Sink>();
   std::vector<std::shared_ptr<INode>> ports;
   auto pack = makeBucketClosePack({"a", "b"}, sink, ports);
@@ -251,20 +254,32 @@ TEST(PackTest, OnBucketCloseEmitsABucketAtMostOnceAndNeverGoesBack) {
   ports[1]->onValue(StreamValue{"S", 2.0, 2000});
   ASSERT_EQ(sink->received.size(), 1u);
 
-  // A repeat value for the same, already-emitted bucket: no second record.
+  // A later value for the same, already-emitted bucket emits it again, with
+  // the update in it.
   ports[1]->onValue(StreamValue{"S", 9.0, 2000});
-  EXPECT_EQ(sink->received.size(), 1u) << "bucket 2000 emitted twice";
+  ASSERT_EQ(sink->received.size(), 2u) << "an emitted bucket refused an update";
+  EXPECT_EQ(sink->received[1].bucketStartMs, 2000);
+  EXPECT_DOUBLE_EQ(field(sink->received[1], "a"), 1.0);
+  EXPECT_DOUBLE_EQ(field(sink->received[1], "b"), 9.0);
 
-  // A complete set for an OLDER bucket (a late straggler) is not emitted.
+  // A complete set for an OLDER bucket (a late straggler) is emitted under
+  // that older bucket's key — once complete, and not before.
   ports[0]->onValue(StreamValue{"S", 5.0, 1000});
+  EXPECT_EQ(sink->received.size(), 2u) << "a mixed-bucket record was emitted";
   ports[1]->onValue(StreamValue{"S", 6.0, 1000});
-  EXPECT_EQ(sink->received.size(), 1u) << "a closed bucket was re-opened";
+  ASSERT_EQ(sink->received.size(), 3u) << "a closed bucket refused a straggler";
+  EXPECT_EQ(sink->received[2].bucketStartMs, 1000);
+  EXPECT_DOUBLE_EQ(field(sink->received[2], "a"), 5.0);
+  EXPECT_DOUBLE_EQ(field(sink->received[2], "b"), 6.0);
 
   // The next bucket still emits.
   ports[0]->onValue(StreamValue{"S", 7.0, 3000});
   ports[1]->onValue(StreamValue{"S", 8.0, 3000});
-  ASSERT_EQ(sink->received.size(), 2u);
-  EXPECT_EQ(sink->received[1].bucketStartMs, 3000);
+  ASSERT_EQ(sink->received.size(), 4u);
+  EXPECT_EQ(sink->received[3].bucketStartMs, 3000);
+
+  // No node stamps a watermark; the Responder does (ResponderTest).
+  for (const auto& sv : sink->received) EXPECT_EQ(sv.watermarkNs, 0);
 }
 
 TEST(PackTest, OnBucketCloseSkipsABucketAFieldNeverReached) {

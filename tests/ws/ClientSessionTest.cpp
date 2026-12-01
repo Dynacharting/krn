@@ -772,6 +772,10 @@ TEST(ClientSessionTest, UnbucketedSubscriptionEmitsNoBucketStartMs) {
   ASSERT_FALSE(upd.HasParseError()) << updatePayload;
   EXPECT_FALSE(upd.HasMember("bucketStartMs"))
       << "an un-bucketed stream must declare no basis at all: " << updatePayload;
+  // ENC-1762: the tick carried no event time, so the stream has no position
+  // in the data and the frame carries no watermark — not a 0.
+  EXPECT_FALSE(upd.HasMember("watermarkNs"))
+      << "an untimed stream must report no watermark: " << updatePayload;
 
   beast::error_code ec;
   stream.close(ws::close_code::normal, ec);
@@ -917,6 +921,13 @@ TEST(ClientSessionTest, OnBucketCloseOhlcPutsExactlyOneBarPerBucketOnTheWire) {
     EXPECT_DOUBLE_EQ(v["l"].GetDouble(), expected[i].l) << updates[i];
     EXPECT_DOUBLE_EQ(v["c"].GetDouble(), expected[i].c) << updates[i];
     EXPECT_STREQ(upd["requestId"].GetString(), "bars");
+    // ENC-1762 / chart-fill SPEC D-h: every output carries a watermark, an
+    // exact integer of event-time ns — here the bar's last tick (bucket + 50
+    // ms), since nothing later went out on this stream first.
+    ASSERT_TRUE(upd.HasMember("watermarkNs") && upd["watermarkNs"].IsInt64())
+        << "the bar must carry its watermark as an exact integer: " << updates[i];
+    EXPECT_EQ(upd["watermarkNs"].GetInt64(), (expected[i].bucket + 50) * kMsNs)
+        << updates[i];
   }
 
   beast::error_code ec;

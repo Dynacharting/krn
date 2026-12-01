@@ -70,10 +70,16 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     // ENC-1720 / SPEC D13 — onBucketClose: one complete record per bucket.
     // The record is emitted only when EVERY field's latest value belongs to
     // the arriving value's bucket, so it never mixes the previous bucket's
-    // trailing inputs with this bucket's leading ones; and only once per
-    // bucket, never for one older than the last emitted (a late straggler
-    // cannot re-open a closed bucket). OnUpdate skips this block entirely, so
-    // its emission is exactly the pre-ENC-1720 combineLatest.
+    // trailing inputs with this bucket's leading ones. OnUpdate skips this
+    // block entirely, so its emission is exactly the pre-ENC-1720
+    // combineLatest.
+    //
+    // ENC-1762 / chart-fill SPEC D-g: a closed bucket is only LOGICAL. A late
+    // straggler that completes a set for a bucket already emitted — the same
+    // one or an older one — emits that bucket AGAIN. Nothing here remembers
+    // what was emitted, so nothing can refuse it; the re-emission leaves the
+    // Responder with a strictly higher watermark, and the consumer's per-key
+    // merge keeps it over the first.
     if (emit_ == EmitPolicy::OnBucketClose) {
       const std::int64_t bucket = sv.bucketStartMs;
       bool unbucketed = (bucket == 0);
@@ -93,8 +99,6 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
       }
       for (std::size_t i = 0; i < names_.size(); ++i)
         if (st.stamp[i] != bucket) return;   // bucket not complete yet
-      if (st.lastEmittedBucket && bucket <= *st.lastEmittedBucket) return;
-      st.lastEmittedBucket = bucket;
     }
 
     // Assemble the record from the latest per-field values, in declared order.

@@ -45,7 +45,15 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
 - **The clock is the window's**, not each symbol's: a value of any symbol
   closes the open bucket for every symbol.
 - **A value older than the clock** does not move it; it is buffered into the
-  open bucket. Re-keying late stragglers is ENC-1762's work.
+  open bucket and stamped with it. The window never re-opens a closed bucket:
+  it keeps no closed bucket's contents. **So a straggler through a window is
+  counted in the wrong bucket** — live puts it in the open bucket, while a fill
+  replaying L1 in event-time order puts it in its own — and both views carry
+  the same watermark. Keying a late value to its own bucket is ENC-1823.
+  ENC-1762 changed only what is downstream: `Pack`'s `onBucketClose` no longer
+  refuses a set that completes an already-emitted bucket (reachable only when
+  every field re-delivers that bucket's stamp), and every output leaves the
+  `Responder` with a watermark (chart-fill SPEC D-g, D-h).
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
   `WARN` per window: it cannot be placed on the grid, and buffering it on a
   feed that stamps no time would grow without bound. **So a live source must
