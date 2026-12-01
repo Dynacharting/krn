@@ -253,6 +253,58 @@ TEST(GroupSplitJoin, ARefInASplitChildIsRefused) {
   EXPECT_EQ(disp.subscriptionCount(), before);
 }
 
+// Review round 2: a Listener LATER in a Chain child is reached too — the value
+// flows through the Worker into it, and it forwards the value as its own
+// data. Checking only stages[0] put the clock's px on the qty port. Also
+// wrapped in a Tee and in a nested split.
+TEST(GroupSplitJoin, TheClockNeverReachesALaterListenerInASplitChild) {
+  const char* kShapes[] = {
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Aggregate","arity":2,"inputs":[
+          {"type":"GroupSplit","child":{"type":"Chain","stages":[
+            {"type":"Worker","fn":"last"},{"type":"Listener","field":"qty"}]}},
+          {"type":"Listener","streamKey":"BTC","field":"px"}]}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Aggregate","arity":2,"inputs":[
+          {"type":"GroupSplit","child":{"type":"Tee","outputs":[
+            {"type":"Chain","stages":[
+              {"type":"Worker","fn":"last"},{"type":"Listener","field":"qty"}]}]}},
+          {"type":"Listener","streamKey":"BTC","field":"px"}]}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Aggregate","arity":2,"inputs":[
+          {"type":"GroupSplit","child":{"type":"GroupSplit","child":{"type":"Chain","stages":[
+            {"type":"Worker","fn":"last"},{"type":"Listener","field":"qty"}]}}},
+          {"type":"Listener","streamKey":"BTC","field":"px"}]}})",
+  };
+  rt::ThreadPool pool(2);
+  for (rt::ThreadPool* p : {static_cast<rt::ThreadPool*>(nullptr), &pool}) {
+    for (const char* json : kShapes) {
+      const auto out = run(json, {"BTC", "ETH"}, p);
+      EXPECT_FALSE(out.empty()) << (p ? "pooled: " : "inline: ") << json;
+      for (std::size_t i = 0; i + 1 < out.size(); i += 2)
+        EXPECT_LT(out[i].value, 0.0)
+            << (p ? "pooled" : "inline") << ", tuple " << i / 2
+            << " port 0 carried " << out[i].value
+            << " — the clock's px leaked through the Chain: " << json;
+    }
+  }
+  pool.shutdown();
+}
+
+// Review round 2: a `Let` INSIDE the split's child binds its own scope during
+// the lazy build, so its `Ref`s are safe and must still build and fire.
+TEST(GroupSplitJoin, ALetInsideASplitChildStillBuilds) {
+  constexpr const char* kLetInside = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Let",
+      "bindings":{"q":{"type":"AtomicAccessor","field":"qty"}},
+      "body":{"type":"Aggregate","arity":2,"inputs":[
+        {"type":"Ref","name":"q"},
+        {"type":"Listener","field":"px"}]}}}})";
+  const auto out = run(kLetInside, {"BTC"}, nullptr);
+  expectQtyPxTuples(out, "Let inside the split child");
+}
+
 // A GroupSplit whose child has no clock of its own still receives the clock,
 // as before: the clock is what drives a pull child.
 TEST(GroupSplitJoin, AGroupSplitOverAPullChildIsStillClocked) {
