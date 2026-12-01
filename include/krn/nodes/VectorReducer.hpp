@@ -11,7 +11,7 @@ namespace krn {
 // applies `fn_` to the held vector, and forwards one
 // `StreamValue{symbol, double}` downstream. The companion to
 // `TumblingWindow` (which emits the vector); together they express
-// "reduce a stream over a wall-clock period."
+// "reduce a stream over an event-time period" (ENC-1761).
 //
 // `fn_` is a `krn::Func = std::function<double(const std::vector<double>&)>`
 // resolved at build time from the shared `FunctionMap` registry — the same

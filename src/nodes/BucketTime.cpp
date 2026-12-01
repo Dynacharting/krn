@@ -1,126 +1,66 @@
 #include "krn/nodes/BucketTime.hpp"
+#include "krn/nodes/EventTimeSampler.hpp"
 #include "krn/util/Logger.hpp"
 
-#include <cstdint>
+#include <stdexcept>
 
 namespace krn {
 
-BucketTime::BucketTime(std::chrono::milliseconds period,
-                       std::shared_ptr<INode> child,
-                       krn::rt::ThreadPool* pool)
-  : state_(std::make_shared<State>(period, std::move(child), pool))
+BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
+                       bool ownsChild)
+  : periodMs_(period.count()),
+    child_(std::move(child)),
+    childSamplesAtClock_(child_ && child_->samplesAtClock()),
+    ownsChild_(ownsChild),
+    sampler_(periodMs_, /*stampBucket=*/true)
 {
+  // A timer (or a clock hop binding one) on the bind path would be re-bound
+  // on every value with only the latest bind kept: its pulses would be lost
+  // and the tree would emit nothing. Refuse it at build time instead.
+  if (childSamplesAtClock_ && child_->bindAdvancesClock())
+    throw std::invalid_argument("BucketTime: its child is sampled at the clock but is "
+      "itself an event-time timer (Interval/BucketTime, directly or through a "
+      "join's input) — nest one timer only; bucket once");
 }
 
-BucketTime::~BucketTime() {
-  // The timer thread holds no reference back to this object (ENC-1080), so
-  // reaching the destructor at all is the normal path even when nobody called
-  // shutdown(). Stop and join here so no thread outlives the BucketTime.
-  BucketTime::shutdown();
-}
-
-void BucketTime::start() {
-  bool expected = false;
-  if (!started_.compare_exchange_strong(expected, true))
-    return;
-
-  // Capture the State, never `this` and never a shared_from_this().
-  timerThread_ = std::thread([st = state_] { timerLoop(st); });
-}
-
-std::chrono::system_clock::time_point
-BucketTime::nextAlignedAfter(
-    std::chrono::system_clock::time_point from,
-    std::chrono::milliseconds period) {
-  using namespace std::chrono;
-  // Compute (epoch ms / period) * period + period — the next strictly-
-  // greater wall-clock multiple of `period`.
-  const auto epoch_ms = duration_cast<milliseconds>(from.time_since_epoch()).count();
-  const auto period_ms = period.count();
-  if (period_ms <= 0) {
-    // Defensive — caller shouldn't pass non-positive periods. Return
-    // `from` so the caller sleeps zero and re-evaluates.
-    return from;
+// Same driver as `Interval::bindAtClock`; the one difference is the bucket
+// stamp on each pulse.
+std::function<void()> BucketTime::bindAtClock(const StreamValue& clock) {
+  if (stopping_.load(std::memory_order_acquire)) return {};
+  if (clock.eventTimeNs == 0) {
+    // No event time, no clock movement (chart-fill D-f). Say so once, so a
+    // source that forgot to stamp Event::eventTimeNs is not silent in silence.
+    if (!warnedUntimed_.exchange(true, std::memory_order_relaxed))
+      krn::util::logger().log(krn::util::LogLevel::Warn,
+        "BucketTime: input carries no event time; it runs on event time only "
+        "(chart-fill D-f) — stamp Event::eventTimeNs at ingress",
+        {{"symbol", clock.symbol}});
+    return {};
   }
-  const auto next_ms = ((epoch_ms / period_ms) + 1) * period_ms;
-  return system_clock::time_point{milliseconds{next_ms}};
+  // Called inline on the ingress thread by a Listener / CompositeRoot, which
+  // has no handler of its own: the sampler never lets a child's bind throw
+  // into onTick.
+  std::string err;
+  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, err);
+  if (!err.empty())
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "BucketTime::bindAtClock: child exception", {{"err", err}});
+  return closed;
 }
 
-std::int64_t
-BucketTime::bucketStartMsFor(
-    std::chrono::system_clock::time_point boundary,
-    std::chrono::milliseconds period) {
-  using namespace std::chrono;
-  const auto period_ms = period.count();
-  if (period_ms <= 0) {
-    // No period => no bucket grid => no bucket identity (StreamValue's 0
-    // sentinel), matching nextAlignedAfter's defensive branch.
-    return 0;
+void BucketTime::onValue(const StreamValue& sv) {
+  try {
+    if (auto deliver = bindAtClock(sv)) deliver();
+  } catch (const std::exception& ex) {
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "BucketTime::onValue: child exception", {{"err", ex.what()}});
   }
-  const auto boundary_ms =
-      duration_cast<milliseconds>(boundary.time_since_epoch()).count();
-  return static_cast<std::int64_t>(boundary_ms - period_ms);
-}
-
-void BucketTime::timerLoop(const std::shared_ptr<State>& st) {
-  while (true) {
-    if (st->stopping.load(std::memory_order_acquire))
-      break;
-
-    const auto now = std::chrono::system_clock::now();
-    const auto target = nextAlignedAfter(now, st->period);
-    // ENC-1280: the boundary used to die here as a loop-body local. Keep the
-    // identity of the bucket that closes at `target` so the pulse carries the
-    // bar it belongs to all the way to the responder (SPEC D9).
-    const std::int64_t bucketStartMs = bucketStartMsFor(target, st->period);
-    {
-      std::unique_lock<std::mutex> lk(st->mx);
-      // wait_until lets shutdown wake us early without re-arming.
-      if (st->cv.wait_until(lk, target, [&st] {
-            return st->stopping.load(std::memory_order_acquire);
-          })) {
-        break;
-      }
-    }
-    if (st->stopping.load(std::memory_order_acquire))
-      break;
-    if (!st->child) break;
-
-    try {
-      if (st->pool) {
-        auto c = st->child;
-        st->pool->post([c, bucketStartMs] {
-          c->onValue(StreamValue{"", 0.0, bucketStartMs});
-        });
-      } else {
-        st->child->onValue(StreamValue{"", 0.0, bucketStartMs});
-      }
-    } catch (const std::exception& ex) {
-      krn::util::logger().log(krn::util::LogLevel::Error,
-        "BucketTime::timerLoop: onValue exception",
-        {{"err", ex.what()}});
-    }
-  }
-}
-
-void BucketTime::onValue(const StreamValue&) {
-  // source node: no upstream input
 }
 
 void BucketTime::shutdown() noexcept {
-  state_->stopping.store(true, std::memory_order_release);
-  state_->cv.notify_all();
-  if (timerThread_.joinable()) {
-    // If shutdown() is called from the timer thread itself (e.g. via a
-    // downstream callback), join() would deadlock. Detach instead: the thread
-    // owns the State it is still reading, so it can finish safely even if the
-    // BucketTime is destroyed first.
-    if (timerThread_.get_id() == std::this_thread::get_id()) {
-      timerThread_.detach();
-    } else {
-      timerThread_.join();
-    }
-  }
+  stopping_.store(true, std::memory_order_release);
+  sampler_.reset();
+  if (ownsChild_ && child_) child_->shutdown();
 }
 
 } // namespace krn

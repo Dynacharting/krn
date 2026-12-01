@@ -198,38 +198,29 @@ TEST(InjectedAtomicTest, IntervalDrivenAccessorSeesInjectedValue) {
   auto downstream = std::make_shared<Recorder>();
   auto accessor = std::make_shared<AtomicAccessor>("EXT.SYM", "my_external_rsi",
                                                    &store, downstream);
+  // ENC-1761: the Interval runs on event time, so the test drives its clock
+  // with timed values instead of waiting on a timer thread.
   auto interval = std::make_shared<Interval>(std::chrono::milliseconds(10),
-                                             accessor, nullptr);
-  interval->start();
-
-  // Poll rather than sleep-and-assert once, so a slow machine lengthens the
-  // test instead of failing it.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (downstream->size() == 0 && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+                                             accessor);
+  constexpr std::int64_t kT0Ns = 1'789'862'400'000'000'000LL;
+  constexpr std::int64_t k10ms = 10'000'000LL;
+  // One pulse per bucket, sampled as of the bucket's last value and delivered
+  // when the next bucket's first value arrives.
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns});           // bucket 0
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + k10ms});   // closes it
   const std::size_t afterFirst = downstream->size();
 
-  // A later injection must be visible to the SAME running interval — the value
-  // is pulled from the store on every tick, not latched at construction.
+  // A later injection must be visible to the SAME interval — the value is
+  // pulled from the store on every pulse, not latched at construction.
   md.onTick(makeTick("EXT.SYM", {{"my_external_rsi", 66.0}}));
-  const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  pool.drain();
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + 2 * k10ms});   // bucket 2
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + 3 * k10ms});   // closes it
   bool sawUpdate = false;
-  while (!sawUpdate && std::chrono::steady_clock::now() < deadline2) {
-    for (const auto& sv : downstream->snapshot()) {
-      if (std::holds_alternative<double>(sv.value) &&
-          std::get<double>(sv.value) == 66.0) {
-        sawUpdate = true;
-        break;
-      }
-    }
-    if (!sawUpdate) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+  for (const auto& sv : downstream->snapshot())
+    if (std::holds_alternative<double>(sv.value) && std::get<double>(sv.value) == 66.0)
+      sawUpdate = true;
 
-  // shutdown(), not reset(): the timer thread holds a shared_from_this(), so
-  // dropping the last external shared_ptr does NOT stop the Interval — it
-  // would keep ticking into `accessor` and read `store` after both have been
-  // destroyed at end of scope. shutdown() is synchronous and joins the thread.
   interval->shutdown();
   pool.shutdown();
 

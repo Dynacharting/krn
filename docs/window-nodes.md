@@ -1,10 +1,11 @@
 # Window nodes
 
-Two single-purpose nodes for expressing "reduce a stream over a
-wall-clock period":
+Two single-purpose nodes for expressing "reduce a stream over an
+event-time period":
 
 - **`TumblingWindow(periodMs)`** — per-symbol scalar accumulator that
-  emits a `vector<double>` at every wall-clock-aligned boundary.
+  emits a `vector<double>` each time the data's event time crosses an
+  epoch-aligned boundary.
 - **`VectorReducer(fn)`** — takes one `vector<double>`, applies a
   reducer from the shared `FunctionMap`, emits a scalar.
 
@@ -19,15 +20,41 @@ Phase 2 = VectorReducer + composition + this doc).
 
 ## TumblingWindow
 
-A per-symbol scalar accumulator with wall-clock-aligned tumbling-window
-emit semantics. For each `(streamKey)` it sees on `onValue`, the node
-pushes the incoming scalar into a per-symbol buffer; on every wall-clock
-boundary aligned to `periodMs` it emits one
-`StreamValue{symbol, std::vector<double>}` downstream and clears the
-buffer. Empty buckets are not emitted. Alignment is inherited from
-`BucketTime::nextAlignedAfter` so two `TumblingWindow` instances with
-the same `periodMs` produce coincident boundaries regardless of when
-each was constructed — independent consumers see the same bar edges.
+A per-symbol scalar accumulator on **event time** (ENC-1761, chart-fill SPEC
+`specs/2026-12-01-chart-fill/SPEC.md` D-f: "Every window keys off the data. No
+wall clock, ever."). For each `(streamKey)` it sees on `onValue`, the node
+pushes the incoming scalar into a per-symbol buffer. Its clock is the data's
+own `StreamValue::eventTimeNs`: when a value arrives whose event time lies in a
+later epoch-aligned `periodMs` bucket than the open one, the open bucket
+closes — each non-empty per-symbol buffer is emitted as one
+`StreamValue{symbol, std::vector<double>}` — and the arriving value opens the
+new bucket. Empty buckets are not emitted. The grid is shared
+(`krn/nodes/EventTimeGrid.hpp`), so two `TumblingWindow` instances with the
+same `periodMs` produce coincident boundaries regardless of when each was
+constructed — and a fill that replays the same data from any starting point
+lands on the same boundaries as the live run did.
+
+Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
+`tests/dispatch/EventTimeWindowReplayTest.cpp`:
+
+- **Time advances only on data.** A quiet final bucket stays open until a
+  later value arrives. The data-side answer is a joined time-message or
+  heartbeat source (D-f, P1), never a timer — but no tree shape that routes
+  one into a window exists yet; a heartbeat that reaches the window today is
+  buffered and emitted under its own symbol.
+- **The clock is the window's**, not each symbol's: a value of any symbol
+  closes the open bucket for every symbol.
+- **A value older than the clock** does not move it; it is buffered into the
+  open bucket. Re-keying late stragglers is ENC-1762's work.
+- **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
+  `WARN` per window: it cannot be placed on the grid, and buffering it on a
+  feed that stamps no time would grow without bound. **So a live source must
+  stamp `Event::eventTimeNs` at ingress** — the reference/synthetic connectors
+  here and krn-common's market connector (ENC-1767) do not yet, and until they
+  do every window, `BucketTime` and `Interval` on them is silent.
+- **It owns no thread and needs no pool.** The close runs inline on the thread
+  that delivered the closing value (the request strand live, the ingress
+  thread in a pool-less replay), so buckets reach downstream in order.
 
 ### JSON shape (pipeline stage)
 
@@ -59,19 +86,17 @@ alternative `std::vector<double>` containing the scalars accumulated
 during the closed window, in arrival order.
 
 Since ENC-1280 the emit also carries **`StreamValue::bucketStartMs`** — the
-epoch-ms start of the window it just closed, i.e.
-`BucketTime::bucketStartMsFor(target, period)` where `target` is the same
-aligned boundary the node waits on. Before that change the boundary was a
-loop-body local consumed only as a `cv.wait_until` deadline, so nothing
-downstream could say *which* bar a value belonged to; a time axis had to be
-fitted from arrival times. `BucketTime` stamps its clock pulse the same way.
+epoch-ms start of the window it just closed (since ENC-1761, the event-time
+bucket: `eventtime::bucketStartMs(index, period)`). It also carries
+`eventTimeNs`, the latest event time among the values it buffered (ENC-1760).
+`BucketTime` stamps its pulse the same way.
 
 `bucketStartMs` is propagated unchanged by every value-transforming node
 (`VectorReducer`, `Worker`, `Expr`, `Field`, `Pack`, `Aggregate`,
 `AtomicAccessor`) and by the pass-through nodes (`Filter`, `Switch`, `Tee`,
 `GroupSplit`), so it survives the whole pipeline to `ClientSession`, which
 writes it on the `update` frame as an exact JSON integer. A value produced by
-anything other than an aligned timer node carries `0` — "no bucket identity" —
+anything other than a bucketing window node carries `0` — "no bucket identity" —
 and the wire key is then **omitted**, not sent as zero. See
 `docs/ARCHITECTURE.md` §"Server replies" and
 `specs/2026-09-20-timestamps-on-the-wire/SPEC.md` D9/D10.
@@ -87,21 +112,44 @@ a future `EmitOnEmpty` config addition.
 
 ### Lifecycle
 
-Mirrors `BucketTime` and `Interval`:
+- Constructed via `std::make_shared<TumblingWindow>(period, downstream)`. No
+  `start()`, no thread, no pool (ENC-1761 removed all three; before it the
+  node ran a wall-clock timer thread, ENC-1080's ownership fix included).
+- `shutdown()` sets a stopping flag and releases the downstream pointer and
+  per-symbol buffers under the internal mutex; later `onValue` calls are
+  no-ops. Dropping the last owning reference destroys the node outright.
 
-- Constructed via `std::make_shared<TumblingWindow>(period, downstream, pool)`.
-- `start()` launches the timer thread. The builder in
-  `TreeBuilder::registerBuiltinNodeTypes` calls it automatically. It does
-  not require the node to be owned by a `shared_ptr` (ENC-1080 removed the
-  `shared_from_this()` capture — the timer thread shares a `State` block
-  instead, and the node owns the thread).
-- `shutdown()` is synchronous: sets a stopping flag, wakes the timer
-  thread, joins it (or detaches safely if invoked from the timer thread).
-  The downstream pointer and per-symbol buffers are released under the
-  internal mutex.
-- `shutdown()` is only for stopping *early*. Dropping the last owning
-  reference destroys the node, and the destructor stops and joins the
-  timer thread on its own.
+## BucketTime and Interval
+
+Pulse sources on the same event-time grid. Their upstream (the head
+`Listener`, or a fan-in's clock) moves their clock. **One pulse per bucket that
+had data**, sampled as of that bucket's last value and delivered when a later
+value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
+
+- **No look-ahead.** The value that closes a bucket belongs to the next one,
+  and the Dispatcher has already written it to the store when it arrives — so
+  the pull child (an `AtomicAccessor`) is sampled at *every* value, on the
+  clock's thread (ENC-1335), and the bucket keeps its latest sample. A minute's
+  bar shows that minute's last value, never the next minute's first. This
+  holds when the timer is clocked on the ingress thread — fed by the head
+  `Listener` or a join's clock, or anywhere in a pool-less / inline-drive
+  replay. A timer placed *after* a push node (a `Worker`, say) in a live pooled
+  session is clocked on the strand's executor, where the store may already hold
+  a later tick; there the sample is "as of when the executor ran".
+- **Empty buckets fire nothing**, exactly as `TumblingWindow` emits nothing for
+  them. A gap of k boundaries is one pulse (the bucket that had data), so the
+  work per value is bounded whatever the timestamp jump. Flat bars across a
+  quiet stretch come from joining a heartbeat source — gaps are data problems
+  first.
+- Untimed values are dropped (one warning); a late value joins the open bucket
+  without moving its clock or its time backwards; a quiet final bucket stays
+  open.
+
+A `BucketTime` pulse carries the `bucketStartMs` of its bucket; an `Interval`
+pulse carries none. Both carry the bucket's latest event time. `Interval`'s
+grid is epoch-aligned too: a start-relative grid would move with wherever a
+replay began. The cost of no look-ahead is one store read per value rather than
+per period. Neither owns a thread or needs a pool.
 
 ### Resource caps
 
@@ -206,8 +254,8 @@ maintains a per-tick high.)
 → Per-minute **close**: last tick price within each minute.
 
 Per-minute volume sum is the same shape with `field: "volume"` and
-`fn: "sum"`. The four boundaries coincide (wall-clock alignment is
-inherited from `BucketTime`), so the compound-buffer join downstream sees
+`fn: "sum"`. The four boundaries coincide (they share the event-time grid),
+so the compound-buffer join downstream sees
 all four scalars line up per minute, no jitter.
 
 ## Follow-up

@@ -141,34 +141,6 @@ void expectRecord(const Record& r,
   }
 }
 
-std::int64_t nowEpochMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-// Block until the wall clock is in the first `slackMs` of a `periodMs` bucket
-// that starts AFTER `notBeforeMs`, and return that bucket's start.
-// TumblingWindow aligns to the wall-clock grid (BucketTime::nextAlignedAfter),
-// so this is how a test puts a burst of ticks into ONE known bucket without a
-// race.
-//
-// ENC-1720: never in the bucket's first kSettleMs — the PREVIOUS bucket's
-// timer flush must have fired, or ticks sent 1 ms past the boundary land in
-// the window before it swaps and are counted in the previous bucket.
-std::int64_t waitForBucketStart(std::int64_t periodMs, std::int64_t slackMs,
-                                std::int64_t notBeforeMs = 0) {
-  constexpr std::int64_t kSettleMs = 10;
-  for (;;) {
-    const std::int64_t now   = nowEpochMs();
-    const std::int64_t into  = now % periodMs;
-    const std::int64_t start = now - into;
-    if (into >= kSettleMs && into < slackMs && start >= notBeforeMs) return start;
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-        into < kSettleMs ? kSettleMs - into : periodMs - into + kSettleMs));
-  }
-}
-
 // ─── Fixture ────────────────────────────────────────────────────────────────
 // One worker thread: nothing here is a race test, and a single FIFO worker
 // makes delivery order deterministic.
@@ -212,15 +184,17 @@ protected:
   }
 
   void tick(const char* symbol,
-            std::initializer_list<std::pair<const char*, double>> fields) {
+            std::initializer_list<std::pair<const char*, double>> fields,
+            std::int64_t eventTimeNs = 0) {
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     auto& al = payload->GetAllocator();
     for (const auto& [name, value] : fields)
       payload->AddMember(rapidjson::StringRef(name), value, al);
     Event ev;
-    ev.symbol  = symbol;         // ev.type defaults to "tick" — the production type
-    ev.payload = payload;
+    ev.symbol      = symbol;     // ev.type defaults to "tick" — the production type
+    ev.payload     = payload;
+    ev.eventTimeNs = eventTimeNs;   // ENC-1761: what moves a window's clock
     dispatcher_->onTick(ev);
   }
 
@@ -422,47 +396,31 @@ protected:
     auto chain = build(json.c_str(), sink);
     ASSERT_NE(chain.head, nullptr);
 
-    // An ASSERT below returns early. The TumblingWindow timer thread holds a raw
-    // pool pointer, so the chain must be torn down (timer joined) and the pool
-    // drained BEFORE TearDown destroys the pool, on every exit path — otherwise a
-    // load flake becomes a use-after-free instead of a readable failure.
+    // Tear the chain down and drain the pool on every exit path, so an early
+    // ASSERT return cannot leave work queued against a pool TearDown destroys.
     struct ChainGuard {
       tree::BuiltChain& c; rt::ThreadPool& p; bool done{false};
       void now() { if (!done) { done = true; teardown(c); p.drain(); } }
       ~ChainGuard() { now(); }
     } guard{chain, *pool_};
 
+    // ENC-1761 (chart-fill D-f): the window runs on EVENT time, so the test
+    // puts each burst in a known bucket by the time it stamps on the ticks —
+    // no wall clock is read and nothing waits. The grid origin is any
+    // period-aligned instant.
+    constexpr std::int64_t kMsNs = 1'000'000;
+    const std::int64_t bucketA = 1'789'862'400'000LL;   // on the 200 ms grid
+    const std::int64_t bucketB = bucketA + kOhlcPeriodMs;
+    auto at = [&](std::int64_t ms) { return ms * kMsNs; };
+
     // Bucket A: open 5, high 9, low 2, close 7.
-    const std::int64_t bucketA = waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4);
-    for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}});
-    pool_->drain();
-    ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketA)
-        << "bucket A's ticks straddled a boundary — the box is too loaded for a "
-           "200 ms grid; nothing here measured the bar";
-
-    // Bucket B, the next one: open 10, high 12, low 8, close 11.
-    const std::int64_t bucketB =
-        waitForBucketStart(kOhlcPeriodMs, kOhlcPeriodMs / 4, bucketA + kOhlcPeriodMs);
-    ASSERT_EQ(bucketB, bucketA + kOhlcPeriodMs) << "skipped a bucket";
-    for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}});
-    pool_->drain();
-    ASSERT_EQ(nowEpochMs() / kOhlcPeriodMs * kOhlcPeriodMs, bucketB)
-        << "bucket B's ticks straddled a boundary";
-
-    // Let bucket B close and its emission run. Poll (bounded) for bar B's
-    // stamp rather than sleeping a fixed amount: a late timer on a loaded box
-    // then delays the test instead of failing it.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    for (;;) {
-      pool_->drain();
-      bool sawB = false;
-      for (const auto& s : sink->seen()) sawB = sawB || s.bucketStartMs == bucketB;
-      if (sawB || std::chrono::steady_clock::now() > deadline) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    // Bar B is emitted as one pool task (window -> Tee -> 4 reducers -> Pack),
-    // so once its stamp is seen and the pool is drained again (drain also waits
-    // for the in-flight task), all 4 records are in.
+    std::int64_t off = 10;
+    for (double px : {5.0, 9.0, 2.0, 7.0}) tick("AAPL", {{"px", px}}, at(bucketA + (off += 10)));
+    // Bucket B, the next one: its first tick closes A. Open 10, high 12, low 8, close 11.
+    off = 10;
+    for (double px : {10.0, 12.0, 8.0, 11.0}) tick("AAPL", {{"px", px}}, at(bucketB + (off += 10)));
+    // One tick in the bucket after B closes B (it opens a bucket that never closes).
+    tick("AAPL", {{"px", 99.0}}, at(bucketB + kOhlcPeriodMs + 10));
     pool_->drain();
     guard.now();
 

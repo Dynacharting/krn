@@ -1,22 +1,15 @@
-// Tests for krn::TumblingWindow — per-symbol scalar accumulator with
-// wall-clock-aligned tumbling-window emit semantics. See
-// include/krn/nodes/TumblingWindow.hpp.
+// Tests for krn::TumblingWindow on EVENT time (ENC-1761, chart-fill SPEC D-f:
+// "Every window keys off the data. No wall clock, ever.").
 //
-// Timing notes: TumblingWindow aligns its boundary to wall-clock multiples
-// of `period`, so a test that starts mid-period may have to wait < period
-// for the *first* boundary and then `period` again for the second. To
-// reliably catch ≥ 1 emit, every timing-sensitive test sleeps `period * 3`
-// or more and asserts with `EXPECT_GE` where the exact count would be
-// fragile. Emit dispatch is async on the ThreadPool, so tests also tolerate
-// a small post-boundary settle delay before reading the recorder.
+// No test reads a clock or sleeps. A bucket closes when a value whose event
+// time lies in a later bucket arrives, so every expectation is exact.
 
 #include "krn/nodes/TumblingWindow.hpp"
-#include "krn/rt/ThreadPool.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
 #include <gtest/gtest.h>
-#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,23 +22,25 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// RecorderNode captures every (symbol, vector<double>) emit. Thread-safe:
-// TumblingWindow dispatches via ThreadPool::post, so onValue lands on a
-// worker thread, and tests read from the main thread.
+constexpr std::int64_t kMsNs = 1'000'000;
+constexpr std::int64_t kT0Ms = 1789862400000LL;   // day- and minute-aligned
+std::int64_t ns(std::int64_t ms) { return ms * kMsNs; }
+
 class RecorderNode : public INode {
 public:
-  struct Frame { std::string symbol; std::vector<double> values; };
+  struct Frame {
+    std::string         symbol;
+    std::vector<double> values;
+    std::int64_t        bucketStartMs;
+    std::int64_t        eventTimeNs;
+  };
 
   void onValue(const StreamValue& sv) override {
-    Frame f;
-    f.symbol = sv.symbol;
-    if (auto* v = std::get_if<std::vector<double>>(&sv.value)) {
-      f.values = *v;
-    }
+    Frame f{sv.symbol, {}, sv.bucketStartMs, sv.eventTimeNs};
+    if (auto* v = std::get_if<std::vector<double>>(&sv.value)) f.values = *v;
     std::lock_guard<std::mutex> lk(mx_);
     frames_.push_back(std::move(f));
   }
-
   void shutdown() noexcept override {}
 
   std::vector<Frame> snapshot() const {
@@ -53,201 +48,166 @@ public:
     return frames_;
   }
 
-  std::size_t size() const {
-    std::lock_guard<std::mutex> lk(mx_);
-    return frames_.size();
-  }
-
 private:
   mutable std::mutex mx_;
   std::vector<Frame> frames_;
 };
 
+StreamValue v(const std::string& sym, double x, std::int64_t ms) {
+  return StreamValue{sym, ArgType{x}, 0, ns(ms)};
+}
+
 } // namespace
 
-// Boundary fires and emits the accumulated values for the symbol that
-// received them. The exact frame count is timing-dependent (could be 1 or
-// 2 depending on alignment) — assert ≥ 1 and inspect the union of values.
-TEST(TumblingWindowTest, EmitsAtBoundaryWithAccumulatedValues) {
-  rt::ThreadPool pool(1);
+TEST(TumblingWindowTest, ABucketClosesWhenTheDataPassesItsEnd) {
   auto rec = std::make_shared<RecorderNode>();
-  auto tw  = std::make_shared<TumblingWindow>(100ms, rec, &pool);
-  tw->start();
+  TumblingWindow tw(100ms, rec);
+  for (int i = 0; i < 5; ++i) tw.onValue(v("NEXO", i + 1.0, kT0Ms + 10 * i));
+  EXPECT_TRUE(rec->snapshot().empty()) << "nothing has passed the bucket's end";
 
-  for (double v = 1.0; v <= 5.0; v += 1.0) {
-    tw->onValue(StreamValue{"NEXO", ArgType{v}});
-  }
-  std::this_thread::sleep_for(350ms);
-
-  auto frames = rec->snapshot();
-  ASSERT_GE(frames.size(), 1u);
-
-  // Total values across all emits should be 5 (every pushed value lands in
-  // *some* bucket — could be split if the first sleep crossed a boundary).
-  std::size_t total = 0;
-  for (auto& f : frames) {
-    EXPECT_EQ(f.symbol, "NEXO");
-    total += f.values.size();
-  }
-  EXPECT_EQ(total, 5u);
-
-  tw->shutdown();
-  pool.shutdown();
+  tw.onValue(v("NEXO", 6.0, kT0Ms + 100));   // first value of the next bucket
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_EQ(f[0].symbol, "NEXO");
+  EXPECT_EQ(f[0].values, (std::vector<double>{1, 2, 3, 4, 5}))
+      << "the closing value belongs to the bucket it opens";
+  EXPECT_EQ(f[0].bucketStartMs, kT0Ms);
+  EXPECT_EQ(f[0].eventTimeNs, ns(kT0Ms + 40)) << "the latest buffered event";
 }
 
-// No upstream traffic for 5 boundaries → 0 emits.
-TEST(TumblingWindowTest, EmptyBucketDoesNotEmit) {
-  rt::ThreadPool pool(1);
+// The acceptance criterion: a day of replayed data through a 1-minute window
+// yields one bucket per minute of event time, not one bucket.
+TEST(TumblingWindowTest, ADayThroughAOneMinuteWindowIsOneBucketPerMinute) {
   auto rec = std::make_shared<RecorderNode>();
-  auto tw  = std::make_shared<TumblingWindow>(50ms, rec, &pool);
-  tw->start();
+  TumblingWindow tw(60000ms, rec);
+  constexpr std::int64_t kDayMs = 86'400'000;
+  // One value every 15 s for a day, then one more to close the last minute.
+  for (std::int64_t t = 0; t <= kDayMs; t += 15000)
+    tw.onValue(v("BTC", static_cast<double>(t), kT0Ms + t));
 
-  std::this_thread::sleep_for(300ms); // ≥ 5 boundaries
-  EXPECT_EQ(rec->size(), 0u);
-
-  tw->shutdown();
-  pool.shutdown();
-}
-
-// Per-symbol independence: values for symbol A and B accumulate separately
-// and each non-empty bucket produces one frame per symbol per boundary.
-TEST(TumblingWindowTest, MultipleSymbolsBucketIndependently) {
-  rt::ThreadPool pool(1);
-  auto rec = std::make_shared<RecorderNode>();
-  auto tw  = std::make_shared<TumblingWindow>(100ms, rec, &pool);
-  tw->start();
-
-  tw->onValue(StreamValue{"A", ArgType{1.0}});
-  tw->onValue(StreamValue{"A", ArgType{2.0}});
-  tw->onValue(StreamValue{"B", ArgType{10.0}});
-  std::this_thread::sleep_for(350ms);
-
-  auto frames = rec->snapshot();
-  ASSERT_GE(frames.size(), 2u);
-
-  std::size_t a_total = 0, b_total = 0;
-  bool a_in_one_frame = false, b_in_one_frame = false;
-  for (auto& f : frames) {
-    if (f.symbol == "A") {
-      a_total += f.values.size();
-      if (f.values.size() == 2 && f.values[0] == 1.0 && f.values[1] == 2.0)
-        a_in_one_frame = true;
-    } else if (f.symbol == "B") {
-      b_total += f.values.size();
-      if (f.values.size() == 1 && f.values[0] == 10.0)
-        b_in_one_frame = true;
-    }
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 1440u);
+  for (std::size_t i = 0; i < f.size(); ++i) {
+    EXPECT_EQ(f[i].bucketStartMs, kT0Ms + 60000 * static_cast<std::int64_t>(i));
+    EXPECT_EQ(f[i].values.size(), 4u);
   }
-  EXPECT_EQ(a_total, 2u);
-  EXPECT_EQ(b_total, 1u);
-  // The pushes happened before the first boundary, so each symbol's values
-  // should land in exactly one frame each (per-symbol independence).
-  EXPECT_TRUE(a_in_one_frame);
-  EXPECT_TRUE(b_in_one_frame);
-
-  tw->shutdown();
-  pool.shutdown();
 }
 
-// 8 threads × 250 onValue calls each = 2000 values; after a boundary the
-// recorder's total value count must equal 2000 (no leak across boundaries,
-// no lost updates).
+TEST(TumblingWindowTest, EmptyBucketsDoNotEmit) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(50ms, rec);
+  tw.onValue(v("X", 1.0, kT0Ms));
+  tw.onValue(v("X", 2.0, kT0Ms + 1000));   // skips 19 empty buckets
+  tw.onValue(v("X", 3.0, kT0Ms + 1060));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_EQ(f[0].bucketStartMs, kT0Ms);
+  EXPECT_EQ(f[1].bucketStartMs, kT0Ms + 1000);
+}
+
+TEST(TumblingWindowTest, NoDataNoEmit) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(50ms, rec);
+  EXPECT_TRUE(rec->snapshot().empty());
+}
+
+// The clock is the window's: a value of one symbol closes the open bucket for
+// every symbol — which is how a joined time-message source closes a quiet one.
+TEST(TumblingWindowTest, MultipleSymbolsShareTheWindowClock) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec);
+  tw.onValue(v("A", 1.0, kT0Ms + 1));
+  tw.onValue(v("A", 2.0, kT0Ms + 2));
+  tw.onValue(v("B", 10.0, kT0Ms + 3));
+  tw.onValue(v("CLOCK", 0.0, kT0Ms + 100));   // a heartbeat from another source
+
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 2u);
+  std::size_t a = 0, b = 0;
+  for (auto& x : f) {
+    EXPECT_EQ(x.bucketStartMs, kT0Ms);
+    if (x.symbol == "A") { ++a; EXPECT_EQ(x.values, (std::vector<double>{1, 2})); }
+    if (x.symbol == "B") { ++b; EXPECT_EQ(x.values, (std::vector<double>{10})); }
+  }
+  EXPECT_EQ(a, 1u);
+  EXPECT_EQ(b, 1u);
+}
+
+TEST(TumblingWindowTest, LateValuesJoinTheOpenBucketAndUntimedAreDropped) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec);
+  tw.onValue(StreamValue{"X", ArgType{1.0}});    // untimed: dropped
+  tw.onValue(v("X", 2.0, kT0Ms + 150));          // opens [T0+100, T0+200)
+  tw.onValue(StreamValue{"X", ArgType{3.0}});    // untimed: dropped
+  tw.onValue(v("X", 4.0, kT0Ms + 20));           // late: clock does not regress
+  EXPECT_TRUE(rec->snapshot().empty());
+  tw.onValue(v("X", 5.0, kT0Ms + 200));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_EQ(f[0].values, (std::vector<double>{2, 4}));
+  EXPECT_EQ(f[0].bucketStartMs, kT0Ms + 100);
+  EXPECT_EQ(f[0].eventTimeNs, ns(kT0Ms + 150)) << "max, not last-arrived";
+}
+
+// A feed that stamps no event time must not grow the buffer: every value is
+// dropped, nothing is retained, nothing is emitted.
+TEST(TumblingWindowTest, AnUntimedFeedBuffersNothing) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec);
+  for (int i = 0; i < 100000; ++i) tw.onValue(StreamValue{"X", ArgType{1.0 * i}});
+  tw.onValue(v("X", 0.0, kT0Ms));
+  tw.onValue(v("X", 0.0, kT0Ms + 100));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_EQ(f[0].values.size(), 1u) << "untimed values were buffered";
+}
+
+// 8 threads x 250 values, all in one bucket, then one closing value: every
+// value is in the emitted bucket.
 TEST(TumblingWindowTest, ConcurrentOnValueDoesNotLoseUpdates) {
-  rt::ThreadPool pool(1);
   auto rec = std::make_shared<RecorderNode>();
-  auto tw  = std::make_shared<TumblingWindow>(200ms, rec, &pool);
-  tw->start();
-
+  auto tw  = std::make_shared<TumblingWindow>(200ms, rec);
   constexpr int N_THREADS = 8;
   constexpr int N_PER     = 250;
   std::vector<std::thread> writers;
-  writers.reserve(N_THREADS);
   for (int t = 0; t < N_THREADS; ++t) {
     writers.emplace_back([tw, t] {
-      for (int i = 0; i < N_PER; ++i) {
-        tw->onValue(StreamValue{"X", ArgType{static_cast<double>(t * 1000 + i)}});
-      }
+      for (int i = 0; i < N_PER; ++i)
+        tw->onValue(v("X", t * 1000.0 + i, kT0Ms + (i % 199)));
     });
   }
   for (auto& w : writers) w.join();
-
-  // Wait long enough for ≥ 1 boundary after all writes are visible.
-  std::this_thread::sleep_for(500ms);
-
-  std::size_t total = 0;
-  for (auto& f : rec->snapshot()) total += f.values.size();
-  EXPECT_EQ(total, static_cast<std::size_t>(N_THREADS * N_PER));
-
-  tw->shutdown();
-  pool.shutdown();
+  tw->onValue(v("X", -1.0, kT0Ms + 200));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_EQ(f[0].values.size(), static_cast<std::size_t>(N_THREADS * N_PER));
 }
 
-// Lifecycle: 100 construct/start/shutdown cycles back-to-back (matches
-// SPEC AC-6). The test passes if it returns at all — a leaked / un-joined
-// timer thread would either hang here or trip ASAN/TSAN on teardown.
-TEST(TumblingWindowTest, ShutdownJoinsTimerThread) {
-  rt::ThreadPool pool(1);
-  for (int i = 0; i < 100; ++i) {
-    auto rec = std::make_shared<RecorderNode>();
-    auto tw  = std::make_shared<TumblingWindow>(50ms, rec, &pool);
-    tw->start();
-    tw->shutdown();
-  }
-  pool.shutdown();
-  SUCCEED();
-}
-
-// ----- ENC-1080 (sibling of ENC-1065, which fixed the same bug on Interval) -----
-//
-// Dropping the last owning reference must actually destroy the TumblingWindow
-// and stop its timer thread. The timer thread used to hold its own
-// shared_from_this(), so the refcount never reached zero, ~TumblingWindow
-// never ran, and the thread kept flushing buckets into a downstream node, a
-// ThreadPool and a store that the test had already torn down.
-//
-// This is the failure that does not fail where it is caused: in the ENC-1007
-// work the Interval instance of it surfaced as a SIGFPE in an unrelated suite
-// ~40 suites later. A test that passes in isolation proves nothing about it,
-// which is why the primary assertion here is on the lifetime itself, not on a
-// downstream symptom.
-//
-// The secondary assertion is timed deliberately: the test feeds a fresh bucket
-// immediately after observing an emit (so the next boundary is nearly a full
-// period away), then drops the owner. A leaked timer thread would flush that
-// pending bucket at the next boundary; a destroyed one never can.
-TEST(TumblingWindowTest, DestructionWithoutShutdownStopsTheTimerThread) {
-  rt::ThreadPool pool(1);
+TEST(TumblingWindowTest, ShutdownDropsTheBufferAndStopsEmitting) {
   auto rec = std::make_shared<RecorderNode>();
-  std::weak_ptr<TumblingWindow> weak;
-  {
-    auto tw = std::make_shared<TumblingWindow>(100ms, rec, &pool);
-    weak = tw;
-    tw->start();
-    // Wait until two boundaries have actually emitted, so the test is about
-    // lifetime and not about a thread that never got going — and so we know
-    // we are sitting just *after* a boundary.
-    auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (rec->size() < 2 && std::chrono::steady_clock::now() < deadline) {
-      tw->onValue(StreamValue{"SYM", 1.0});
-      std::this_thread::sleep_for(2ms);
+  TumblingWindow tw(100ms, rec);
+  tw.onValue(v("X", 1.0, kT0Ms));
+  tw.shutdown();
+  tw.onValue(v("X", 2.0, kT0Ms + 500));
+  EXPECT_TRUE(rec->snapshot().empty());
+}
+
+// A re-entrant downstream (routed back into the window) must not deadlock:
+// the close emits with the lock released.
+TEST(TumblingWindowTest, ReentrantDownstreamDoesNotDeadlock) {
+  struct Loop : INode {
+    std::weak_ptr<TumblingWindow> tw;
+    int calls = 0;
+    void onValue(const StreamValue& sv) override {
+      if (++calls > 1) return;
+      if (auto p = tw.lock()) p->onValue(StreamValue{"Y", ArgType{0.0}, 0, sv.eventTimeNs});
     }
-    ASSERT_GE(rec->size(), 2u) << "timer never emitted; test proves nothing";
-
-    // Leave a full bucket pending for the next boundary.
-    for (int i = 0; i < 5; ++i) tw->onValue(StreamValue{"SYM", 2.0});
-    // Drop the last owning reference WITHOUT calling shutdown().
-  }
-
-  EXPECT_TRUE(weak.expired())
-      << "TumblingWindow outlived its last owner — the timer thread still "
-         "holds a strong self-reference, so ~TumblingWindow can never run";
-
-  // Let any emit already posted to the pool land before sampling.
-  std::this_thread::sleep_for(20ms);
-  const std::size_t before = rec->size();
-  std::this_thread::sleep_for(350ms); // ≥ 3 further boundaries
-  EXPECT_EQ(rec->size(), before)
-      << "timer kept flushing after the TumblingWindow's last owner was dropped";
-
-  pool.shutdown();
+    void shutdown() noexcept override {}
+  };
+  auto loop = std::make_shared<Loop>();
+  auto tw   = std::make_shared<TumblingWindow>(100ms, loop);
+  loop->tw = tw;
+  tw->onValue(v("X", 1.0, kT0Ms));
+  tw->onValue(v("X", 2.0, kT0Ms + 100));
+  EXPECT_EQ(loop->calls, 1);
 }

@@ -285,11 +285,12 @@ constexpr int kMaxShapeDepth = 64;
 //                                       (the child is built lazily, per key,
 //                                       but from the same JSON).
 //   SymbolSplit      child              YES — legacy alias, same builder.
-//   Interval         child              NO. `Interval::onValue` is a NO-OP
-//   BucketTime       child              (source node) and the child is driven
-//                                       by the TIMER. The timer is a clock, so
-//                                       the child is entered in the clock-only
-//                                       disposition, not the has-upstream one.
+//   Interval         child              NO. The upstream value only moves the
+//   BucketTime       child              node's event-time clock (ENC-1761); the
+//                                       child receives the PULSES, which are a
+//                                       clock, so the child is entered in the
+//                                       clock-only disposition, not the
+//                                       has-upstream one.
 //   Listener         —                  no sub-node
 //   TumblingWindow   —                  no sub-node
 //   VectorReducer    —                  no sub-node
@@ -551,10 +552,11 @@ bool findFanInWithUpstream(const rapidjson::Value& spec,
     return false;
   }
 
-  // `Interval` / `BucketTime` are SOURCE nodes — `onValue` is a documented
-  // no-op, so nothing from upstream reaches the child. The child is driven by
-  // the TIMER, and a timer is a clock: enter it with `hasUpstream = false`,
-  // which is what makes `Interval{child:Aggregate}` the blessed shape it is.
+  // `Interval` / `BucketTime` consume their upstream's value as a CLOCK (its
+  // event time, ENC-1761) and never forward it: the child receives only the
+  // pulses they make. A pulse is a clock, so enter the child with
+  // `hasUpstream = false`, which is what makes `Interval{child:Aggregate}` the
+  // blessed shape it is.
   if (type == "Interval" || type == "BucketTime") {
     if (spec.HasMember("child") &&
         descend(spec["child"], false, path + ".child", reason))
@@ -699,9 +701,18 @@ public:
     // answer cannot go stale.
     for (const auto& w : clockTargets_) {
       if (auto t = w.lock()) {
-        if (t->samplesAtClock()) { anyTargetSamplesAtClock_ = true; break; }
+        if (t->samplesAtClock()) {
+          anyTargetSamplesAtClock_ = true;
+          // ENC-1761: a bound target that is itself a timer makes this hop
+          // advance a clock on bind — an enclosing timer must refuse it.
+          if (t->bindAdvancesClock()) anyBoundTargetAdvancesClock_ = true;
+        }
       }
     }
+  }
+
+  bool bindAdvancesClock() const noexcept override {
+    return anyBoundTargetAdvancesClock_;
   }
 
   void onValue(const krn::StreamValue& sv) override {
@@ -775,6 +786,7 @@ private:
   std::vector<std::shared_ptr<krn::INode>>       roots_;         // lifecycle only
   const std::vector<std::weak_ptr<krn::INode>>   clockTargets_;  // the clock's fan-out
   bool                                           anyTargetSamplesAtClock_{false};
+  bool                                           anyBoundTargetAdvancesClock_{false};
   std::atomic<bool>                              stopping_{false};
 };
 
@@ -792,18 +804,18 @@ private:
 // property of the authored `streamKey`/`field` — which is why all 52 affected
 // corpus entries are RE-WIRED and none is re-authored.
 //
-// THREE THINGS SELF-CLOCK, and the list is exhaustive by construction — a node
+// ONE THING SELF-CLOCKS, and the list is exhaustive by construction — a node
 // is self-clocked iff something other than its upstream calls its `onValue`:
 //   * `Listener`      — the Dispatcher pushes to it.
-//   * `Interval` /
-//     `BucketTime`    — a timer thread drives their child directly
-//                       (`timerLoop`). Their own `onValue` is an explicit
-//                       no-op ("source node: no upstream input"), so before
-//                       ENC-1290 named them here the clock was forwarded to
-//                       them and was correct ONLY by accident, via that no-op.
-//                       Saying it out loud costs nothing and stops the next
-//                       edit to `Interval::onValue` from silently double-firing
-//                       every timer-headed join input.
+//
+// `Interval` AND `BucketTime` USED TO BE ON THIS LIST AND ARE NOT ANY MORE
+// (ENC-1761, chart-fill D-f). A wall-clock timer thread drove their child and
+// their `onValue` was a no-op. Now there is no timer: their `onValue` IS their
+// clock — the event time of each value their upstream delivers is what fires
+// their pulses. So a timer-headed join input must be clocked like any other
+// pull input, or it never fires at all — even when its child holds a
+// `Listener`, which drives only itself (the timer answers `false` without
+// descending).
 //
 // `Ref` IS NOT ONE OF THEM, and an earlier draft of this function wrongly said
 // it was. A `Ref`'s own head is a `RefStub` no-op, so clocking it is harmless —
@@ -819,9 +831,52 @@ private:
 // pre-ENC-1290 behaviour exactly, so it is the safe answer when we cannot
 // tell — hence depth overflow -> `true`. Returning a wrong `false` is the
 // harmful direction: it injects the clock where something else already drives
-// the input.
+// the input. (Since ENC-1761 a timer is the exception in the other
+// direction: `true` leaves it dead, so a timer node answers `false` outright.)
+// Does `spec` hold an event-time timer reached THROUGH JOINS ONLY? Such a
+// timer has no clock but the one its enclosing join hands down (ENC-1761), and
+// clocking the input is safe: a join's clock reaches only its own clock
+// targets. The walk stops at any other typed node — a push fan-out (`Tee`,
+// `Switch`, …) would hand the clock's value to every branch, a Listener's too
+// (second-round review: 40 px values delivered as `qty` through a `Tee`).
+//
+// KNOWN LIMIT: a timer beside a Listener under a push fan-out, inside a join
+// input (`AGG(Tee[Listener, BucketTime], …)`), is left self-clocked by the rule
+// below and never fires. Neither answer is right there — clocking it pollutes
+// the Listener's branch — and a refusal walk cannot tell it from
+// `Chain{stages:[Listener, BucketTime]}`, where the Listener does clock it. No
+// corpus request has the shape; put the timer in its own join input.
+bool declaresUnclockedTimer(const rapidjson::Value& spec, int depth = 0) {
+  if (depth > kMaxShapeDepth) return false;   // cannot tell: the old answer
+  if (spec.IsArray()) {
+    for (const auto& v : spec.GetArray())
+      if (declaresUnclockedTimer(v, depth + 1)) return true;
+    return false;
+  }
+  if (!spec.IsObject()) return false;
+  if (spec.HasMember("type") && spec["type"].IsString()) {
+    const char* t = spec["type"].GetString();
+    if (std::strcmp(t, "Listener")   == 0) return false;
+    if (std::strcmp(t, "Interval")   == 0) return true;
+    if (std::strcmp(t, "BucketTime") == 0) return true;
+    if (!isFanInType(t)) return false;   // joins only: see above
+  }
+  for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
+    if (declaresUnclockedTimer(m->value, depth + 1)) return true;
+  return false;
+}
+
 bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (depth > kMaxShapeDepth) return true;
+  // ENC-1761 review finding: an input that holds a timer — even inside a
+  // nested join beside a Listener, `AGG(AGG(BucketTime, Listener), Listener)`
+  // — must be clocked, or the timer never fires (measured: 0 outputs). Only a
+  // timer reached through joins counts (`declaresUnclockedTimer`): a nested
+  // join's clock reaches only ITS clock targets, so it never pushes the clock
+  // into the Listener beside the timer.
+  // Asked once, of the whole input: inside the walk below, a bare array (a
+  // `Tee`'s `outputs`) would answer for a push node's branches.
+  if (depth == 0 && declaresUnclockedTimer(spec)) return false;
   if (spec.IsArray()) {
     for (const auto& v : spec.GetArray())
       if (declaredInputIsSelfClocked(v, depth + 1)) return true;
@@ -831,8 +886,13 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (spec.HasMember("type") && spec["type"].IsString()) {
     const char* t = spec["type"].GetString();
     if (std::strcmp(t, "Listener")   == 0) return true;
-    if (std::strcmp(t, "Interval")   == 0) return true;
-    if (std::strcmp(t, "BucketTime") == 0) return true;
+    // ENC-1761: a timer's only clock is its UPSTREAM's event time, so it must
+    // be clocked whatever its child holds. Its child is driven by its pulses,
+    // and a Listener inside the child is that Listener's own business — it
+    // does not drive the timer. Do not descend: a nested Listener answering
+    // `true` here would leave the timer with no clock at all, dead.
+    if (std::strcmp(t, "Interval")   == 0) return false;
+    if (std::strcmp(t, "BucketTime") == 0) return false;
   }
   for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
     if (declaredInputIsSelfClocked(m->value, depth + 1)) return true;
@@ -1032,16 +1092,12 @@ std::shared_ptr<krn::INode> buildSimple(const std::string&      streamKey,
   auto accessor =
     std::make_shared<krn::AtomicAccessor>(streamKey, field, deps.store, terminal);
 
+  // ENC-1761 (chart-fill D-f): the poll is every `pollMs` of EVENT time. The
+  // returned head is the Interval, and the values the caller feeds it are what
+  // move its clock — there is no timer and no pool.
   if (pollMs > 0) {
-    krn::rt::ThreadPool* pool = deps.pool;
-    if (!pool && krn::gThreadPool)
-      pool = krn::gThreadPool.get();
-    if (!pool)
-      throw std::runtime_error("buildSimple: no thread pool available");
-    auto interval = std::make_shared<krn::Interval>(
-        std::chrono::milliseconds(pollMs), accessor, pool);
-    interval->start();
-    return interval;
+    return std::make_shared<krn::Interval>(
+        std::chrono::milliseconds(pollMs), accessor);
   }
   return accessor;
 
@@ -1239,8 +1295,9 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // `shared_ptr<INode>` per subscription and the ONLY thing that unregisters is
   // `Listener::shutdown()` (`src/nodes/Listener.cpp`), so every Listener built
   // before a later builder throws would stay subscribed for the life of the
-  // process, with nothing left holding a handle to shut it down. `Interval` and
-  // `BucketTime` likewise have a live thread by the time their builder returns.
+  // process, with nothing left holding a handle to shut it down. (`Interval`
+  // and `BucketTime` used to have a live timer thread by then too; since
+  // ENC-1761 they own none.)
   //
   // That leak is older than ENC-1290 — the previous order leaked on the mirror
   // input (a good `node` followed by a bad pipeline stage) — but reversing the
@@ -1301,8 +1358,14 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
     ours.push_back(midHead);
   }
 
-  if (!deps.dispatcher || !deps.pool)
-    throw std::runtime_error("buildForRequest: missing dispatcher/pool");
+  // ENC-1761 (chart-fill §2.4): a tree builds on a POOL-LESS Dispatcher — the
+  // fill evaluator's replay runs every node inline on the ingress thread, and
+  // since the window nodes own no timer, nothing here needs an executor. The
+  // live WebSocket session still refuses a pool-less build, because there it
+  // would put the whole DAG on the socket's read thread; that is a policy of
+  // the session (`ClientSession::handleSubscribe`), not of the tree.
+  if (!deps.dispatcher)
+    throw std::runtime_error("buildForRequest: missing dispatcher");
 
   using krn::nodes::Listener;
   auto headRes = Listener::Create(streamKey,
@@ -1350,8 +1413,9 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      if (!deps.dispatcher || !deps.pool)
-        throw std::runtime_error("Listener: missing dispatcher/pool");
+      // A pool-less Listener delivers inline (ENC-1761: pool-less builds).
+      if (!deps.dispatcher)
+        throw std::runtime_error("Listener: missing dispatcher");
 
       const std::string streamKey = strOr(v, "streamKey", defaultStreamKey);
       const std::string field     = strOr(v, "field",  "");
@@ -1376,11 +1440,6 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("Interval: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("Interval: positive 'ms' required");
@@ -1392,25 +1451,27 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      auto interval = std::make_shared<Interval>(
-          std::chrono::milliseconds(ms), child, pool);
-      interval->start();
-      return interval;
+      // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
+      // values carry the event time that moves this Interval's clock.
+      // The constructor refuses a timer on its bind path (ENC-1761). The child
+      // is already built — and may hold Listeners subscribed to the
+      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      try {
+        return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
+            /*ownsChild=*/child != downstream);
+      } catch (...) {
+        if (child && child != downstream) child->shutdown();
+        throw;
+      }
     });
 
-  // BucketTime emits ticks aligned to wall-clock period boundaries (e.g.
-  // ms=60000 ticks at every minute boundary regardless of when the node
-  // was constructed). Same JSON shape as Interval — pipelines that need
-  // alignment swap "Interval" for "BucketTime" without other changes.
+  // BucketTime pulses once per period bucket of EVENT time that had data
+  // (e.g. ms=60000: one pulse per minute of data, sampled as of its last
+  // value), stamping each pulse with its bucket. Same JSON shape as Interval.
   NodeTypeRegistry::registerNodeType("BucketTime",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("BucketTime: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("BucketTime: positive 'ms' required");
@@ -1422,27 +1483,28 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      auto bucket = std::make_shared<BucketTime>(
-          std::chrono::milliseconds(ms), child, pool);
-      bucket->start();
-      return bucket;
+      // The constructor refuses a timer on its bind path (ENC-1761). The child
+      // is already built — and may hold Listeners subscribed to the
+      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      try {
+        return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
+            /*ownsChild=*/child != downstream);
+      } catch (...) {
+        if (child && child != downstream) child->shutdown();
+        throw;
+      }
     });
 
   // TumblingWindow taps an upstream scalar stream, buffers per (streamKey)
-  // until each wall-clock-aligned boundary, then emits one
-  // StreamValue{symbol, vector<double>} downstream and clears. Pipeline-
-  // stage shape (no "child" / no "input" key) — wired via the standard
-  // pipeline-array reverse-iteration in buildForRequest; the OUTER caller
-  // passes `downstream`.
+  // until the data's event time crosses into the next period bucket, then
+  // emits one StreamValue{symbol, vector<double>} per symbol downstream and
+  // clears. Pipeline-stage shape (no "child" / no "input" key) — wired via the
+  // standard pipeline-array reverse-iteration in buildForRequest; the OUTER
+  // caller passes `downstream`. No timer thread and no pool (ENC-1761).
   NodeTypeRegistry::registerNodeType("TumblingWindow",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
-       const tree::Deps& deps, std::shared_ptr<INode> downstream)
+       const tree::Deps& /*deps*/, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("TumblingWindow: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("TumblingWindow: positive 'periodMs' required");
@@ -1450,10 +1512,8 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
 
-      auto tw = std::make_shared<TumblingWindow>(
-          std::chrono::milliseconds(ms), downstream, pool);
-      tw->start();
-      return tw;
+      return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
+                                              downstream);
     });
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream

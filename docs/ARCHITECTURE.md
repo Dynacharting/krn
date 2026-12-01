@@ -335,7 +335,7 @@ Built-in node types (all registered by `registerBuiltinNodeTypes()`):
 | `Listener` | Head of a chain. Subscribes on `(symbol, field)`; `Dispatcher` calls its `onValue` when the field fires. Uses `weak_ptr` downstream to allow the session to drop the chain. |
 | `Worker` | Runs a named function (from `FunctionMap`) across its accumulated inputs; emits downstream. |
 | `Aggregate` | Fan-in of N input heads into one downstream; emits when all N inputs have reported for a tick cycle. Each declared input is built terminating in its own `InputPort`, so an input is identified by its build-time **port index** — `arity` must equal `inputs.length` and is refused otherwise (ENC-1291, SPEC `specs/2026-09-20-krn-join-correctness/SPEC.md` D2). Until then it counted *values* rather than *inputs* and could complete a tuple from repeated ticks of one input. Correlation is still per `StreamValue::symbol`, so a cross-streamKey join emits nothing — SPEC D1 (`by`) is ENC-1292. |
-| `Interval` | Timer wrapper — ticks its downstream every N ms (built on the engine thread pool). |
+| `Interval` | Pulse source on event time — fires its child once per N-ms bucket of the data's own time that had data, sampled as of that bucket's last value (no look-ahead; empty buckets fire nothing; ENC-1761); no thread, no pool. `BucketTime` is the same driver stamping each pulse with its bucket. |
 | `AtomicAccessor` | Pull-style — reads `(symbol, field)` from `AtomicStore` or the `AtomicProviderRegistry` and emits downstream. |
 | `Responder` | Tail — writes the value back out to the WS client via a captured send function. |
 | `GroupSplit` | Fans a single chain out to per-key child chains (constructed lazily on first key). **JSON wire name retained as `"SymbolSplit"`** for backward compatibility. |
@@ -381,11 +381,11 @@ Server replies (the id field mirrors the input — `key` for int subs,
 ```
 
 **`bucketStartMs` — the bar this value belongs to (ENC-1280).** Present only
-when the subscription's pipeline is clocked by a wall-clock-aligned timer node
-(`TumblingWindow` or `BucketTime`). It is the **epoch-ms start of the bucket
-that closed when the value was produced**, taken from the very boundary those
-nodes already align their `wait_until` deadline to — so it carries exactly the
-alignment they guarantee and nothing else. Properties a consumer may rely on:
+when the subscription's pipeline is bucketed by `TumblingWindow` or
+`BucketTime`. It is the **epoch-ms start of the event-time bucket that closed
+when the value was produced** (ENC-1761: the grid is the data's own time, never
+a clock), so it carries exactly the alignment those nodes guarantee and nothing
+else. Properties a consumer may rely on:
 
 - always a JSON **integer** (rapidjson `Int64`), never a double — a current ms
   epoch needs 41 bits and would not survive a `float32` lane;
