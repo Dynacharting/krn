@@ -377,7 +377,7 @@ Server replies (the id field mirrors the input — `key` for int subs,
 ```json
 {"type": "subscribed", "key": 1}
 {"type": "update",     "key": 1, "streamKey": "AAPL", "value": 187.34}
-{"type": "update",     "key": 2, "streamKey": "AAPL", "value": 187.34, "bucketStartMs": 1789879372000}
+{"type": "update",     "key": 2, "streamKey": "AAPL", "value": 187.34, "bucketStartMs": 1789879372000, "watermarkNs": 1789879372999000000}
 ```
 
 **`bucketStartMs` — the bar this value belongs to (ENC-1280).** Present only
@@ -396,11 +396,24 @@ else. Properties a consumer may rely on:
 - **absent, not `0`**, when the stream is not bucketed. `0` is the internal
   "no bucket identity" sentinel (`StreamValue::bucketStartMs`) and would read as
   a 1970 epoch on the wire, so the key is omitted instead. An un-bucketed
-  `update` frame therefore has exactly the four keys it always had.
+  `update` frame therefore has the four keys it always had, plus
+  `watermarkNs` when its stream carries event time.
+
+**`watermarkNs` — how far into the data the stream has seen (ENC-1762,
+chart-fill SPEC D-g, D-h).** Epoch nanoseconds of event time, a JSON integer.
+The `Responder` stamps it per `(request, streamKey)` as
+`max(latest event time sent on the stream, previous watermark + 1)`, so it is
+event time except inside a burst at one nanosecond, and it **strictly rises**
+on every frame of a stream. A consumer keeps, per bucket key, the frame with
+the higher watermark and never trusts arrival order: a bucket can be sent
+again — an `onUpdate` Pack emits on every field arrival, and an
+`onBucketClose` Pack re-emits a bucket a late straggler completes (a closed
+bucket is only logical). **Absent** while the stream has seen no event time.
 
 Delivery is lossy (see flow control below) and quiet buckets emit nothing, so a
-consumer must key off `bucketStartMs` rather than counting frames: bars arrive
-in increasing order but not necessarily consecutively. See
+consumer must key off `bucketStartMs` rather than counting frames: bars
+usually arrive in increasing order but not necessarily consecutively, and a
+straggler may re-send an older bar with a higher `watermarkNs`. See
 `specs/2026-09-20-timestamps-on-the-wire/SPEC.md` D7/D9/D10 for the downstream
 contract this feeds.
 
