@@ -17,7 +17,7 @@
 #include "krn/nodes/Worker.hpp"
 #include "krn/util/Config.hpp"
 
-#include "support/CorpusPath.hpp"
+#include "../support/CorpusPath.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
