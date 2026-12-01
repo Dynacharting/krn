@@ -821,6 +821,16 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         }
       }
 
+      // A live session never runs a DAG on its own read thread. With no pool
+      // there is no executor to hand the DAG to, so the subscription is
+      // refused before anything is built. This check lived in
+      // `buildForRequest` until ENC-1761 made pool-less builds legal for the
+      // fill path (chart-fill §2.4); the session keeps the refusal.
+      if (!deps.pool)
+        throw std::runtime_error(
+            "subscribe: missing dispatcher/pool — a live session does not run "
+            "a request DAG on its read thread");
+
       // Build pipeline OUTSIDE the lock — buildForRequest may be expensive
       // and should not block other subscribe/cancel operations.
       auto built = krn::tree::buildForRequest(rq, deps, terminal);

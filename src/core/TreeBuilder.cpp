@@ -1297,8 +1297,14 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
     ours.push_back(midHead);
   }
 
-  if (!deps.dispatcher || !deps.pool)
-    throw std::runtime_error("buildForRequest: missing dispatcher/pool");
+  // ENC-1761 (chart-fill §2.4): a tree builds on a POOL-LESS Dispatcher — the
+  // fill evaluator's replay runs every node inline on the ingress thread, and
+  // since the window nodes own no timer, nothing here needs an executor. The
+  // live WebSocket session still refuses a pool-less build, because there it
+  // would put the whole DAG on the socket's read thread; that is a policy of
+  // the session (`ClientSession::handleSubscribe`), not of the tree.
+  if (!deps.dispatcher)
+    throw std::runtime_error("buildForRequest: missing dispatcher");
 
   using krn::nodes::Listener;
   auto headRes = Listener::Create(streamKey,
@@ -1346,8 +1352,9 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      if (!deps.dispatcher || !deps.pool)
-        throw std::runtime_error("Listener: missing dispatcher/pool");
+      // A pool-less Listener delivers inline (ENC-1761: pool-less builds).
+      if (!deps.dispatcher)
+        throw std::runtime_error("Listener: missing dispatcher");
 
       const std::string streamKey = strOr(v, "streamKey", defaultStreamKey);
       const std::string field     = strOr(v, "field",  "");
