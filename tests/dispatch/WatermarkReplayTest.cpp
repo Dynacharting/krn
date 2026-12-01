@@ -77,9 +77,9 @@ std::string render(const StreamValue& sv) {
   return sb.GetString();
 }
 
-struct Run { std::vector<std::string> frames; std::vector<StreamValue> values; };
+struct Replayed { std::vector<std::string> frames; std::vector<StreamValue> values; };
 
-Run replay(const char* json) {
+Replayed replay(const char* json) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
   tree::Deps deps;
@@ -90,7 +90,7 @@ Run replay(const char* json) {
   d.Parse(json);
   EXPECT_FALSE(d.HasParseError()) << json;
 
-  Run run;
+  Replayed run;
   auto responder = std::make_shared<nodes::Responder>(
       [&run](const server::RequestKey&, const StreamValue& sv) {
         run.frames.push_back(render(sv));
@@ -129,7 +129,7 @@ constexpr const char* kBars = R"({
     "c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}
 })";
 
-void expectStrictlyRising(const Run& r) {
+void expectStrictlyRising(const Replayed& r) {
   for (std::size_t i = 1; i < r.values.size(); ++i)
     EXPECT_GT(r.values[i].watermarkNs, r.values[i - 1].watermarkNs) << r.frames[i];
 }
@@ -137,8 +137,8 @@ void expectStrictlyRising(const Run& r) {
 } // namespace
 
 TEST(WatermarkReplayTest, SameInputReplayedGivesByteIdenticalWatermarks) {
-  const Run a = replay(kRaw);
-  const Run b = replay(kRaw);
+  const Replayed a = replay(kRaw);
+  const Replayed b = replay(kRaw);
   ASSERT_FALSE(a.frames.empty());
   EXPECT_EQ(a.frames, b.frames);
 
@@ -152,8 +152,8 @@ TEST(WatermarkReplayTest, SameInputReplayedGivesByteIdenticalWatermarks) {
 }
 
 TEST(WatermarkReplayTest, BucketedRecordsReplayByteIdentically) {
-  const Run a = replay(kBars);
-  const Run b = replay(kBars);
+  const Replayed a = replay(kBars);
+  const Replayed b = replay(kBars);
   ASSERT_EQ(a.frames.size(), 3u) << "one bar per closed minute";
   EXPECT_EQ(a.frames, b.frames);
   for (const auto& sv : a.values) {
