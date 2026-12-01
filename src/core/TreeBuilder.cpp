@@ -1742,9 +1742,15 @@ void registerBuiltinNodeTypes() {
     // A Listener is a SOURCE: it emits the Dispatcher's raw, unstamped values.
     // Mid-chain it also forwards what reaches it, so its output mixes keyed
     // and keyless values — which, as at any merge, carries no keys.
+    // ENC-1840: a mid-chain Listener forwards what reaches it, so member-wise
+    // values (KeyFlowState::memberwiseAt) still pass through it.
     NodeTypeRegistry::declareKeyFlow("Listener",
-      [](const rapidjson::Value&, const KeyFlowState&, KeyFlowContext&,
-         const std::string&) { return KeyFlowState{}; });
+      [](const rapidjson::Value&, const KeyFlowState& in, KeyFlowContext&,
+         const std::string&) {
+        KeyFlowState out;
+        out.memberwiseAt = in.memberwiseAt;
+        return out;
+      });
 
     // The timers' upstream only moves their clock; the child receives the
     // PULSES. A BucketTime pulse carries its bucket, an Interval pulse none.
@@ -1777,9 +1783,19 @@ void registerBuiltinNodeTypes() {
       });
 
     // Branches that all receive the input and all feed one output.
-    auto arrayBranches = [](const char* member) {
-      return [member](const rapidjson::Value& v, const KeyFlowState& in,
-                      KeyFlowContext& ctx, const std::string& path) {
+    //
+    // ENC-1840: `memberwiseType` names a node whose branches each deliver their
+    // OWN value for one input — an Aggregate's members, forwarded one by one
+    // under the bucket of the value that released the tuple (join-correctness
+    // SPEC Q5), or a Tee's outputs. With two or more branches and any of them
+    // keyed, that is several different values under one bucket key, so the
+    // output is marked member-wise (KeyFlowState::memberwiseAt) and a node
+    // keeping one value per key refuses it. A keyed branch beside a keyless
+    // one is SOMETIMES keyed, which is enough. A Switch routes each value to
+    // one case, so it passes null.
+    auto arrayBranches = [](const char* member, const char* memberwiseType) {
+      return [member, memberwiseType](const rapidjson::Value& v, const KeyFlowState& in,
+                                      KeyFlowContext& ctx, const std::string& path) {
         Branches b;
         auto m = v.FindMember(member);
         if (m != v.MemberEnd() && m->value.IsArray()) {
@@ -1794,12 +1810,35 @@ void registerBuiltinNodeTypes() {
           if (d != v.MemberEnd())
             b.emplace_back(path + ".default", ctx.flow(d->value, in, path + ".default"));
         }
-        return ctx.merge(b);
+        KeyFlowState out = ctx.merge(b);
+        if (memberwiseType && b.size() >= 2) {
+          bool keyed = false;
+          for (const auto& br : b) keyed = keyed || !br.second.keys.empty();
+          if (keyed) out.memberwiseAt = std::string(memberwiseType) + " at " + path;
+        }
+        return out;
       };
     };
-    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs"));
-    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases"));
-    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs"));
+    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs", "Tee"));
+    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases", nullptr));
+    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs", "Aggregate"));
+
+    // ENC-1840 — the nodes that keep ONE contribution per bucket key (chart-
+    // fill D-g: a re-sent bucket replaces its earlier view) refuse member-wise
+    // input. TumblingWindow then buckets (its declaration replaces the keys);
+    // Worker passes its input's keys on.
+    NodeTypeRegistry::declareKeyFlow("TumblingWindow",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowContext::refuseMemberwise(in, "TumblingWindow", path);
+        return ctx.declared(v, path);
+      });
+    NodeTypeRegistry::declareKeyFlow("Worker",
+      [](const rapidjson::Value&, const KeyFlowState& in, KeyFlowContext&,
+         const std::string& path) {
+        KeyFlowContext::refuseMemberwise(in, "Worker", path);
+        return in;
+      });
 
     NodeTypeRegistry::declareKeyFlow("Pack",
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
@@ -1811,7 +1850,11 @@ void registerBuiltinNodeTypes() {
             const std::string p = path + ".fields." + it->name.GetString();
             b.emplace_back(p, ctx.flow(it->value, in, p));
           }
-        return ctx.merge(b);
+        // ENC-1840: a Pack emits one record per completion, not its fields
+        // one by one, so its output is not member-wise.
+        KeyFlowState out = ctx.merge(b);
+        out.memberwiseAt.clear();
+        return out;
       });
 
     // GroupSplit routes each value into a per-group child built from one
