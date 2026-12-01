@@ -2,6 +2,7 @@
 // include/krn/KeyFlow.hpp.
 #include "krn/KeyFlow.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -133,7 +134,7 @@ KeyFlowState KeyFlowContext::declared(const rapidjson::Value& spec,
     if (!dup) out.keys.push_back(k);
   }
   out.declaredAt = path;
-  out.mayKeys    = out.keys;
+  out.mayKeys    = out.keys;   // a bucketing node re-keys: no tag, no member
   return out;
 }
 
@@ -168,7 +169,7 @@ void KeyFlowContext::refuseMemberwise(const KeyFlowState& in, const std::string&
 }
 
 KeyFlowState KeyFlowContext::merge(
-    const std::vector<std::pair<std::string, KeyFlowState>>& branches) {
+    const std::vector<std::pair<std::string, KeyFlowState>>& branches, bool refsMeet) {
   const std::pair<std::string, KeyFlowState>* first = nullptr;
   bool anyKeyless = false;
   for (const auto& b : branches) {
@@ -201,15 +202,26 @@ KeyFlowState KeyFlowContext::merge(
   // with no event-time key it is simply unfillable (SPEC D-l).
   // ENC-1840: a member-wise branch stays member-wise after the merge, and
   // whatever key any branch may carry, the merged output may carry.
+  // Two branches carrying one binding's Ref tag are that binding's copies
+  // meeting again (a Tee fed them both): member-wise from here.
   std::string memberwiseAt;
   std::vector<OutputKey> mayKeys;
+  std::vector<std::string> refTags;
   for (const auto& b : branches) {
     if (memberwiseAt.empty()) memberwiseAt = b.second.memberwiseAt;
     addUnique(mayKeys, b.second.mayKeys);
+    for (const auto& t : b.second.refTags) {
+      if (std::find(refTags.begin(), refTags.end(), t) == refTags.end()) {
+        refTags.push_back(t);
+      } else if (refsMeet && memberwiseAt.empty()) {
+        memberwiseAt = t + ", whose Refs meet again at " + b.first;
+      }
+    }
   }
   KeyFlowState out = (anyKeyless || !first) ? KeyFlowState{} : first->second;
   out.memberwiseAt = std::move(memberwiseAt);
   out.mayKeys      = std::move(mayKeys);
+  out.refTags      = std::move(refTags);
   return out;
 }
 
@@ -268,8 +280,8 @@ KeyFlowState KeyFlowContext::ref(const std::string& name, const std::string& pat
     if (!out.mayKeys.empty() && self.body) {
       const int refs = countRefs(*self.body, name);
       if (refs >= 2)
-        out.memberwiseAt = "Let binding '" + name + "' at " + self.path +
-                           " (read by " + std::to_string(refs) + " Refs)";
+        out.refTags.push_back("Let binding '" + name + "' at " + self.path +
+                              " (read by " + std::to_string(refs) + " Refs)");
     }
     return out;
   }
