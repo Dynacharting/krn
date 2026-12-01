@@ -43,6 +43,8 @@ void SyntheticConnector::registerWith(engine::EngineRegistries& reg) {
   if (!reg.dispatcher || !reg.io || !reg.computers) {
     throw std::runtime_error("SyntheticConnector: incomplete EngineRegistries");
   }
+  // Validate the logical clock before anything is registered (ENC-1803).
+  (void)LogicalClock::make(_opts.originNs, _opts.tickMs, "SyntheticConnector");
 
   // Register the synthetic.tick computer factory. Each Dispatcher's onTick
   // lazily instantiates one fresh SyntheticEventComputer per type.
@@ -64,12 +66,15 @@ void SyntheticConnector::start() {
   int   maxTicks     = _opts.maxTicks;
   auto  counter      = std::make_shared<std::uint64_t>(0);
   auto* dispatcher   = _dispatcher;
+  // ENC-1803: event time comes from this logical clock, not from the timer.
+  const LogicalClock clock = LogicalClock::make(_opts.originNs, _opts.tickMs,
+                                                "SyntheticConnector");
 
   // The connector owns the handler (_tickHandler); the lambda captures a
   // weak_ptr to it so the handler does not keep itself alive (L4/ENC-805).
   _tickHandler = std::make_shared<std::function<void(const boost::system::error_code&)>>();
   std::weak_ptr<std::function<void(const boost::system::error_code&)>> weakSelf = _tickHandler;
-  *_tickHandler = [timer, streamKey, period, maxTicks, counter, dispatcher, weakSelf]
+  *_tickHandler = [timer, streamKey, period, maxTicks, counter, dispatcher, clock, weakSelf]
              (const boost::system::error_code& ec) {
     if (ec) return;
     if (maxTicks > 0 && *counter >= static_cast<std::uint64_t>(maxTicks)) return;
@@ -79,12 +84,13 @@ void SyntheticConnector::start() {
     doc->AddMember("counter",
                    rapidjson::Value(static_cast<double>(*counter)),
                    doc->GetAllocator());
-    ++*counter;
 
     Event ev;
-    ev.type    = "synthetic.tick";
-    ev.symbol  = streamKey;
-    ev.payload = std::move(doc);
+    ev.type        = "synthetic.tick";
+    ev.symbol      = streamKey;
+    ev.payload     = std::move(doc);
+    ev.eventTimeNs = clock.at(*counter);
+    ++*counter;
     dispatcher->onTick(ev);
 
     // Re-arm only while the connector (and thus the handler) is still alive.
