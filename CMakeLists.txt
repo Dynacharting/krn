@@ -533,6 +533,8 @@ if (KRN_BUILD_TESTS)
     tests/registry/RegistryTest.cpp
     tests/server/RequestKeyHashTest.cpp
     tests/test_bootstrap.cpp
+    tests/treebuilder/BranchBuildUnwindTest.cpp
+    tests/treebuilder/ChainLifecycleTest.cpp
     tests/treebuilder/ComposedChainTest.cpp
     tests/treebuilder/CorpusTest.cpp
     tests/treebuilder/FanInArityTest.cpp
