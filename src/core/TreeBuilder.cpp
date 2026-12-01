@@ -285,11 +285,12 @@ constexpr int kMaxShapeDepth = 64;
 //                                       (the child is built lazily, per key,
 //                                       but from the same JSON).
 //   SymbolSplit      child              YES — legacy alias, same builder.
-//   Interval         child              NO. `Interval::onValue` is a NO-OP
-//   BucketTime       child              (source node) and the child is driven
-//                                       by the TIMER. The timer is a clock, so
-//                                       the child is entered in the clock-only
-//                                       disposition, not the has-upstream one.
+//   Interval         child              NO. The upstream value only moves the
+//   BucketTime       child              node's event-time clock (ENC-1761); the
+//                                       child receives the PULSES, which are a
+//                                       clock, so the child is entered in the
+//                                       clock-only disposition, not the
+//                                       has-upstream one.
 //   Listener         —                  no sub-node
 //   TumblingWindow   —                  no sub-node
 //   VectorReducer    —                  no sub-node
@@ -551,10 +552,11 @@ bool findFanInWithUpstream(const rapidjson::Value& spec,
     return false;
   }
 
-  // `Interval` / `BucketTime` are SOURCE nodes — `onValue` is a documented
-  // no-op, so nothing from upstream reaches the child. The child is driven by
-  // the TIMER, and a timer is a clock: enter it with `hasUpstream = false`,
-  // which is what makes `Interval{child:Aggregate}` the blessed shape it is.
+  // `Interval` / `BucketTime` consume their upstream's value as a CLOCK (its
+  // event time, ENC-1761) and never forward it: the child receives only the
+  // pulses they make. A pulse is a clock, so enter the child with
+  // `hasUpstream = false`, which is what makes `Interval{child:Aggregate}` the
+  // blessed shape it is.
   if (type == "Interval" || type == "BucketTime") {
     if (spec.HasMember("child") &&
         descend(spec["child"], false, path + ".child", reason))
@@ -792,18 +794,17 @@ private:
 // property of the authored `streamKey`/`field` — which is why all 52 affected
 // corpus entries are RE-WIRED and none is re-authored.
 //
-// THREE THINGS SELF-CLOCK, and the list is exhaustive by construction — a node
+// ONE THING SELF-CLOCKS, and the list is exhaustive by construction — a node
 // is self-clocked iff something other than its upstream calls its `onValue`:
 //   * `Listener`      — the Dispatcher pushes to it.
-//   * `Interval` /
-//     `BucketTime`    — a timer thread drives their child directly
-//                       (`timerLoop`). Their own `onValue` is an explicit
-//                       no-op ("source node: no upstream input"), so before
-//                       ENC-1290 named them here the clock was forwarded to
-//                       them and was correct ONLY by accident, via that no-op.
-//                       Saying it out loud costs nothing and stops the next
-//                       edit to `Interval::onValue` from silently double-firing
-//                       every timer-headed join input.
+//
+// `Interval` AND `BucketTime` USED TO BE ON THIS LIST AND ARE NOT ANY MORE
+// (ENC-1761, chart-fill D-f). A wall-clock timer thread drove their child and
+// their `onValue` was a no-op. Now there is no timer: their `onValue` IS their
+// clock — the event time of each value their upstream delivers is what fires
+// their pulses. So a timer-headed join input must be clocked like any other
+// pull input, or it never fires at all. A `Listener` inside one still makes
+// the whole subtree self-clocked, as before.
 //
 // `Ref` IS NOT ONE OF THEM, and an earlier draft of this function wrongly said
 // it was. A `Ref`'s own head is a `RefStub` no-op, so clocking it is harmless —
@@ -831,8 +832,6 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (spec.HasMember("type") && spec["type"].IsString()) {
     const char* t = spec["type"].GetString();
     if (std::strcmp(t, "Listener")   == 0) return true;
-    if (std::strcmp(t, "Interval")   == 0) return true;
-    if (std::strcmp(t, "BucketTime") == 0) return true;
   }
   for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
     if (declaredInputIsSelfClocked(m->value, depth + 1)) return true;
@@ -1426,10 +1425,8 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
 
-      auto tw = std::make_shared<TumblingWindow>(
-          std::chrono::milliseconds(ms), downstream, pool);
-      tw->start();
-      return tw;
+      return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
+                                              downstream);
     });
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream
