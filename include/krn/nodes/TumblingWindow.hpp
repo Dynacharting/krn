@@ -88,13 +88,21 @@ public:
 private:
   static constexpr std::size_t MAX_SYMBOLS = 10000;
 
-  // One symbol's values in one bucket, in event-time order (`ts` parallel to
-  // `vals`), and the latest event time among them.
+  // One symbol's values in one bucket, in event-time order (`ts` and `keys`
+  // parallel to `vals`), and the latest event time among them.
+  //
+  // `keys` is the value's own upstream bucket key (`bucketStartMs`, 0 = none).
+  // A keyed value is a VIEW of that upstream bucket, and an upstream window
+  // re-emits a bucket when a straggler updates it (ENC-1823). So a keyed value
+  // REPLACES the earlier view of the same key instead of joining it — chart-fill
+  // D-g's per-key rule ("the newer view of a key wins") applied at a rollup, so
+  // a 1m → 5m chain counts a re-emitted minute once, as a fill does.
   struct SymBucket {
     std::vector<double>       vals;
     std::vector<std::int64_t> ts;
+    std::vector<std::int64_t> keys;
     std::int64_t              lastNs{0};
-    void insert(double x, std::int64_t et);
+    void insert(double x, std::int64_t et, std::int64_t key);
   };
   using Bucket = std::unordered_map<std::string, SymBucket>;
 

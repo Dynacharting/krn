@@ -57,12 +57,20 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
 - **Lateness is declared, and bounded** (`latenessMs`, default one period;
   Nick, 2026-12-01). To re-emit a closed bucket the window keeps it. The bound
   is in event time: with `latest` the newest event time the window has seen, a
-  value older than `latest − latenessMs` is **dropped** — one `WARN` per node
+  value in a **closed** bucket older than `latest − latenessMs` is **dropped** — one `WARN` per node
   and the counter `window.late_dropped` — and is **never counted in the open
   bucket**; a closed bucket is kept only while a value inside the bound can
   still reach it. No clock is involved: the bound moves with the data (D-f).
-  `latenessMs: 0` keeps no closed bucket. A history fill recomputes from L1 in
-  event-time order, has no stragglers, and is unaffected by the bound.
+  `latenessMs: 0` keeps no closed bucket; a value in the open bucket is never
+  late. A history fill recomputes from L1 in event-time order, has no
+  stragglers, and is unaffected by the bound — so a straggler dropped live stays
+  different from the fill for that bucket, by design.
+- **A rollup counts a re-emitted bucket once.** A value that carries an upstream
+  bucket key (`bucketStartMs`, e.g. a 1-minute window feeding a 5-minute one)
+  is a view of that key: it **replaces** the earlier view of the same key in
+  its bucket rather than joining it (D-g's per-key rule). Other stateful stages
+  downstream of a re-emitting window (a history-keeping `Worker`, say) see the
+  re-emission as one more value.
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
   `WARN` per window: it cannot be placed on the grid, and buffering it on a
   feed that stamps no time would grow without bound. **So a live source must
@@ -183,7 +191,9 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   `TumblingWindow` (default one period; older is dropped and counted in
   `window.late_dropped`). A multi-field pull child reads the store as it is
   when the straggler arrives, so its *other* fields may be newer than the
-  bucket — exact for the field the straggler carries. `Interval` stamps no
+  bucket — exact for the field the straggler carries. The store keeps values by
+  arrival, so a straggler's field that later ticks do not carry is also what
+  the **open** bucket's next sample reads (as before ENC-1823). `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.
 

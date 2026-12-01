@@ -449,12 +449,12 @@ WireLog runThroughResponder(const char* json, const std::vector<Tick>& ticks) {
   return log;
 }
 
-// Minute 0: 10 @0s, 7 @5s, 11 @20s, 12 @40s. Minute 1: 20 @60s, 21 @62s.
+// Minute 0: 7 @5s, 10 @10s, 11 @20s, 12 @40s. Minute 1: 20 @60s, 21 @62s.
 // Minute 2: 30 @120s (closes minute 1). The 5s tick is minute 0's EARLIEST,
 // so it changes the minute's open. Live delivers it after 60s closed minute
 // 0, when the data is at 62s: 57s late, inside the default one-minute bound.
 const std::vector<Tick> kLive = {
-  {0, 10}, {20'000, 11}, {40'000, 12},
+  {10'000, 10}, {20'000, 11}, {40'000, 12},
   {60'000, 20}, {62'000, 21}, {5'000, 7},   // straggler: minute 0 has closed
   {120'000, 30}};
 
@@ -486,7 +486,7 @@ TEST(EventTimeWindowReplay, ALateValueThroughTumblingWindowConvergesWithTheFill)
         << "live and fill disagree on bucket " << bucket;
   }
   EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms).value),
-            (std::vector<double>{10, 7, 11, 12}))
+            (std::vector<double>{7, 10, 11, 12}))
       << "the straggler sits in event-time order, in ITS minute";
   EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms + kMinMs).value),
             (std::vector<double>{20, 21}))
@@ -514,6 +514,8 @@ TEST(EventTimeWindowReplay, ALateValueFixesTheOpenOfItsOwnCandle) {
   for (const auto& [bucket, m] : replay.merged)
     EXPECT_EQ(std::get<double>(live.merged.at(bucket).value), std::get<double>(m.value))
         << "bucket " << bucket;
+  EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms).value), 7.0)
+      << "the straggler is minute 0's open";
   EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms + kMinMs).value), 20.0)
       << "minute 1's open is its own first tick, not the straggler";
 }
@@ -572,4 +574,39 @@ TEST(EventTimeWindowReplay, AMalformedLatenessIsRefusedAtBuild) {
     ASSERT_FALSE(d.HasParseError()) << json;
     EXPECT_ANY_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>())) << json;
   }
+}
+
+// A rollup (1m window -> max -> 5m window) counts a re-emitted minute ONCE:
+// the minute's re-emission replaces its earlier view in the 5m bucket.
+TEST(EventTimeWindowReplay, ARollupCountsAReEmittedBucketOnce) {
+  constexpr const char* kRollup = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000},
+                {"type":"VectorReducer","fn":"max"},
+                {"type":"TumblingWindow","periodMs":300000}]})";
+  std::vector<Tick> live = kLive;
+  live.push_back({300'000, 40});   // closes minute 2, then the 5m bucket
+  live.push_back({360'000, 41});
+  const auto l = runThroughResponder(kRollup, live);
+  const auto r = runThroughResponder(kRollup, inEventTimeOrder(live));
+  ASSERT_EQ(r.merged.size(), 1u);
+  ASSERT_EQ(l.merged.size(), 1u);
+  EXPECT_EQ(std::get<std::vector<double>>(l.merged.at(kT0Ms).value),
+            std::get<std::vector<double>>(r.merged.at(kT0Ms).value));
+  EXPECT_EQ(std::get<std::vector<double>>(l.merged.at(kT0Ms).value),
+            (std::vector<double>{12, 21, 30}));
+}
+
+TEST(EventTimeWindowReplay, LatenessOnAnIntervalIsRefused) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
+              "node":{"type":"Interval","ms":60000,"latenessMs":1000,
+                      "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})");
+  ASSERT_FALSE(d.HasParseError());
+  EXPECT_ANY_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>()));
 }

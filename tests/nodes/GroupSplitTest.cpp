@@ -1,6 +1,10 @@
 #include "krn/nodes/GroupSplit.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/nodes/Listener.hpp"
+#include "krn/rt/ThreadPool.hpp"
 #include <gtest/gtest.h>
 #include <memory>
 #include <atomic>
@@ -127,4 +131,45 @@ TEST(GroupSplitTest, ConcurrencySafety) {
     for (auto& t : ths) t.join();
 
     EXPECT_EQ(factoryCalls.load(), 1);
+}
+
+// ENC-1833 — after shutdown() no child is ever built.
+//
+// In a pooled session a value queued before teardown can reach the split
+// after shutdown() cleared its children. Without a stopping flag the split
+// rebuilt the child, and a child headed by a Listener subscribed to the
+// Dispatcher with nothing left to shut it down. This test delivers that late
+// value deterministically (no threads) and counts real Dispatcher
+// subscriptions. The value before shutdown is the control: it proves the
+// factory does subscribe, so the 0 after shutdown is not vacuous.
+TEST(GroupSplitTest, NoChildIsBuiltAfterShutdown) {
+    rt::ThreadPool pool(1);
+    AtomicStore store;
+    Dispatcher dispatcher(&pool, &store);
+    auto sink = std::make_shared<StubNode>();
+
+    std::atomic<int> factoryCalls{0};
+    auto factory = [&](const std::string& key) -> std::shared_ptr<INode> {
+        factoryCalls++;
+        auto l = std::make_shared<nodes::Listener>(key, "qty", sink, &pool,
+                                                   &dispatcher);
+        l->start();
+        return l;
+    };
+    GroupSplit splitter(factory, /*deliverToChild=*/false);
+
+    splitter.onValue({"A", 1});
+    ASSERT_EQ(factoryCalls.load(), 1);
+    ASSERT_EQ(dispatcher.subscriptionCount(), 1u);
+
+    splitter.shutdown();
+    EXPECT_EQ(dispatcher.subscriptionCount(), 0u);
+
+    // The late values: one for the torn-down key, one for a key never seen.
+    splitter.onValue({"A", 2});
+    splitter.onValue({"B", 3});
+    EXPECT_EQ(factoryCalls.load(), 1);
+    EXPECT_EQ(dispatcher.subscriptionCount(), 0u);
+
+    pool.shutdown();
 }

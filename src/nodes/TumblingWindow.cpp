@@ -40,17 +40,29 @@ TumblingWindow::TumblingWindow(std::chrono::milliseconds period,
 }
 
 // Event-time order, arrival order among equal times: insert after every value
-// whose time is <= this one. In-order data is a push_back.
-void TumblingWindow::SymBucket::insert(double x, std::int64_t et) {
+// whose time is <= this one. In-order data is a push_back. A keyed value first
+// removes the earlier view of its key (see `SymBucket`).
+void TumblingWindow::SymBucket::insert(double x, std::int64_t et, std::int64_t key) {
+  if (key != 0) {
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] != key) continue;
+      vals.erase(vals.begin() + i);
+      ts.erase(ts.begin() + i);
+      keys.erase(keys.begin() + i);
+      break;
+    }
+  }
   if (ts.empty() || ts.back() <= et) {
     vals.push_back(x);
     ts.push_back(et);
+    keys.push_back(key);
   } else {
     const auto pos = std::upper_bound(ts.begin(), ts.end(), et) - ts.begin();
     vals.insert(vals.begin() + pos, x);
     ts.insert(ts.begin() + pos, et);
+    keys.insert(keys.begin() + pos, key);
   }
-  if (ts.size() == 1 || et > lastNs) lastNs = et;
+  lastNs = ts.back();   // sorted by event time
 }
 
 void TumblingWindow::onValue(const StreamValue& sv) {
@@ -104,7 +116,7 @@ void TumblingWindow::onValue(const StreamValue& sv) {
             {{"symbol", sv.symbol}});
         } else {
           SymBucket& sb = (it == b.end()) ? b[sv.symbol] : it->second;
-          sb.insert(toDouble(sv.value), sv.eventTimeNs);
+          sb.insert(toDouble(sv.value), sv.eventTimeNs, sv.bucketStartMs);
           ds = downstream_;
           emits.push_back(Emit{sv.symbol, sb.vals,
                                eventtime::bucketStartMs(idx, periodMs_), sb.lastNs});
@@ -141,7 +153,7 @@ void TumblingWindow::onValue(const StreamValue& sv) {
           "TumblingWindow: max symbols reached, dropping",
           {{"symbol", sv.symbol}});
       } else {
-        acc_[sv.symbol].insert(toDouble(sv.value), sv.eventTimeNs);
+        acc_[sv.symbol].insert(toDouble(sv.value), sv.eventTimeNs, sv.bucketStartMs);
       }
     }
   }
