@@ -1,114 +1,75 @@
 #pragma once
 #include <atomic>
-#include <cstdint>
 #include <chrono>
-#include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include "krn/nodes/EventTimeGrid.hpp"
+#include "krn/nodes/EventTimeSampler.hpp"
 #include "krn/nodes/INode.hpp"
-#include "krn/rt/ThreadPool.hpp"
 
 namespace krn {
 
-// Wall-clock-aligned periodic tick source.
+// Bucket-close pulse source on EVENT time (ENC-1761, SPEC
+// specs/2026-12-01-chart-fill D-f: "Time buckets use the event timestamp.").
 //
-// Differs from krn::Interval in one critical way: BucketTime emits each
-// tick on the wall-clock period boundary rather than `period` after the
-// previous tick. With period=60000 (one minute), ticks fire at
-// 00:00:00, 00:01:00, 00:02:00, ... regardless of when the node was
-// constructed. With period=1000, ticks fire at the .000 of each
-// second.
+// One pulse per epoch-aligned `period` bucket that had data — with
+// period=60000, one pulse per minute of data, whatever the node's construction
+// time — sampled as of that minute's last value. Each pulse carries
+// `bucketStartMs`, the epoch-ms start of the bucket it reports (ENC-1280,
+// timestamps-on-the-wire D9), so a "1m bar" means the same minute of DATA to
+// every consumer, in live and in a fill alike.
 //
-// Why this exists: GMA pipelines that produce 1-minute OHLC candles
-// or 1-minute volume buckets need every consumer to bucket on the
-// same boundary so a "1m bar" means the same wall-clock window across
-// the data plane. Using Interval(60000ms) here would drift relative
-// to the wall clock — clients connecting at different moments would
-// receive slightly-shifted buckets. BucketTime guarantees alignment.
+// It reads no clock and owns no thread: its upstream's values move the clock
+// (see `Interval`, which is the same driver without the bucket stamp, for the
+// full rules — the epoch-aligned grid, one pulse per bucket with data and none
+// for an empty one, no look-ahead, untimed values dropped, and sampling the
+// child at the clock). A bucket nobody's data has passed stays open: a quiet
+// final minute closes when a later value or a joined time-message source
+// arrives, never on a timer (D-f, P1).
 //
-// ENC-1080 (sibling of ENC-1065, which fixed Interval) — the timer thread
-// must not own the BucketTime. It used to capture shared_from_this(), so the
-// refcount could never reach zero, ~BucketTime could never run, and dropping
-// the last owning reference without first calling shutdown() leaked a live
-// thread that went on firing into a child, a ThreadPool and a store that had
-// already been torn down. That failure does not surface where it is caused:
-// in the ENC-1007 work the same pattern on Interval appeared as a SIGFPE in
-// an unrelated suite roughly 40 suites later.
-//
-// Ownership now runs one way only. The thread shares a `State` block; the
-// BucketTime owns the thread. So:
-//   * dropping the last owning reference destroys the BucketTime, and
-//     ~BucketTime stops and joins the timer thread — shutdown() is no longer
-//     load-bearing for correctness, only for stopping early; and
-//   * a thread detached by a re-entrant shutdown() keeps the State alive but
-//     never the BucketTime, so it can still finish its loop safely.
+// A LATE VALUE (ENC-1823, chart-fill D-g) updates its OWN bucket, not the open
+// one: when it is that bucket's latest event, the bucket fires again at once,
+// under its own `bucketStartMs`, sampled now. The bound is `lateness`, declared
+// on the node (`latenessMs`; default one period); a value older than the
+// latest event time seen minus the lateness is dropped, warned once and
+// counted (`lateDropped()`, metric `window.late_dropped`). Rule:
+// `eventtime::Lateness`; mechanics: `eventtime::BucketSampler`.
 class BucketTime final : public INode {
 public:
-  BucketTime(std::chrono::milliseconds period,
-             std::shared_ptr<INode> child,
-             krn::rt::ThreadPool* pool);
+  // `ownsChild`: the child is a subtree this node was built with (a JSON
+  // "child"), so `shutdown()` shuts it down too — it may hold Listeners
+  // subscribed to the Dispatcher. False for a pipeline's downstream, which
+  // its builder tears down. `lateness` < 0 means "one period" (the default).
+  BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
+             bool ownsChild = false,
+             std::chrono::milliseconds lateness = std::chrono::milliseconds(-1));
 
-  ~BucketTime();
+  // Values dropped for being older than the lateness bound.
+  std::uint64_t lateDropped() const noexcept {
+    return lateDropped_.load(std::memory_order_relaxed);
+  }
+  std::size_t keptClosedBuckets() const { return sampler_.keptClosedBuckets(); }
 
-  // Starts the timer thread. Safe to call once; later calls are no-ops.
-  void start();
-
-  void onValue(const StreamValue&) override; // no-op (source node)
+  void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
-  // Returns the next wall-clock instant aligned to `period` that lies
-  // strictly after `from` (when `from` is itself on a boundary, the
-  // result is the *next* boundary, never `from`). Public for direct
-  // testing — no state, pure function of the inputs.
-  static std::chrono::system_clock::time_point nextAlignedAfter(
-      std::chrono::system_clock::time_point from,
-      std::chrono::milliseconds period);
-
-  // ENC-1280 / SPEC specs/2026-09-20-timestamps-on-the-wire D9.
-  //
-  // Epoch-ms START of the bucket that CLOSES at `boundary`, where `boundary`
-  // is a value returned by nextAlignedAfter(). That is the bucket whose
-  // contents a timer node emits when it wakes at `boundary`, so this is the
-  // bar identity that belongs on the emitted StreamValue.
-  //
-  // Derived from `boundary` by subtracting exactly one period rather than by
-  // independently floor-aligning a clock reading, so it is *identical by
-  // construction* to `nextAlignedAfter(...) - period` — including the
-  // truncating-division behaviour that would otherwise make the two disagree
-  // for pre-epoch instants. D10 forbids a wall-clock basis; this is
-  // bucket-derived and therefore bucket-stable.
-  //
-  // Returns 0 ("no bucket identity", see StreamValue::bucketStartMs) for a
-  // non-positive period — the same defensive case nextAlignedAfter handles by
-  // returning `from` unaligned.
-  static std::int64_t bucketStartMsFor(
-      std::chrono::system_clock::time_point boundary,
-      std::chrono::milliseconds period);
+  bool samplesAtClock() const noexcept override { return childSamplesAtClock_; }
+  std::function<void()> bindAtClock(const StreamValue& clock) override;
+  bool bindAdvancesClock() const noexcept override { return true; }
 
 private:
-  // Everything the timer thread touches. Held by shared_ptr so that a detached
-  // thread keeps it alive without keeping the BucketTime alive.
-  struct State {
-    State(std::chrono::milliseconds p,
-          std::shared_ptr<INode> c,
-          krn::rt::ThreadPool* pl)
-      : period(p), child(std::move(c)), pool(pl) {}
+  const std::int64_t periodMs_;
+  const std::shared_ptr<INode> child_;
+  const bool childSamplesAtClock_;
+  const bool ownsChild_;
 
-    const std::chrono::milliseconds period;
-    const std::shared_ptr<INode> child;
-    krn::rt::ThreadPool* const pool;
-
-    std::atomic<bool> stopping{false};
-    std::mutex mx;
-    std::condition_variable cv;
-  };
-
-  static void timerLoop(const std::shared_ptr<State>& st);
-
-  const std::shared_ptr<State> state_;
-  std::atomic<bool> started_{false};
-  std::thread timerThread_;
+  std::atomic<bool> stopping_{false};
+  std::atomic<bool> warnedUntimed_{false};
+  std::atomic<bool> warnedLate_{false};
+  std::atomic<std::uint64_t> lateDropped_{0};
+  eventtime::BucketSampler sampler_;   // the clock and the open bucket's sample
 };
 
 } // namespace krn

@@ -7,9 +7,10 @@ namespace krn {
 Pack::Pack(std::vector<std::string> names,
            std::shared_ptr<INode> downstream,
            JoinBy by,
-           std::string outStreamKey)
+           std::string outStreamKey,
+           EmitPolicy emit)
   : names_(std::move(names)), by_(by), outKey_(std::move(outStreamKey)),
-    downstream_(std::move(downstream)) {
+    emit_(emit), downstream_(std::move(downstream)) {
   if (names_.empty())
     throw std::invalid_argument("Pack: at least one field required");
 
@@ -53,13 +54,52 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
         return;
       }
       it->second.latest.resize(names_.size());
+      if (emit_ == EmitPolicy::OnBucketClose)
+        it->second.stamp.resize(names_.size(), 0);
     }
 
     auto& st = it->second;
     if (!st.latest[idx].has_value()) ++st.filled;
     st.latest[idx] = ArgValue{sv.value};
+    // Stamp BEFORE the completeness check: the first bucket's leading fields
+    // arrive while the record is still incomplete.
+    if (emit_ == EmitPolicy::OnBucketClose) st.stamp[idx] = sv.bucketStartMs;
 
     if (st.filled < names_.size()) return;   // not yet complete for this symbol
+
+    // ENC-1720 / SPEC D13 — onBucketClose: one complete record per bucket.
+    // The record is emitted only when EVERY field's latest value belongs to
+    // the arriving value's bucket, so it never mixes the previous bucket's
+    // trailing inputs with this bucket's leading ones. OnUpdate skips this
+    // block entirely, so its emission is exactly the pre-ENC-1720
+    // combineLatest.
+    //
+    // ENC-1762 / chart-fill SPEC D-g: a closed bucket is only LOGICAL. A late
+    // straggler that completes a set for a bucket already emitted — the same
+    // one or an older one — emits that bucket AGAIN. Nothing here remembers
+    // what was emitted, so nothing can refuse it; the re-emission leaves the
+    // Responder with a strictly higher watermark, and the consumer's per-key
+    // merge keeps it over the first.
+    if (emit_ == EmitPolicy::OnBucketClose) {
+      const std::int64_t bucket = sv.bucketStartMs;
+      bool unbucketed = (bucket == 0);
+      for (std::size_t i = 0; i < names_.size() && !unbucketed; ++i)
+        unbucketed = (st.stamp[i] == 0);
+      if (unbucketed) {
+        // Some field has no bucket basis — the arriving value or one already
+        // held: such a set can never share a bucket. Say so once rather than
+        // emitting nothing in silence.
+        if (!warnedUnbucketed_.exchange(true, std::memory_order_relaxed))
+          krn::util::logger().log(krn::util::LogLevel::Warn,
+            "Pack: emit onBucketClose but a field of a complete input set "
+            "carries no bucketStartMs; nothing is emitted (feed every field from a bucketed "
+            "source such as TumblingWindow or BucketTime)",
+            {{"symbol", sv.symbol}});
+        return;
+      }
+      for (std::size_t i = 0; i < names_.size(); ++i)
+        if (st.stamp[i] != bucket) return;   // bucket not complete yet
+    }
 
     // Assemble the record from the latest per-field values, in declared order.
     rec.fields.reserve(names_.size());
@@ -72,7 +112,9 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   // record belongs to that field's bucket. Slots filled in earlier buckets
   // are last-value-wins already — this does not make them older than they
   // are, it dates the record by its completion.
-  if (ds) ds->onValue(StreamValue{joinKey, ArgType{std::move(rec)}, sv.bucketStartMs});
+  // ENC-1760: dated by its completion too — the arriving field's event time.
+  if (ds) ds->onValue(StreamValue{joinKey, ArgType{std::move(rec)},
+                                  sv.bucketStartMs, sv.eventTimeNs});
 }
 
 void Pack::shutdown() noexcept {

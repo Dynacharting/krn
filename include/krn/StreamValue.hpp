@@ -125,11 +125,11 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 //
 // `bucketStartMs` (ENC-1280, SPEC specs/2026-09-20-timestamps-on-the-wire D9/D10)
 // carries the *identity of the bar this value belongs to*: the epoch-ms start of
-// the wall-clock-aligned bucket that closed when the value was produced. It is
-// stamped by the two wall-clock-aligned timer nodes (`TumblingWindow` and
-// `BucketTime`) from the same `BucketTime::nextAlignedAfter` boundary they
-// already use as their `wait_until` deadline, and every value-transforming node
-// copies it through so it survives to the responder.
+// the epoch-aligned bucket that closed when the value was produced. It is
+// stamped by the two bucketing window nodes (`TumblingWindow` and
+// `BucketTime`) from the bucket of EVENT time the data closed (ENC-1761,
+// `krn/nodes/EventTimeGrid.hpp`; it was the wall clock before), and every
+// value-transforming node copies it through so it survives to the responder.
 //
 // **0 means "no bucket identity"** — the stream is not bucketed (the raw
 // `Listener`→`Responder` path, `Interval`, a `Dispatcher` push) and therefore
@@ -140,10 +140,45 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 // StreamValue stays an **aggregate** — a default member initializer does not
 // change that in C++20 — so every existing `StreamValue{sym, val}` braced-init
 // site compiles unchanged and value-initialises this member to 0.
+//
+// `eventTimeNs` (ENC-1760, SPEC specs/2026-12-01-chart-fill D-f) is the
+// DATA's own time for this value: epoch nanoseconds of the event that produced
+// it, never a reading of any clock. It is set once, at ingress, from the
+// caller-supplied event timestamp (`Event::eventTimeNs` on `onTick`, the
+// `eventTimeNs` argument of `onRecord`) and every node that derives a value
+// carries it forward:
+//
+//   * a value derived from ONE input (Worker, Expr, Field, VectorReducer, a
+//     pass-through) carries that input's event time;
+//   * a value emitted because an input ARRIVED (Aggregate, Pack) carries the
+//     arriving input's event time — the same rule `bucketStartMs` follows;
+//   * a value sampled on a clock (AtomicAccessor) carries the clock's;
+//   * a window (TumblingWindow) carries the latest event time it buffered.
+//
+// A pulse from `BucketTime` / `Interval` carries the latest event time of the
+// bucket it reports — the data it sampled, not the later value that closed it
+// (ENC-1761).
+//
+// **0 means "no event time"** — an ingress that supplied none. The engine names no timestamp field and reads no
+// payload to find one: the connector that knows its feed hands the time over.
+//
+// `watermarkNs` (ENC-1762, SPEC specs/2026-12-01-chart-fill D-g, D-h) is how
+// far into the data the OUTPUT STREAM has seen when this value left it, in
+// epoch nanoseconds of event time. It is an output property, not a datum's:
+// no node sets or reads it. The `Responder` — the one point every output
+// passes — stamps it per (request, streamKey) just before sending, so a value
+// travelling inside the DAG always carries 0 here. The rule and its reasons
+// are on `nodes::Responder`. A consumer merges per key, and the record with
+// the higher watermark wins (D-g), so it never has to trust arrival order.
+//
+// **0 means "no watermark"** — the stream has never seen a value with event
+// time, so it has no position in the data to report.
 struct StreamValue {
   std::string symbol;
   ArgType value;
   std::int64_t bucketStartMs{0};
+  std::int64_t eventTimeNs{0};
+  std::int64_t watermarkNs{0};
 };
 
 } // namespace krn

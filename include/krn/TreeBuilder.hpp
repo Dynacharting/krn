@@ -6,8 +6,10 @@
 #include <string>
 #include <vector>
 
+#include "krn/OutputKey.hpp"
 #include "krn/Span.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/nodes/EmitPolicy.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/rt/Strand.hpp"
 #include "krn/rt/ThreadPool.hpp"
@@ -72,27 +74,22 @@ namespace tree {
     // deliberate and gated (`ACallerSuppliedStrandIsUsedNotReplaced`), so this
     // cannot be fixed by ignoring the field — only written down.
     //
-    // WHAT THIS DOES NOT COVER, STATED SO IT IS NOT MISTAKEN FOR COVERED.
-    // The strand orders every value that enters the DAG through a `Listener`,
-    // which is every value the Dispatcher pushes. It does NOT order the three
-    // nodes that carry their own `std::thread` and post straight to the pool:
-    // `Interval` (`src/nodes/Interval.cpp:48`), `BucketTime` (`:92`) and
-    // `TumblingWindow` (`:128`). A DAG containing one of those has a second,
-    // unordered producer inside it, and a value from that branch can still
-    // interleave with a Listener-driven one. Measured on a single
-    // `Tee{Listener, Interval}` DAG: 206 arrivals, **max 4 concurrent** — so
-    // "delivery is serialized per request DAG" is literally false for that
-    // shape, and nothing gates it.
-    //
-    // That is the SPEC's own descope, not an oversight:
-    // `specs/2026-09-20-krn-join-correctness/SPEC.md` §4 keeps the timer
-    // conversion out of this project because it collides file-for-line with
-    // ENC-1280 in the active *Timestamps on the wire* project. Note the case it
-    // does NOT leave open: a PULL-only fan-in input (`AtomicAccessor` and
-    // friends) is clocked by the head Listener under ENC-1290's clock rule, so
-    // it travels the strand like everything else. The gap is specifically a
-    // DAG that declares a timer node of its own.
+    // THE TIMER GAP IS CLOSED (ENC-1761). This used to say the strand did NOT
+    // order `Interval`, `BucketTime` and `TumblingWindow`, which carried their
+    // own `std::thread` and posted straight to the pool — a second, unordered
+    // producer inside the DAG (measured on `Tee{Listener, Interval}`: max 4
+    // concurrent arrivals). Under chart-fill D-f they own no thread: they run
+    // on event time, inside the `onValue` of the value that moves their clock,
+    // so every value in the DAG now enters through a `Listener` and travels
+    // the strand.
     std::shared_ptr<rt::Strand> strand;
+
+    // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the request's
+    // declared emit policy for its Record (`Pack`) producers. Set by
+    // `buildForRequest` from the request's top-level `emit` member; sub-builds
+    // copy `Deps`, so every Pack in the DAG (Let bindings, fan-in inputs,
+    // GroupSplit children) sees the same policy. See krn/nodes/EmitPolicy.hpp.
+    EmitPolicy emit { EmitPolicy::OnUpdate };
   };
 
   // Result of buildForRequest – head plus the downstream chain.
@@ -100,7 +97,19 @@ namespace tree {
   struct BuiltChain {
     std::shared_ptr<INode> head;
     std::vector<std::shared_ptr<INode>> keepAlive;
+    // ENC-1763 / chart-fill SPEC D-k: the output keys the tree's bucketing
+    // nodes declare, resolved by `resolveOutputKeys`. Empty for a tree that
+    // buckets nothing. The session reports them in its `subscribed` ack.
+    std::vector<OutputKey> keys;
   };
+
+  // ENC-1763 — the resolved output keys of a subscribe request: every key a
+  // node in `node` / `pipeline` / `stages` declares
+  // (`engine::NodeTypeRegistry::declareOutputKeys`), each validated, identical
+  // declarations merged, in first-declared order. Throws std::runtime_error on
+  // an invalid key, on two differing declarations of one key, and on two
+  // event-time keys. Builds nothing; `buildForRequest` calls it first.
+  std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request);
 
   // Convenience alias for Worker functions
   using Fn = std::function<ArgType(Span<const ArgType>)>;
@@ -133,7 +142,10 @@ namespace tree {
     std::shared_ptr<INode>  terminal
   );
 
-  // Build a simple AtomicAccessor, optionally wrapped in an Interval poller
+  // Build a simple AtomicAccessor, optionally wrapped in an Interval poller.
+  // The poll runs every `pollMs` of EVENT time (ENC-1761): the returned head is
+  // the Interval, and the timed values the caller feeds it move its clock. No
+  // pool is needed.
   std::shared_ptr<INode> buildSimple(
     const std::string&      streamKey,
     const std::string&      field,

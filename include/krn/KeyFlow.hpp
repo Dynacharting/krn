@@ -50,19 +50,6 @@ namespace krn {
 struct KeyFlowState {
   std::vector<OutputKey> keys;
   std::string            declaredAt;
-  // ENC-1840 — non-empty when values here may be SEVERAL DIFFERENT values
-  // under one bucket key: the members of an `Aggregate` tuple (forwarded one
-  // by one, join-correctness SPEC Q5) or the outputs of a multi-output `Tee`,
-  // fed by keyed input. Names that node ("Aggregate at node.child").
-  //
-  // A node that keeps one contribution per bucket key (chart-fill D-g: a
-  // re-sent bucket replaces its earlier view — `Worker`, `TumblingWindow`)
-  // cannot tell those values from a re-send, so it refuses such an input at
-  // build (`refuseMemberwise`). Never approximated. A node that buckets or
-  // joins into one value per key (`BucketTime`, `TumblingWindow`, `Pack`)
-  // clears it; every other node passes it on. Lift it once Q5 delivers a
-  // tuple as one unit.
-  std::string            memberwiseAt;
 };
 
 class KeyFlowContext {
@@ -88,12 +75,6 @@ public:
                   const std::string& path);
   void leaveScope();
   KeyFlowState ref(const std::string& name, const std::string& path);
-
-  // ENC-1840. Throws if `in` is member-wise (see `KeyFlowState::memberwiseAt`):
-  // `type` at `path` keeps one contribution per bucket key and would take a
-  // member for a re-sent bucket.
-  static void refuseMemberwise(const KeyFlowState& in, const std::string& type,
-                               const std::string& path);
 
 private:
   struct Scope {

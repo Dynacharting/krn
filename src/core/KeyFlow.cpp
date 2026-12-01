@@ -113,20 +113,6 @@ KeyFlowState KeyFlowContext::flow(const rapidjson::Value& spec,
   return in;                       // neither buckets nor combines
 }
 
-void KeyFlowContext::refuseMemberwise(const KeyFlowState& in, const std::string& type,
-                                      const std::string& path) {
-  if (in.memberwiseAt.empty()) return;
-  throw std::runtime_error(
-    "buildForRequest: " + type + " at " + path + " receives the output of " +
-    in.memberwiseAt + ", which forwards several different values under one bucket "
-    "key, one at a time. " + type + " keeps one value per bucket key and replaces "
-    "it when the bucket is re-sent (chart-fill SPEC D-g), so it cannot tell those "
-    "values from a re-send and would drop all but the last. Refused rather than "
-    "approximated (ENC-1840): join with Pack (one record per bucket) instead, or "
-    "move the bucketing below the join. Liftable once join-correctness SPEC Q5 "
-    "delivers a tuple as one unit");
-}
-
 KeyFlowState KeyFlowContext::merge(
     const std::vector<std::pair<std::string, KeyFlowState>>& branches) {
   const std::pair<std::string, KeyFlowState>* first = nullptr;
@@ -159,13 +145,8 @@ KeyFlowState KeyFlowContext::merge(
   // that only sometimes carry the key: not a keyed stream, so no keys are
   // reported. The tree is not refused — it works live as it always has, and
   // with no event-time key it is simply unfillable (SPEC D-l).
-  // ENC-1840: a member-wise branch stays member-wise after the merge.
-  std::string memberwiseAt;
-  for (const auto& b : branches)
-    if (!b.second.memberwiseAt.empty()) { memberwiseAt = b.second.memberwiseAt; break; }
-  KeyFlowState out = (anyKeyless || !first) ? KeyFlowState{} : first->second;
-  out.memberwiseAt = std::move(memberwiseAt);
-  return out;
+  if (anyKeyless) return KeyFlowState{};
+  return first ? first->second : KeyFlowState{};
 }
 
 void KeyFlowContext::enterScope(const rapidjson::Value& bindings,

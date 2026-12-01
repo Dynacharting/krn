@@ -9,6 +9,7 @@
 #include <numeric>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -19,11 +20,13 @@
 #include "krn/nodes/Interval.hpp"
 #include "krn/nodes/BucketTime.hpp"
 #include "krn/nodes/TumblingWindow.hpp"
+#include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/VectorReducer.hpp"
 #include "krn/nodes/Tee.hpp"
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
 #include "krn/nodes/Pack.hpp"
+#include "krn/JsonValidator.hpp"
 #include "krn/nodes/Field.hpp"
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"
@@ -74,6 +77,21 @@ inline std::size_t sizeOr(const rapidjson::Value& v, const char* k, std::size_t 
 
 inline bool has(const rapidjson::Value& v, const char* k) {
   return v.HasMember(k);
+}
+
+// ENC-1823 (chart-fill D-g): a window's lateness bound, DECLARED on the node.
+// Absent => -1, which the node reads as "one period" (the default Nick chose,
+// 2026-12-01). Present => an integer in [0, kMaxLatenessMs], else the build
+// refuses it: a mistyped bound must not silently become the default.
+inline std::int64_t latenessMsOf(const rapidjson::Value& v, const char* who) {
+  if (!v.HasMember("latenessMs")) return -1;
+  const auto& l = v["latenessMs"];
+  if (!l.IsInt64() || l.GetInt64() < 0)
+    throw std::runtime_error(std::string(who) +
+      ": 'latenessMs' must be a non-negative integer (milliseconds of event time)");
+  if (l.GetInt64() > krn::eventtime::kMaxLatenessMs)
+    throw std::runtime_error(std::string(who) + ": 'latenessMs' is too large");
+  return l.GetInt64();
 }
 
 // ENC-1292 / SPEC specs/2026-09-20-krn-join-correctness D1 + section 5 Q3
@@ -145,190 +163,34 @@ inline krn::JoinBy joinByFor(const rapidjson::Value& v,
 } // namespace
 
 //
-// ---------- ENC-1293: Record-valued terminal rejection ----------
+// ---------- Record-valued terminals are ACCEPTED (ENC-1700) ----------
 //
-// SPEC specs/2026-09-20-krn-join-correctness D7.
+// ENC-1293 (SPEC specs/2026-09-20-krn-join-correctness D7) used to refuse, at
+// build time, any request whose terminal would receive a `krn::Record` — a
+// `Pack`-terminated tree — because embassy's inbound path was scalar-only and
+// would have dropped the JSON object in silence. ENC-1700 removed that check.
 //
-// **THIS RESTRICTION IS DELIBERATELY TEMPORARY. ENC-1295 (embassy) lifts it.**
-// Delete this whole block, its call site in `buildForRequest`, and
-// `tests/treebuilder/RecordTerminalTest.cpp` once embassy consumes a
-// Record-valued update instead of dropping it.
+// SPEC specs/2026-11-30-manifest-view-plan/SPEC.md D11: krn is
+// CONSUMER-AGNOSTIC. It does not care who asks and expects nothing; it computes
+// what is requested, `Pack` record terminals included. Whether a consumer can
+// draw a record is the consumer's concern, so there is deliberately no krn-side
+// guard and no session mode here. D2 is why the record must get through: a bar
+// is a krn product, and the record IS the bar. A Record-valued terminal is
+// serialised by `util::writeArgTypeJson` as a JSON object on the ordinary
+// `update` frame, with the bucket's `bucketStartMs` beside it when the value is
+// bucketed. Pinned by tests/treebuilder/RecordTerminalTest.cpp and
+// `ClientSessionTest.SubscribeEmitsRecordValuedTerminalOnTheWire`.
 //
-// WHY IT EXISTS. `Pack` emits a `krn::Record`; `util::writeArgTypeJson`
-// (include/krn/util/JsonUtil.hpp) serializes a Record as a JSON **object** onto
-// the live update frame (`src/server/ClientSession.cpp`'s `sendFn`). embassy's
-// inbound path is scalar-only: `asFloat32` (embassy/internal/gma/types.go)
-// decodes `number | string | boolean` and returns false for an object, and its
-// caller in `internal/gma/client.go` does `if !ok { return }` — **no log, no
-// metric, no error**, and the whole downstream contract is
-// `ValueHandler func(value float32)`. So a `Pack`-terminated pipeline renders
-// an empty chart with no diagnostic anywhere **in two repos**. Rejecting at
-// build time converts that silent cross-repo failure into a loud single-repo
-// one, on a frame the client already understands.
-//
-// WHAT IT IS, PRECISELY. A conservative static shape analysis of the request
-// JSON, run BEFORE a single node is constructed (Listener/Interval/BucketTime
-// all spawn threads in their builders, so rejecting afterwards would leak
-// work). It answers one question: *is the value arriving at the terminal
-// statically certain to be a Record?* Certain — never "probably". A false
-// positive would refuse a request that works today; a false negative only
-// leaves the pre-existing silent drop in place, which is the strictly safer
-// direction while the restriction is temporary.
-//
-// Measured against the checked-in corpus at the commit that introduced this:
-// **0 of 272 `tests/treebuilder/corpus_requests.json` entries are refused** —
-// the corpus uses only Worker / AtomicAccessor / Listener / Aggregate /
-// Interval / SymbolSplit, and constructs no Record at all.
-//
-// KNOWN CONSERVATIVE GAPS, recorded rather than hidden. Each of these emits a
-// Record the analysis calls `Opaque`, so the silent drop survives there:
-//   * `Field` projecting a nested Record out of a `Pack{a: Pack{...}}`.
-//   * `Worker` / `Expr` / `AtomicAccessor` / `Listener`, whose runtime value
-//     is a feed- or function-supplied `ArgType` this analysis cannot see.
-// None is reachable from anything the corpus or forum authors today, and all
-// of them stop mattering when ENC-1295 lands.
-//
+// Do not reintroduce a shape analysis that refuses Records "for the consumer's
+// sake": that is exactly the guard D11 rules out.
+
 namespace {
 
-// What a node emits into its `downstream`.
-//   Record — statically certain to be a `krn::Record`.
-//   Opaque — everything else (scalar, vector, or not knowable here).
-enum class ValueShape { Opaque, Record };
-
-// Build-time `Let` scope, so a `Ref` in terminal position resolves to the
-// producer that will actually feed the terminal.
-struct ShapeScope {
-  const rapidjson::Value* bindings { nullptr };
-  const ShapeScope*       parent   { nullptr };
-};
-
-// Mirrors JsonValidator::MAX_TREE_DEPTH's role: a guard, not a semantic limit.
-// Exceeding it yields Opaque — buildOne still runs and reports the real error.
+// Guard for the recursive JSON walks below (`findFanInWithUpstream`,
+// `declaredInputIsSelfClocked`). Mirrors JsonValidator::MAX_TREE_DEPTH's role:
+// a guard, not a semantic limit — past it the walk gives up conservatively and
+// `buildOne` still runs and reports the real error.
 constexpr int kMaxShapeDepth = 64;
-
-ValueShape shapeInto(const rapidjson::Value& spec,
-                     ValueShape              upstream,
-                     const ShapeScope*       scope,
-                     int                     depth,
-                     std::string*            culprit) {
-  if (depth > kMaxShapeDepth) return ValueShape::Opaque;
-  if (!spec.IsObject() || !spec.HasMember("type") || !spec["type"].IsString())
-    return ValueShape::Opaque;            // malformed — buildOne throws its own error
-
-  const std::string type = spec["type"].GetString();
-
-  auto record = [&](const char* t) {
-    if (culprit && culprit->empty()) *culprit = t;
-    return ValueShape::Record;
-  };
-
-  // The only node that CONSTRUCTS a Record (src/nodes/Pack.cpp).
-  if (type == "Pack") return record("Pack");
-
-  // Pass-through: forwards the value it received, unchanged
-  // (src/nodes/Filter.cpp `ds->onValue(sv)`).
-  if (type == "Filter") return upstream;
-
-  // Aggregate re-emits its buffered INPUT values one at a time
-  // (src/nodes/Aggregate.cpp), so its shape is its inputs' shape. Its inputs
-  // are built terminating in the Aggregate, whose own upstream is this node's.
-  if (type == "Aggregate") {
-    ValueShape out = ValueShape::Opaque;
-    if (spec.HasMember("inputs") && spec["inputs"].IsArray())
-      for (const auto& in : spec["inputs"].GetArray())
-        if (shapeInto(in, upstream, scope, depth + 1, culprit) == ValueShape::Record)
-          out = ValueShape::Record;
-    return out;
-  }
-
-  // Chain threads its stages upstream -> downstream; the last one feeds
-  // `downstream`, so thread the shape through in the same order.
-  if (type == "Chain") {
-    ValueShape cur = upstream;
-    if (spec.HasMember("stages") && spec["stages"].IsArray())
-      for (const auto& st : spec["stages"].GetArray())
-        cur = shapeInto(st, cur, scope, depth + 1, culprit);
-    return cur;
-  }
-
-  // Tee and Switch build EVERY branch terminating in the shared `downstream`,
-  // so one Record-valued branch is enough to poison the terminal.
-  if (type == "Tee" || type == "Switch") {
-    const char* key = (type == "Tee") ? "outputs" : "cases";
-    ValueShape out = ValueShape::Opaque;
-    if (spec.HasMember(key) && spec[key].IsArray())
-      for (const auto& b : spec[key].GetArray())
-        if (shapeInto(b, upstream, scope, depth + 1, culprit) == ValueShape::Record)
-          out = ValueShape::Record;
-    if (type == "Switch" && spec.HasMember("default") &&
-        shapeInto(spec["default"], upstream, scope, depth + 1, culprit)
-          == ValueShape::Record)
-      out = ValueShape::Record;
-    return out;
-  }
-
-  // GroupSplit builds its child per group, terminating in `downstream`.
-  if (type == "GroupSplit" || type == "SymbolSplit")
-    return spec.HasMember("child")
-             ? shapeInto(spec["child"], upstream, scope, depth + 1, culprit)
-             : ValueShape::Opaque;
-
-  // Both timers tick `StreamValue{"", 0.0}` into their child
-  // (src/nodes/Interval.cpp `timerLoop`), so the child's upstream is a scalar
-  // regardless of what reached the timer.
-  if (type == "Interval" || type == "BucketTime")
-    return spec.HasMember("child")
-             ? shapeInto(spec["child"], ValueShape::Opaque, scope, depth + 1, culprit)
-             : ValueShape::Opaque;
-
-  // Let builds its body with `downstream`; a Ref sitting in terminal position
-  // is fed by its binding's producer, so resolve through the scope chain.
-  if (type == "Let") {
-    ShapeScope s;
-    s.bindings = (spec.HasMember("bindings") && spec["bindings"].IsObject())
-                   ? &spec["bindings"] : nullptr;
-    s.parent   = scope;
-    return spec.HasMember("body")
-             ? shapeInto(spec["body"], upstream, &s, depth + 1, culprit)
-             : ValueShape::Opaque;
-  }
-
-  if (type == "Ref") {
-    const std::string name = strOr(spec, "name", "");
-    if (name.empty()) return ValueShape::Opaque;
-    for (const ShapeScope* s = scope; s; s = s->parent) {
-      if (!s->bindings || !s->bindings->HasMember(name.c_str())) continue;
-      // Producers see the OUTER scope only (see the "Let" builder's comment),
-      // so resolve the producer against `s->parent`, not `s`.
-      return shapeInto((*s->bindings)[name.c_str()], ValueShape::Opaque,
-                       s->parent, depth + 1, culprit);
-    }
-    return ValueShape::Opaque;
-  }
-
-  // Everything else emits a scalar or a vector:
-  //   Listener / AtomicAccessor  — a pushed or stored feed value
-  //   Worker / Expr / VectorReducer — a computed number
-  //   TumblingWindow             — vector<double>
-  //   Field                      — one field PROJECTED OUT of a Record, which
-  //                                is exactly the reduction this rejection
-  //                                tells the author to apply
-  return ValueShape::Opaque;
-}
-
-std::string recordTerminalMessage(const std::string& culprit) {
-  return "buildForRequest: this request's terminal would receive a Record value"
-         " (produced by node type '" + (culprit.empty() ? std::string("Pack") : culprit) +
-         "'), which GMA serializes as a JSON object. That is rejected at build time"
-         " because embassy's inbound path is scalar-only — asFloat32 decodes"
-         " number|string|boolean and its caller drops anything else with no log, no"
-         " metric and no error — so this request would render an EMPTY CHART with no"
-         " diagnostic in either repo. Reduce the Record to a scalar before the"
-         " terminal: the canonical shapes are Pack -> Expr -> Responder and"
-         " Pack -> Field -> Responder. This restriction is TEMPORARY (ENC-1293) and"
-         " is lifted by ENC-1295 once embassy consumes a Record; see"
-         " specs/2026-09-20-krn-join-correctness/SPEC.md D7.";
-}
 
 } // namespace
 
@@ -440,11 +302,12 @@ std::string recordTerminalMessage(const std::string& culprit) {
 //                                       (the child is built lazily, per key,
 //                                       but from the same JSON).
 //   SymbolSplit      child              YES — legacy alias, same builder.
-//   Interval         child              NO. `Interval::onValue` is a NO-OP
-//   BucketTime       child              (source node) and the child is driven
-//                                       by the TIMER. The timer is a clock, so
-//                                       the child is entered in the clock-only
-//                                       disposition, not the has-upstream one.
+//   Interval         child              NO. The upstream value only moves the
+//   BucketTime       child              node's event-time clock (ENC-1761); the
+//                                       child receives the PULSES, which are a
+//                                       clock, so the child is entered in the
+//                                       clock-only disposition, not the
+//                                       has-upstream one.
 //   Listener         —                  no sub-node
 //   TumblingWindow   —                  no sub-node
 //   VectorReducer    —                  no sub-node
@@ -706,10 +569,11 @@ bool findFanInWithUpstream(const rapidjson::Value& spec,
     return false;
   }
 
-  // `Interval` / `BucketTime` are SOURCE nodes — `onValue` is a documented
-  // no-op, so nothing from upstream reaches the child. The child is driven by
-  // the TIMER, and a timer is a clock: enter it with `hasUpstream = false`,
-  // which is what makes `Interval{child:Aggregate}` the blessed shape it is.
+  // `Interval` / `BucketTime` consume their upstream's value as a CLOCK (its
+  // event time, ENC-1761) and never forward it: the child receives only the
+  // pulses they make. A pulse is a clock, so enter the child with
+  // `hasUpstream = false`, which is what makes `Interval{child:Aggregate}` the
+  // blessed shape it is.
   if (type == "Interval" || type == "BucketTime") {
     if (spec.HasMember("child") &&
         descend(spec["child"], false, path + ".child", reason))
@@ -854,9 +718,18 @@ public:
     // answer cannot go stale.
     for (const auto& w : clockTargets_) {
       if (auto t = w.lock()) {
-        if (t->samplesAtClock()) { anyTargetSamplesAtClock_ = true; break; }
+        if (t->samplesAtClock()) {
+          anyTargetSamplesAtClock_ = true;
+          // ENC-1761: a bound target that is itself a timer makes this hop
+          // advance a clock on bind — an enclosing timer must refuse it.
+          if (t->bindAdvancesClock()) anyBoundTargetAdvancesClock_ = true;
+        }
       }
     }
+  }
+
+  bool bindAdvancesClock() const noexcept override {
+    return anyBoundTargetAdvancesClock_;
   }
 
   void onValue(const krn::StreamValue& sv) override {
@@ -930,6 +803,7 @@ private:
   std::vector<std::shared_ptr<krn::INode>>       roots_;         // lifecycle only
   const std::vector<std::weak_ptr<krn::INode>>   clockTargets_;  // the clock's fan-out
   bool                                           anyTargetSamplesAtClock_{false};
+  bool                                           anyBoundTargetAdvancesClock_{false};
   std::atomic<bool>                              stopping_{false};
 };
 
@@ -947,18 +821,18 @@ private:
 // property of the authored `streamKey`/`field` — which is why all 52 affected
 // corpus entries are RE-WIRED and none is re-authored.
 //
-// THREE THINGS SELF-CLOCK, and the list is exhaustive by construction — a node
+// ONE THING SELF-CLOCKS, and the list is exhaustive by construction — a node
 // is self-clocked iff something other than its upstream calls its `onValue`:
 //   * `Listener`      — the Dispatcher pushes to it.
-//   * `Interval` /
-//     `BucketTime`    — a timer thread drives their child directly
-//                       (`timerLoop`). Their own `onValue` is an explicit
-//                       no-op ("source node: no upstream input"), so before
-//                       ENC-1290 named them here the clock was forwarded to
-//                       them and was correct ONLY by accident, via that no-op.
-//                       Saying it out loud costs nothing and stops the next
-//                       edit to `Interval::onValue` from silently double-firing
-//                       every timer-headed join input.
+//
+// `Interval` AND `BucketTime` USED TO BE ON THIS LIST AND ARE NOT ANY MORE
+// (ENC-1761, chart-fill D-f). A wall-clock timer thread drove their child and
+// their `onValue` was a no-op. Now there is no timer: their `onValue` IS their
+// clock — the event time of each value their upstream delivers is what fires
+// their pulses. So a timer-headed join input must be clocked like any other
+// pull input, or it never fires at all — even when its child holds a
+// `Listener`, which drives only itself (the timer answers `false` without
+// descending).
 //
 // `Ref` IS NOT ONE OF THEM, and an earlier draft of this function wrongly said
 // it was. A `Ref`'s own head is a `RefStub` no-op, so clocking it is harmless —
@@ -974,9 +848,52 @@ private:
 // pre-ENC-1290 behaviour exactly, so it is the safe answer when we cannot
 // tell — hence depth overflow -> `true`. Returning a wrong `false` is the
 // harmful direction: it injects the clock where something else already drives
-// the input.
+// the input. (Since ENC-1761 a timer is the exception in the other
+// direction: `true` leaves it dead, so a timer node answers `false` outright.)
+// Does `spec` hold an event-time timer reached THROUGH JOINS ONLY? Such a
+// timer has no clock but the one its enclosing join hands down (ENC-1761), and
+// clocking the input is safe: a join's clock reaches only its own clock
+// targets. The walk stops at any other typed node — a push fan-out (`Tee`,
+// `Switch`, …) would hand the clock's value to every branch, a Listener's too
+// (second-round review: 40 px values delivered as `qty` through a `Tee`).
+//
+// KNOWN LIMIT: a timer beside a Listener under a push fan-out, inside a join
+// input (`AGG(Tee[Listener, BucketTime], …)`), is left self-clocked by the rule
+// below and never fires. Neither answer is right there — clocking it pollutes
+// the Listener's branch — and a refusal walk cannot tell it from
+// `Chain{stages:[Listener, BucketTime]}`, where the Listener does clock it. No
+// corpus request has the shape; put the timer in its own join input.
+bool declaresUnclockedTimer(const rapidjson::Value& spec, int depth = 0) {
+  if (depth > kMaxShapeDepth) return false;   // cannot tell: the old answer
+  if (spec.IsArray()) {
+    for (const auto& v : spec.GetArray())
+      if (declaresUnclockedTimer(v, depth + 1)) return true;
+    return false;
+  }
+  if (!spec.IsObject()) return false;
+  if (spec.HasMember("type") && spec["type"].IsString()) {
+    const char* t = spec["type"].GetString();
+    if (std::strcmp(t, "Listener")   == 0) return false;
+    if (std::strcmp(t, "Interval")   == 0) return true;
+    if (std::strcmp(t, "BucketTime") == 0) return true;
+    if (!isFanInType(t)) return false;   // joins only: see above
+  }
+  for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
+    if (declaresUnclockedTimer(m->value, depth + 1)) return true;
+  return false;
+}
+
 bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (depth > kMaxShapeDepth) return true;
+  // ENC-1761 review finding: an input that holds a timer — even inside a
+  // nested join beside a Listener, `AGG(AGG(BucketTime, Listener), Listener)`
+  // — must be clocked, or the timer never fires (measured: 0 outputs). Only a
+  // timer reached through joins counts (`declaresUnclockedTimer`): a nested
+  // join's clock reaches only ITS clock targets, so it never pushes the clock
+  // into the Listener beside the timer.
+  // Asked once, of the whole input: inside the walk below, a bare array (a
+  // `Tee`'s `outputs`) would answer for a push node's branches.
+  if (depth == 0 && declaresUnclockedTimer(spec)) return false;
   if (spec.IsArray()) {
     for (const auto& v : spec.GetArray())
       if (declaredInputIsSelfClocked(v, depth + 1)) return true;
@@ -986,11 +903,125 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (spec.HasMember("type") && spec["type"].IsString()) {
     const char* t = spec["type"].GetString();
     if (std::strcmp(t, "Listener")   == 0) return true;
-    if (std::strcmp(t, "Interval")   == 0) return true;
-    if (std::strcmp(t, "BucketTime") == 0) return true;
+    // ENC-1761: a timer's only clock is its UPSTREAM's event time, so it must
+    // be clocked whatever its child holds. Its child is driven by its pulses,
+    // and a Listener inside the child is that Listener's own business — it
+    // does not drive the timer. Do not descend: a nested Listener answering
+    // `true` here would leave the timer with no clock at all, dead.
+    if (std::strcmp(t, "Interval")   == 0) return false;
+    if (std::strcmp(t, "BucketTime") == 0) return false;
+    // ENC-1822: a GroupSplit builds its child LAZILY, for the key of the first
+    // value its upstream hands it. A Listener in the child's JSON does not
+    // exist until then, so it cannot be the split's clock: counting it left
+    // `AGG(GroupSplit{child:Listener}, …)` with no clock and no Listener — a
+    // join that never fired. The split is clocked like any pull input, and
+    // does not hand that clock to a child with a clock of its own (the
+    // builder's `deliverToChild`, decided by this same function).
+    if (std::strcmp(t, "GroupSplit")  == 0) return false;
+    if (std::strcmp(t, "SymbolSplit") == 0) return false;
   }
   for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
     if (declaredInputIsSelfClocked(m->value, depth + 1)) return true;
+  return false;
+}
+
+// ENC-1822: would a value handed to this subtree's head reach a `Listener`'s
+// `onValue`? A Listener forwards whatever it is handed as its own data, so a
+// GroupSplit must not hand its upstream value to such a child — inside a join
+// that value is the join's clock, and it would land on a member's port.
+//
+// Narrower than `declaredInputIsSelfClocked` on purpose. A FAN-IN head routes
+// an arriving value only to its own clock targets, never to a Listener, so a
+// split over `Aggregate(AtomicAccessor, Listener)` must keep delivering: that
+// value is what clocks the accessor (adversarial review, ENC-1822). A timer
+// consumes the value as its clock. Only `Chain` (the value flows through
+// every stage) and the push fan-outs `Tee`/`Switch` pass the value on, and
+// for those the walk continues. A Tee holding a Listener branch beside a branch that
+// needs the value is the known ENC-1761 limit: neither answer is right, and
+// this one keeps the clock out of the Listener's data.
+bool valueReachesAListener(const rapidjson::Value& spec, int depth = 0) {
+  if (depth > kMaxShapeDepth) return true;   // cannot tell: keep the clock out
+  if (!spec.IsObject() || !spec.HasMember("type") || !spec["type"].IsString())
+    return false;
+  const char* t = spec["type"].GetString();
+  if (std::strcmp(t, "Listener") == 0) return true;
+  const auto any = [&](const rapidjson::Value& arr) {
+    if (!arr.IsArray()) return false;
+    for (const auto& e : arr.GetArray())
+      if (valueReachesAListener(e, depth + 1)) return true;
+    return false;
+  };
+  // A value entering a Chain flows through EVERY stage: a Worker or Filter at
+  // stages[0] forwards it to stages[1], and a Listener there forwards it on as
+  // its own data (review round 2: `Chain[Worker, Listener]` put the clock's px
+  // on the qty port). So any stage that reaches a Listener counts.
+  if (std::strcmp(t, "Chain") == 0)
+    return spec.HasMember("stages") && any(spec["stages"]);
+  if (std::strcmp(t, "Tee") == 0)
+    return spec.HasMember("outputs") && any(spec["outputs"]);
+  if (std::strcmp(t, "Switch") == 0)
+    return (spec.HasMember("cases") && any(spec["cases"])) ||
+           (spec.HasMember("default") &&
+            valueReachesAListener(spec["default"], depth + 1));
+  // A fan-in routes the value only to its own clock targets; a timer consumes
+  // it as its clock; a nested split decides for itself. None hands it to a
+  // Listener.
+  for (const char* safe : {"Aggregate", "Pack", "Let", "Interval",
+                           "BucketTime", "GroupSplit", "SymbolSplit"})
+    if (std::strcmp(t, safe) == 0) return false;
+  // Every other built-in type has no sub-node, so this is false for them. A
+  // type registered later that wraps a sub-node is not known to stop the
+  // value, so a Listener anywhere inside it keeps the clock out.
+  for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m) {
+    const auto& c = m->value;
+    if (c.IsObject() && valueReachesAListener(c, depth + 1)) return true;
+    if (c.IsArray() && any(c)) return true;
+  }
+  return false;
+}
+
+// ENC-1822 review: does this JSON hold a `Ref` that no `Let` INSIDE it binds?
+// A GroupSplit builds its child lazily, after the enclosing `Let` builder has
+// returned, so such a `Ref` would resolve through a dangling `BindingScope*`
+// (ASan: stack-use-after-return in the Ref builder). A `Ref` bound by a `Let`
+// within the child is safe: that scope is created during the lazy build.
+bool containsFreeRef(const rapidjson::Value& v,
+                     std::vector<std::string>& bound, int depth = 0) {
+  if (depth > kMaxShapeDepth) return true;   // cannot tell: refuse
+  if (v.IsArray()) {
+    for (const auto& e : v.GetArray())
+      if (containsFreeRef(e, bound, depth + 1)) return true;
+    return false;
+  }
+  if (!v.IsObject()) return false;
+  const char* t = (v.HasMember("type") && v["type"].IsString())
+                      ? v["type"].GetString() : "";
+  if (std::strcmp(t, "Ref") == 0) {
+    if (!v.HasMember("name") || !v["name"].IsString()) return true;
+    const std::string name = v["name"].GetString();
+    for (const auto& b : bound) if (b == name) return false;
+    return true;
+  }
+  if (std::strcmp(t, "Let") == 0) {
+    // A Let's binding PRODUCERS see only the outer scope; its body sees the
+    // bindings too. Walking the producers with the Let's own names in scope
+    // would pass a Ref that then throws "unknown binding" on the first tick.
+    if (v.HasMember("bindings") && v["bindings"].IsObject())
+      for (auto m = v["bindings"].MemberBegin(); m != v["bindings"].MemberEnd(); ++m)
+        if (containsFreeRef(m->value, bound, depth + 1)) return true;
+    if (!v.HasMember("body")) return false;
+    std::size_t pushed = 0;
+    if (v.HasMember("bindings") && v["bindings"].IsObject())
+      for (auto m = v["bindings"].MemberBegin(); m != v["bindings"].MemberEnd(); ++m) {
+        bound.emplace_back(m->name.GetString());
+        ++pushed;
+      }
+    const bool found = containsFreeRef(v["body"], bound, depth + 1);
+    bound.resize(bound.size() - pushed);
+    return found;
+  }
+  for (auto m = v.MemberBegin(); m != v.MemberEnd(); ++m)
+    if (containsFreeRef(m->value, bound, depth + 1)) return true;
   return false;
 }
 
@@ -1014,7 +1045,9 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
 // builds of a nested `Aggregate`, on the committed tree.
 //
 // Used by all three fan-in builders, because the shape and the hole are the
-// same in each. Gated by `NestedFanInThrowLeavesNothingSubscribed`.
+// same in each. Gated by `NestedFanInThrowLeavesNothingSubscribed`. Chain
+// (ENC-1829) and the Tee and Switch branch builders (ENC-1832, gated by
+// tests/treebuilder/BranchBuildUnwindTest.cpp) use it for the same reason.
 struct SubBuildUnwind {
   std::vector<std::shared_ptr<krn::INode>> built;
   bool                                     armed{true};
@@ -1028,6 +1061,57 @@ struct SubBuildUnwind {
     for (auto it = built.rbegin(); it != built.rend(); ++it)
       if (*it) (*it)->shutdown();
   }
+};
+
+// ChainRoot: what a `Chain` of two or more stages returns (ENC-1829).
+//
+// A Chain's head is stages[0]'s head, and every caller keeps only the head it
+// is handed. That is not enough to own the Chain:
+//   * a `Listener` holds its downstream as a weak_ptr, so with a Listener at
+//     stages[0] nothing kept stages[1..] alive — `GroupSplit{child:
+//     Chain[Listener, Worker]}` freed its Worker and emitted nothing;
+//   * `shutdown()` does not travel downstream through a Worker, so a
+//     GroupSplit (or anything else holding Listeners) at stages[1..] was never
+//     shut down and its Listeners stayed subscribed after teardown.
+//
+// So this node owns every stage and shuts each down, upstream first. On the
+// data plane it is invisible: every INode query is answered by stages[0]'s
+// head, which is what the Chain returned before. `head_` is never cleared, so
+// a value racing teardown reaches a head that is already inert rather than a
+// container being emptied.
+class ChainRoot final : public krn::INode {
+public:
+  explicit ChainRoot(std::vector<std::shared_ptr<krn::INode>> stagesUpstreamFirst)
+    : head_(stagesUpstreamFirst.front()),
+      stages_(std::move(stagesUpstreamFirst)) {}
+
+  void onValue(const krn::StreamValue& sv) override { head_->onValue(sv); }
+
+  bool deliversOnOwnExecutor() const noexcept override {
+    return head_->deliversOnOwnExecutor();
+  }
+  bool samplesAtClock() const noexcept override { return head_->samplesAtClock(); }
+  std::function<void()> bindAtClock(const krn::StreamValue& sv) override {
+    return head_->bindAtClock(sv);
+  }
+  bool bindAdvancesClock() const noexcept override {
+    return head_->bindAdvancesClock();
+  }
+
+  void shutdown() noexcept override {
+    std::vector<std::shared_ptr<krn::INode>> stages;
+    {
+      std::lock_guard<std::mutex> lk(mx_);
+      stages.swap(stages_);
+    }
+    for (auto& s : stages)
+      if (s) s->shutdown();
+  }
+
+private:
+  const std::shared_ptr<krn::INode>        head_;
+  std::mutex                               mx_;
+  std::vector<std::shared_ptr<krn::INode>> stages_;   // upstream first
 };
 
 // RefStub: the no-op head a `Ref` returns (ENC-647). A Ref has no local
@@ -1187,20 +1271,41 @@ std::shared_ptr<krn::INode> buildSimple(const std::string&      streamKey,
   auto accessor =
     std::make_shared<krn::AtomicAccessor>(streamKey, field, deps.store, terminal);
 
+  // ENC-1761 (chart-fill D-f): the poll is every `pollMs` of EVENT time. The
+  // returned head is the Interval, and the values the caller feeds it are what
+  // move its clock — there is no timer and no pool.
   if (pollMs > 0) {
-    krn::rt::ThreadPool* pool = deps.pool;
-    if (!pool && krn::gThreadPool)
-      pool = krn::gThreadPool.get();
-    if (!pool)
-      throw std::runtime_error("buildSimple: no thread pool available");
-    auto interval = std::make_shared<krn::Interval>(
-        std::chrono::milliseconds(pollMs), accessor, pool);
-    interval->start();
-    return interval;
+    return std::make_shared<krn::Interval>(
+        std::chrono::milliseconds(pollMs), accessor);
   }
   return accessor;
 
 }
+
+// ENC-1720 (D13): does the request JSON declare a `Pack` anywhere — under
+// `node`, `pipeline`/`stages`, a `Let` binding, a fan-in input, a `GroupSplit`
+// child? A plain walk over every object member and array element, so no node
+// shape can hide one. Bounded: a request nested deeper than kMaxPackScanDepth
+// is reported as "no Pack" below that depth, which can only make
+// `emit:"onBucketClose"` refuse, never silently degrade.
+namespace {
+constexpr int kMaxPackScanDepth = 128;
+bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
+  if (depth > kMaxPackScanDepth) return false;
+  if (v.IsObject()) {
+    auto t = v.FindMember("type");
+    if (t != v.MemberEnd() && t->value.IsString() &&
+        std::strcmp(t->value.GetString(), "Pack") == 0)
+      return true;
+    for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it)
+      if (requestDeclaresPack(it->value, depth + 1)) return true;
+  } else if (v.IsArray()) {
+    for (const auto& e : v.GetArray())
+      if (requestDeclaresPack(e, depth + 1)) return true;
+  }
+  return false;
+}
+} // namespace
 
 // High-level entry: request JSON -> Listener head wired into optional pipeline -> terminal
 BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
@@ -1251,6 +1356,25 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
     else if (depsWithStrand.pool)
       depsWithStrand.strand = std::make_shared<krn::rt::Strand>(depsWithStrand.pool);
   }
+
+  // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the request's
+  // declared emit policy for its Record (Pack) producers. Read from the request
+  // itself, which is its only source; an invalid value throws naming 'emit'.
+  // Like the ENC-1336 check below, it is STRUCTURAL and runs before a single
+  // node (or timer thread) is constructed.
+  depsWithStrand.emit = krn::JsonValidator::parseEmitPolicy(rq);
+  if (depsWithStrand.emit == krn::EmitPolicy::OnBucketClose &&
+      !requestDeclaresPack(rq, 0))
+    throw std::runtime_error(
+      "buildForRequest: field 'emit' is \"onBucketClose\", which governs a "
+      "Record (Pack) producer, but this request declares no 'Pack' node "
+      "(SPEC specs/2026-11-30-manifest-view-plan D13)");
+
+  // ENC-1763 / chart-fill SPEC D-k — the output keys the tree's bucketing
+  // nodes declare, resolved and validated. STRUCTURAL like the checks around
+  // it: a tree with two event-time keys is refused before any node is built.
+  std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq);
+
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
   // ENC-1336 / SPEC §5 Q7, D5 as amended — A FAN-IN IS NOT A PIPELINE STAGE
@@ -1258,16 +1382,15 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // `isFanInType` above for why this is a refusal rather than a documented
   // behaviour, and for the one placement that stays legal.
   //
-  // Like D7's check below, this is STRUCTURAL and reads only the request JSON,
-  // and it runs BEFORE a single node is constructed — the Listener / Interval /
-  // BucketTime builders spawn threads and call start(), so a late reject leaks
-  // live work for a request that is never served (SPEC §1.5).
+  // It is STRUCTURAL and reads only the request JSON, and it runs BEFORE a
+  // single node is constructed — the Listener / Interval / BucketTime builders
+  // spawn threads and call start(), so a late reject leaks live work for a
+  // request that is never served (SPEC §1.5).
   //
-  // It runs BEFORE D7's Record check deliberately: a misplaced `Pack` trips
-  // both, and WHERE the stage sits is the more specific diagnosis — moving it
-  // is the fix, and D7 will still speak up afterwards if the terminal really
-  // would receive a Record. It is also the permanent rule of the two; D7's
-  // block is scheduled for deletion by ENC-1295 and nothing here moves with it.
+  // (D7's Record-terminal check, which used to run right after this one, was
+  // removed by ENC-1700 — see "Record-valued terminals are ACCEPTED" above.
+  // This rule never depended on it: a misplaced `Pack` is refused here for
+  // WHERE it sits, whatever its terminal receives.)
   {
     const bool hasNode = rq.HasMember("node") && rq["node"].IsObject();
     FanInPlacement found;
@@ -1331,48 +1454,6 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       }
     }
   }
-  // ENC-1293 / SPEC specs/2026-09-20-krn-join-correctness D7 — TEMPORARY, and
-  // lifted by ENC-1295 (embassy). See the long comment on `shapeInto` above for
-  // why a Record reaching the terminal is a SILENT failure in two repos.
-  //
-  // This runs before anything is constructed: the Listener / Interval /
-  // BucketTime builders spawn threads and call start(), so a reject after the
-  // fact would leak live work for a request that is never going to be served.
-  //
-  // NARROWED BY ENC-1290 (SPEC D5, §5 Q1 "Consequence for D7 and ENC-1293").
-  //
-  // This used to analyse `node` and the pipeline as two INDEPENDENT feeders of
-  // the terminal, which was correct while they were two live chains (SPEC §1.1
-  // defect 1). They are now ONE chain — `node` subtree -> pipeline stages ->
-  // terminal — so exactly one thing feeds the terminal: the LAST pipeline stage
-  // when a pipeline is present, the `node` subtree's output when it is not.
-  //
-  // Threading the node's output shape INTO the pipeline (rather than starting
-  // the pipeline from Opaque and OR-ing the two verdicts) is the whole point:
-  // it is what lets `node:Pack` + `pipeline:[Field]` through. That is the
-  // canonical shape D7 blesses one line above its own restriction, and the old
-  // form rejected it. Nothing in the corpus goes red on the day that becomes
-  // wrong — the 272 entries construct no Record at all — so the gate is
-  // `NodePackPipelineFieldIsAcceptedAndEmits` in
-  // tests/treebuilder/ComposedChainTest.cpp, not a corpus count.
-  {
-    std::string culprit;
-    // The chain's own upstream is the head Listener, which emits a scalar.
-    ValueShape intoTerminal = ValueShape::Opaque;
-
-    if (rq.HasMember("node") && rq["node"].IsObject())
-      intoTerminal = shapeInto(rq["node"], intoTerminal, nullptr, 0, &culprit);
-
-    for (const char* k : {"pipeline", "stages"}) {
-      if (!rq.HasMember(k) || !rq[k].IsArray()) continue;
-      for (const auto& stage : rq[k].GetArray())
-        intoTerminal = shapeInto(stage, intoTerminal, nullptr, 0, &culprit);
-      break;                                // mirrors the build loop: first key wins
-    }
-
-    if (intoTerminal == ValueShape::Record)
-      throw std::runtime_error(recordTerminalMessage(culprit));
-  }
 
   // Collect every node so callers can keep them alive (all use weak_ptr downstream).
   std::vector<std::shared_ptr<krn::INode>> keepAlive;
@@ -1398,8 +1479,9 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // `shared_ptr<INode>` per subscription and the ONLY thing that unregisters is
   // `Listener::shutdown()` (`src/nodes/Listener.cpp`), so every Listener built
   // before a later builder throws would stay subscribed for the life of the
-  // process, with nothing left holding a handle to shut it down. `Interval` and
-  // `BucketTime` likewise have a live thread by the time their builder returns.
+  // process, with nothing left holding a handle to shut it down. (`Interval`
+  // and `BucketTime` used to have a live timer thread by then too; since
+  // ENC-1761 they own none.)
   //
   // That leak is older than ENC-1290 — the previous order leaked on the mirror
   // input (a good `node` followed by a bad pipeline stage) — but reversing the
@@ -1460,8 +1542,14 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
     ours.push_back(midHead);
   }
 
-  if (!deps.dispatcher || !deps.pool)
-    throw std::runtime_error("buildForRequest: missing dispatcher/pool");
+  // ENC-1761 (chart-fill §2.4): a tree builds on a POOL-LESS Dispatcher — the
+  // fill evaluator's replay runs every node inline on the ingress thread, and
+  // since the window nodes own no timer, nothing here needs an executor. The
+  // live WebSocket session still refuses a pool-less build, because there it
+  // would put the whole DAG on the socket's read thread; that is a policy of
+  // the session (`ClientSession::handleSubscribe`), not of the tree.
+  if (!deps.dispatcher)
+    throw std::runtime_error("buildForRequest: missing dispatcher");
 
   using krn::nodes::Listener;
   auto headRes = Listener::Create(streamKey,
@@ -1488,6 +1576,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   BuiltChain out;
   out.head      = head;
   out.keepAlive = std::move(keepAlive);
+  out.keys      = std::move(outputKeys);
   return out;
 }
 
@@ -1509,8 +1598,9 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      if (!deps.dispatcher || !deps.pool)
-        throw std::runtime_error("Listener: missing dispatcher/pool");
+      // A pool-less Listener delivers inline (ENC-1761: pool-less builds).
+      if (!deps.dispatcher)
+        throw std::runtime_error("Listener: missing dispatcher");
 
       const std::string streamKey = strOr(v, "streamKey", defaultStreamKey);
       const std::string field     = strOr(v, "field",  "");
@@ -1535,14 +1625,14 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("Interval: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("Interval: positive 'ms' required");
+      // ENC-1823: an Interval stamps no bucket, so it has no key to re-emit a
+      // late bucket under. A declared bound would do nothing — refuse it.
+      if (v.HasMember("latenessMs"))
+        throw std::runtime_error("Interval: 'latenessMs' is not supported (an Interval "
+          "stamps no bucket to re-emit under; use BucketTime)");
       static constexpr int MAX_INTERVAL_MS = 3600000;
       if (ms > MAX_INTERVAL_MS)
         throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
@@ -1551,25 +1641,27 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      auto interval = std::make_shared<Interval>(
-          std::chrono::milliseconds(ms), child, pool);
-      interval->start();
-      return interval;
+      // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
+      // values carry the event time that moves this Interval's clock.
+      // The constructor refuses a timer on its bind path (ENC-1761). The child
+      // is already built — and may hold Listeners subscribed to the
+      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      try {
+        return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
+            /*ownsChild=*/child != downstream);
+      } catch (...) {
+        if (child && child != downstream) child->shutdown();
+        throw;
+      }
     });
 
-  // BucketTime emits ticks aligned to wall-clock period boundaries (e.g.
-  // ms=60000 ticks at every minute boundary regardless of when the node
-  // was constructed). Same JSON shape as Interval — pipelines that need
-  // alignment swap "Interval" for "BucketTime" without other changes.
+  // BucketTime pulses once per period bucket of EVENT time that had data
+  // (e.g. ms=60000: one pulse per minute of data, sampled as of its last
+  // value), stamping each pulse with its bucket. Same JSON shape as Interval.
   NodeTypeRegistry::registerNodeType("BucketTime",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("BucketTime: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("BucketTime: positive 'ms' required");
@@ -1577,31 +1669,36 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_BUCKET_MS)
         throw std::runtime_error("BucketTime: 'ms' exceeds maximum (3600000)");
 
+      // Read before the child is built, so a bad bound leaks no Listener.
+      const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
+
       auto child = downstream;
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      auto bucket = std::make_shared<BucketTime>(
-          std::chrono::milliseconds(ms), child, pool);
-      bucket->start();
-      return bucket;
+      // The constructor refuses a timer on its bind path (ENC-1761). The child
+      // is already built — and may hold Listeners subscribed to the
+      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      try {
+        return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
+            /*ownsChild=*/child != downstream,
+            std::chrono::milliseconds(latenessMs));
+      } catch (...) {
+        if (child && child != downstream) child->shutdown();
+        throw;
+      }
     });
 
   // TumblingWindow taps an upstream scalar stream, buffers per (streamKey)
-  // until each wall-clock-aligned boundary, then emits one
-  // StreamValue{symbol, vector<double>} downstream and clears. Pipeline-
-  // stage shape (no "child" / no "input" key) — wired via the standard
-  // pipeline-array reverse-iteration in buildForRequest; the OUTER caller
-  // passes `downstream`.
+  // until the data's event time crosses into the next period bucket, then
+  // emits one StreamValue{symbol, vector<double>} per symbol downstream and
+  // clears. Pipeline-stage shape (no "child" / no "input" key) — wired via the
+  // standard pipeline-array reverse-iteration in buildForRequest; the OUTER
+  // caller passes `downstream`. No timer thread and no pool (ENC-1761).
   NodeTypeRegistry::registerNodeType("TumblingWindow",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
-       const tree::Deps& deps, std::shared_ptr<INode> downstream)
+       const tree::Deps& /*deps*/, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("TumblingWindow: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("TumblingWindow: positive 'periodMs' required");
@@ -1609,11 +1706,154 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
 
-      auto tw = std::make_shared<TumblingWindow>(
-          std::chrono::milliseconds(ms), downstream, pool);
-      tw->start();
-      return tw;
+      return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
+          downstream,
+          std::chrono::milliseconds(latenessMsOf(v, "TumblingWindow")));
     });
+
+  // ENC-1763 / chart-fill SPEC D-k — the nodes that BUCKET declare their key.
+  // `BucketTime` and `TumblingWindow` stamp every output with the start of its
+  // event-time bucket (`bucketStartMs`), so each declares the one event-time key
+  // `time` with its period as the grid. `Interval` stamps no bucket and declares
+  // none. The period is read exactly as the builders read it; a missing or
+  // out-of-range one declares nothing here and the builder refuses it.
+  {
+    const krn::engine::NodeOutputKeysFn eventTimeBucketKey =
+      [](const rapidjson::Value& v) -> std::vector<OutputKey> {
+        const int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        if (ms <= 0 || ms > 3600000) return {};
+        return {OutputKey::eventTimeBucket(ms)};
+      };
+    NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
+    NodeTypeRegistry::declareOutputKeys("TumblingWindow", eventTimeBucketKey);
+  }
+
+  // ENC-1763 — how keys flow through the engine's COMBINATORS (the rule is in
+  // krn/KeyFlow.hpp). Each mirrors where its builder sends values; the leaf
+  // types (`Worker`, `Expr`, `Field`, `Filter`, `VectorReducer`,
+  // `AtomicAccessor`) need nothing, because a node that neither buckets nor
+  // combines passes its input's keys on, and `TumblingWindow` needs only its
+  // declaration above.
+  {
+    using krn::KeyFlowContext;
+    using krn::KeyFlowState;
+    using Branches = std::vector<std::pair<std::string, KeyFlowState>>;
+
+    // A Listener is a SOURCE: it emits the Dispatcher's raw, unstamped values.
+    // Mid-chain it also forwards what reaches it, so its output mixes keyed
+    // and keyless values — which, as at any merge, carries no keys.
+    NodeTypeRegistry::declareKeyFlow("Listener",
+      [](const rapidjson::Value&, const KeyFlowState&, KeyFlowContext&,
+         const std::string&) { return KeyFlowState{}; });
+
+    // The timers' upstream only moves their clock; the child receives the
+    // PULSES. A BucketTime pulse carries its bucket, an Interval pulse none.
+    NodeTypeRegistry::declareKeyFlow("BucketTime",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowState pulse = ctx.declared(v, path);
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? pulse : ctx.flow(c->value, pulse, path + ".child");
+      });
+    NodeTypeRegistry::declareKeyFlow("Interval",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? KeyFlowState{}
+                                  : ctx.flow(c->value, KeyFlowState{}, path + ".child");
+      });
+
+    // Chain: stages[0] receives the input, each later stage the one before.
+    NodeTypeRegistry::declareKeyFlow("Chain",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowState st = in;
+        auto s = v.FindMember("stages");
+        if (s == v.MemberEnd() || !s->value.IsArray()) return st;
+        const auto arr = s->value.GetArray();
+        for (rapidjson::SizeType i = 0; i < arr.Size(); ++i)
+          st = ctx.flow(arr[i], st, path + ".stages[" + std::to_string(i) + "]");
+        return st;
+      });
+
+    // Branches that all receive the input and all feed one output.
+    auto arrayBranches = [](const char* member) {
+      return [member](const rapidjson::Value& v, const KeyFlowState& in,
+                      KeyFlowContext& ctx, const std::string& path) {
+        Branches b;
+        auto m = v.FindMember(member);
+        if (m != v.MemberEnd() && m->value.IsArray()) {
+          const auto arr = m->value.GetArray();
+          for (rapidjson::SizeType i = 0; i < arr.Size(); ++i) {
+            const std::string p = path + "." + member + "[" + std::to_string(i) + "]";
+            b.emplace_back(p, ctx.flow(arr[i], in, p));
+          }
+        }
+        if (std::strcmp(member, "cases") == 0) {   // Switch's fallback branch
+          auto d = v.FindMember("default");
+          if (d != v.MemberEnd())
+            b.emplace_back(path + ".default", ctx.flow(d->value, in, path + ".default"));
+        }
+        return ctx.merge(b);
+      };
+    };
+    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs"));
+    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases"));
+    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs"));
+
+    NodeTypeRegistry::declareKeyFlow("Pack",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        Branches b;
+        auto f = v.FindMember("fields");
+        if (f != v.MemberEnd() && f->value.IsObject())
+          for (auto it = f->value.MemberBegin(); it != f->value.MemberEnd(); ++it) {
+            const std::string p = path + ".fields." + it->name.GetString();
+            b.emplace_back(p, ctx.flow(it->value, in, p));
+          }
+        return ctx.merge(b);
+      });
+
+    // GroupSplit routes each value into a per-group child built from one
+    // JSON, so the child's flow is every group's flow (and is reported at
+    // subscribe, though the child is built lazily).
+    const krn::engine::NodeKeyFlowFn splitFlow =
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? in : ctx.flow(c->value, in, path + ".child");
+      };
+    NodeTypeRegistry::declareKeyFlow("GroupSplit", splitFlow);
+    NodeTypeRegistry::declareKeyFlow("SymbolSplit", splitFlow);
+
+    // Let: the body receives the input; each binding, built only when a Ref
+    // names it, is fed the same input in the Let's enclosing scope.
+    NodeTypeRegistry::declareKeyFlow("Let",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto bnd  = v.FindMember("bindings");
+        auto body = v.FindMember("body");
+        if (bnd == v.MemberEnd() || body == v.MemberEnd()) return in;
+        ctx.enterScope(bnd->value, in, path);
+        KeyFlowState out;
+        try {
+          out = ctx.flow(body->value, in, path + ".body");
+        } catch (...) {
+          ctx.leaveScope();
+          throw;
+        }
+        ctx.leaveScope();
+        return out;
+      });
+    NodeTypeRegistry::declareKeyFlow("Ref",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto n = v.FindMember("name");
+        return (n == v.MemberEnd() || !n->value.IsString())
+                 ? KeyFlowState{}
+                 : ctx.ref(n->value.GetString(), path);
+      });
+  }
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream
   // emit (typically from TumblingWindow), applies `fn` from the shared
@@ -1669,8 +1909,9 @@ void registerBuiltinNodeTypes() {
       // as they are constructed, so a late throw costs real work (SPEC section
       // 1.5 measured what a partially-built, rejected subscription used to
       // leave behind). The RAII `Unwind` guard in buildForRequest now cleans
-      // that up, but not building it in the first place is cheaper and is the
-      // order D7's check already established.
+      // that up, but not building it in the first place is cheaper — the
+      // validate-before-build order the request-level checks in
+      // buildForRequest also follow.
       // `sizeOr` gates on `IsUint()`, so a present-but-wrongly-typed `arity`
       // (`2.0`, `"2"`, `-1`) silently takes the default and used to be reported
       // as "positive 'arity' required" — true, but it sends the author looking
@@ -1782,18 +2023,40 @@ void registerBuiltinNodeTypes() {
       if (!v.HasMember("child"))
         throw std::runtime_error("GroupSplit: missing 'child'");
 
+      // ENC-1822 review: the child is built LAZILY, after every enclosing
+      // builder has returned — including a `Let`'s, whose binding scope lives
+      // on that builder's stack. A `Ref` in the child would resolve through a
+      // dangling pointer. Refuse it at build time rather than crash later. A
+      // `Ref` bound by a `Let` inside the child itself is fine.
+      std::vector<std::string> boundInChild;
+      if (containsFreeRef(v["child"], boundInChild))
+        throw std::runtime_error(
+          "GroupSplit: 'child' may not contain a 'Ref' to a binding made "
+          "outside it. The child is built per key, when the first value for "
+          "that key arrives, which is after the enclosing 'Let' has finished "
+          "building, so its bindings cannot be resolved there. Put the 'Let' "
+          "inside the split's child instead (ENC-1822).");
+
       // Deep-copy so the factory lambda owns the JSON independently of the
       // caller's stack-local Document.
       auto childDoc = std::make_shared<rapidjson::Document>();
       childDoc->CopyFrom(v["child"], childDoc->GetAllocator());
 
+      // No binding scope outlives this builder (see the refusal above).
+      tree::Deps lazyDeps = deps;
+      lazyDeps.bindingScope = nullptr;
+
       GroupSplit::Factory f =
-        [childDoc, defaultStreamKey, deps, downstream](const std::string& sym) {
+        [childDoc, defaultStreamKey, lazyDeps, downstream](const std::string& sym) {
           return tree::buildOne(*childDoc,
                                 sym.empty() ? defaultStreamKey : sym,
-                                deps, downstream);
+                                lazyDeps, downstream);
         };
-      return std::make_shared<GroupSplit>(std::move(f));
+      // ENC-1822: a child whose head would forward an arriving value as a
+      // Listener's own data is only materialized per key; the incoming value
+      // is not handed to it. Inside a join that value is the join's clock.
+      const bool deliverToChild = !valueReachesAListener(v["child"]);
+      return std::make_shared<GroupSplit>(std::move(f), deliverToChild);
     };
   NodeTypeRegistry::registerNodeType("GroupSplit", groupSplitBuilder);
   NodeTypeRegistry::registerNodeType("SymbolSplit", groupSplitBuilder);
@@ -1809,12 +2072,24 @@ void registerBuiltinNodeTypes() {
       if (stages.Size() == 0)
         throw std::runtime_error("Chain: 'stages' must not be empty");
 
+      // Built tail-first. A throw on stage i must not strand the stages
+      // already built after it (ENC-1291's hole, one level down).
+      SubBuildUnwind unwind;
+      std::vector<std::shared_ptr<INode>> built;   // downstream first
+      built.reserve(stages.Size());
       auto curDown = downstream;
       for (size_t i = stages.Size(); i > 0; --i) {
         curDown = tree::buildOne(stages[static_cast<rapidjson::SizeType>(i - 1)],
                                  defaultStreamKey, deps, curDown);
+        unwind.keep(curDown);
+        built.push_back(curDown);
       }
-      return curDown;
+      unwind.disarm();
+      if (built.size() == 1) return curDown;   // a one-stage Chain is its stage
+
+      // ENC-1829: the caller keeps only the head; the Chain must own the rest.
+      std::reverse(built.begin(), built.end());
+      return std::make_shared<ChainRoot>(std::move(built));
     });
 
   // Tee fans each incoming value out to every output subtree, unchanged. Each
@@ -1833,12 +2108,19 @@ void registerBuiltinNodeTypes() {
       if (arr.Size() == 0)
         throw std::runtime_error("Tee: 'outputs' must not be empty");
 
+      // ENC-1832: a throw on output N must not strand outputs 0..N-1 (the
+      // hole ENC-1291 closed for the fan-ins and ENC-1829 for Chain).
+      SubBuildUnwind unwind;
       std::vector<std::shared_ptr<INode>> outs;
       outs.reserve(arr.Size());
-      for (auto& it : arr.GetArray())
+      for (auto& it : arr.GetArray()) {
         outs.push_back(tree::buildOne(it, defaultStreamKey, deps, downstream));
+        unwind.keep(outs.back());
+      }
 
-      return std::make_shared<Tee>(std::move(outs));
+      auto tee = std::make_shared<Tee>(std::move(outs));
+      unwind.disarm();
+      return tee;
     });
 
   // Pack assembles N named input subtrees into a keyed Record per symbol
@@ -1866,8 +2148,9 @@ void registerBuiltinNodeTypes() {
       // closed vocabulary, same output identity rule under `by:"none"`.
       const krn::JoinBy by = joinByFor(v, "Pack", defaultStreamKey);
 
+      // ENC-1720 (D13): the request's declared emit policy, carried in Deps.
       auto pack = std::make_shared<Pack>(names, downstream, by,
-                                         defaultStreamKey);
+                                         defaultStreamKey, deps.emit);
 
       SubBuildUnwind unwind;          // ENC-1291, same hole as Aggregate's
       unwind.keep(pack);
@@ -1950,16 +2233,25 @@ void registerBuiltinNodeTypes() {
 
       auto sel = krn::expr::compile(v["select"]);
 
+      // ENC-1832: a throw on a later case, or on the default, must not strand
+      // the cases already built (same hole as Tee's, above).
+      SubBuildUnwind unwind;
       std::vector<std::shared_ptr<INode>> cases;
       cases.reserve(arr.Size());
-      for (auto& it : arr.GetArray())
+      for (auto& it : arr.GetArray()) {
         cases.push_back(tree::buildOne(it, defaultStreamKey, deps, downstream));
+        unwind.keep(cases.back());
+      }
 
       std::shared_ptr<INode> def;
-      if (v.HasMember("default"))
+      if (v.HasMember("default")) {
         def = tree::buildOne(v["default"], defaultStreamKey, deps, downstream);
+        unwind.keep(def);
+      }
 
-      return std::make_shared<Switch>(std::move(sel), std::move(cases), std::move(def));
+      auto sw = std::make_shared<Switch>(std::move(sel), std::move(cases), std::move(def));
+      unwind.disarm();
+      return sw;
     });
 
   // Ref taps a named let-binding (ENC-647). It registers its downstream as a

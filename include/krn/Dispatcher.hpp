@@ -193,19 +193,45 @@ public:
   // stay separately measurable, so it is NOT done here: doing it now would
   // merge two data points and misattribute B2.
   //
-  // THERE IS NO EVENT TIME ON THIS PATH. `header.tsEventNs` is not exposed as
-  // a field and the clock nodes are untouched — SPEC D9 /
-  // krn-data's docs/data-layer.md §C1, explicitly post-measurement. B1/B2 use a
-  // non-windowed graph precisely so they need none of it. See
-  // krn-data's data/include/krn/data/RecordFieldSource.hpp for the full field mapping and
-  // for what each omission is protecting.
+  // EVENT TIME IS AN ARGUMENT, NOT A FIELD (ENC-1760, chart-fill SPEC D-f).
+  // `header.tsEventNs` is still not exposed as a field (krn-data's
+  // data/include/krn/data/RecordFieldSource.hpp has the mapping and why); the
+  // caller hands it to the typed overload below as `eventTimeNs`, and it is
+  // stamped on every value the record produces — exactly as `Event::eventTimeNs`
+  // is on the JSON path, so a graph still cannot tell which entry point fed it.
+  // This two-argument form supplies none (0).
   //
   // PRECONDITIONS. `setSymbolTable()` must have been called with a table that
   // knows `symbolId`; otherwise this is a no-op (there is no stream
   // key to route on, and routing under "" would be wrong rather than
   // degraded). Single-threaded ingress is a precondition here for exactly the
   // reason it is on `onTick` — see that method's ORDERED DELIVERY note.
+  //
+  // This two-argument form routes to `recordEventType()` ("tick"), the record
+  // twin of `Event::type`'s default. A record of any other type uses the
+  // overload below.
   void onRecord(data::SymbolId symbolId, const engine::FieldSource& fields);
+
+  // ENC-1760. The untyped form WITH an event time — a `TickRecord`'s
+  // `header.tsEventNs` — so a caller need not spell `recordEventType()` to
+  // date its values. Same as `onRecord(id, recordEventType(), fields, t)`.
+  void onRecord(data::SymbolId symbolId, const engine::FieldSource& fields,
+                std::int64_t eventTimeNs);
+
+  // ENC-1605. The same path for a record of an explicit event type: it reaches
+  // exactly the computers an `Event` with `type == eventType` reaches, through
+  // the same `ingest` body, so a connector with its own record type (one whose
+  // computer is registered under its own name) needs no engine change. The
+  // engine attaches no meaning to the string; it only selects computer sets.
+  // Refusals and preconditions are those of the two-argument form.
+  //
+  // ENC-1760: `eventTimeNs` is the record's own timestamp (epoch ns, e.g. a
+  // `TickRecord`'s `header.tsEventNs`), stamped on every value it produces.
+  // 0 = none, which is what the defaulted argument keeps for existing callers.
+  void onRecord(data::SymbolId symbolId,
+                const std::string& eventType,
+                const engine::FieldSource& fields,
+                std::int64_t eventTimeNs = 0);
 
   // ENC-1486. Installs the `symbolId` -> ticker resolver the record path needs.
   // Non-owning; the table must outlive every `onRecord` call. Set once at
@@ -213,24 +239,35 @@ public:
   // install is not a data race, but the table itself is only read here.
   void setSymbolTable(const data::SymbolTable* symbols);
 
-  // ENC-1486. The event type a record routes to, i.e. which
-  // `IEventComputer`s see it. A record IS the resolved form of a
-  // `tick`, so it must reach exactly the computers an `Event{sym, payload}`
-  // reaches — `Event::type` defaults to "tick" and krn-common's `MarketConnector`
-  // registers its computer factory under "tick". Deliberately NOT
-  // configurable: a knob here would let a record reach a different computer
-  // set than its equivalent Event, which is the one thing this path must
-  // never do. Exposed so the parity test asserts the two agree instead of
-  // restating the literal.
+  // ENC-1486. The event type the two-argument `onRecord` routes to, i.e. which
+  // `IEventComputer`s see a record that names no type. It is the default of
+  // `Event::type` ("tick"), so an untyped record reaches exactly the computers
+  // an untyped `Event{sym, payload}` reaches. Not a knob: changing it would
+  // split the two defaults apart. A record of another type does not change
+  // this; it carries its own type through the three-argument `onRecord`
+  // (ENC-1605), exactly as an `Event` carries `type`. Exposed so the parity
+  // test asserts the two defaults agree instead of restating the literal.
   static const std::string& recordEventType();
 
   // Public hook that IEventComputer implementations call to deliver a computed
   // value to listeners subscribed on (symbol, field). Snapshot semantics — the
   // listener lock is held only while taking the symbol's copy-on-write
   // snapshot (one shared_ptr; ENC-1634), never while delivering.
+  //
+  // ENC-1760 — EVENT TIME. Called synchronously from inside
+  // `IEventComputer::compute()` (i.e. during this Dispatcher's own ingest, on
+  // the ingress thread), the value carries the event time of the tick being
+  // computed, so a computer needs no change to date what it derives. Called
+  // from anywhere else it carries 0 ("no event time"); a caller that knows the
+  // time — a computer delivering after `compute()` returned, from
+  // `ComputeContext::eventTimeNs` — uses the overload below.
   void notifyListeners(const std::string& symbol,
                        const std::string& field,
                        double value);
+  void notifyListeners(const std::string& symbol,
+                       const std::string& field,
+                       double value,
+                       std::int64_t eventTimeNs);
 
 private:
   // ENC-1486. THE ingress body — the whole of what used to be the tail of
@@ -241,9 +278,14 @@ private:
   // specs/2026-10-14-krn-data-layer/SPEC.md D1).
   //
   // `eventType` selects the computer sets, exactly as `Event::type` did.
+  //
+  // `eventTimeNs` (ENC-1760) is stamped on every value this tick delivers —
+  // raw, builtin-derived and computer-notified — and handed to the computers
+  // through `ComputeContext`.
   void ingest(const std::string& symbol,
               const std::string& eventType,
-              const engine::FieldSource& fields);
+              const engine::FieldSource& fields,
+              std::int64_t eventTimeNs);
 
   // ENC-1005 / SPEC D3. The single routing decision for every value this
   // Dispatcher hands to a subscriber: pool post (the default, unchanged) or an
@@ -316,7 +358,8 @@ private:
                               const std::string& field,
                               const std::vector<double>& history,
                               bool elide = false,
-                              const std::unordered_set<std::string>* readKeys = nullptr);
+                              const std::unordered_set<std::string>* readKeys = nullptr,
+                              std::int64_t eventTimeNs = 0);
 
 private:
   // Per-field history buffers per (symbol, field)

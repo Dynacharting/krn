@@ -3,8 +3,8 @@
 
 namespace krn {
 
-GroupSplit::GroupSplit(Factory makeChild)
-  : makeChild_(std::move(makeChild)) {}
+GroupSplit::GroupSplit(Factory makeChild, bool deliverToChild)
+  : makeChild_(std::move(makeChild)), deliverToChild_(deliverToChild) {}
 
 void GroupSplit::onValue(const StreamValue& sv) {
   if (!makeChild_) return;
@@ -22,6 +22,13 @@ void GroupSplit::onValue(const StreamValue& sv) {
   // Slow path: upgrade to unique_lock for first-time symbol insertion
   if (!child) {
     std::unique_lock lk(mx_);
+    // ENC-1833: a value queued before teardown can arrive after shutdown()
+    // cleared children_. Building a child then would subscribe a Listener
+    // nothing will ever shut down. The flag is read under the same exclusive
+    // lock that builds children and that shutdown() sets it under, so no child
+    // is built once shutdown() holds mx_. A child built just before that is in
+    // children_ and is shut down by that same shutdown().
+    if (stopping_) return;
     // Double-check under exclusive lock
     auto [it, inserted] = children_.emplace(sv.symbol, nullptr);
     if (inserted) {
@@ -48,11 +55,13 @@ void GroupSplit::onValue(const StreamValue& sv) {
     child = it->second;
   }
 
-  if (child) child->onValue(sv);
+  // ENC-1822: a self-clocked child was only to be materialized for this key.
+  if (child && deliverToChild_) child->onValue(sv);
 }
 
 void GroupSplit::shutdown() noexcept {
   std::unique_lock lk(mx_);
+  stopping_ = true;
   for (auto& [_, node] : children_) {
     if (node) node->shutdown();
   }

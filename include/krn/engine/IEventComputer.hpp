@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -15,10 +16,18 @@ namespace krn::engine {
 
 // Invocation context passed to every IEventComputer::compute() call.
 // ComputeContext is deliberately lightweight so connectors can mock it in unit tests.
+//
+// `eventTimeNs` (ENC-1760) is the event time of the tick being computed — the
+// value the Dispatcher stamps on every StreamValue this tick produces, 0 when
+// the ingress supplied none. A computer that calls
+// `Dispatcher::notifyListeners` synchronously from `compute()` gets it stamped
+// on its value automatically; one that delivers later, off the ingress call,
+// passes it to the four-argument overload.
 struct ComputeContext {
-  AtomicStore*    store      { nullptr };
-  Dispatcher*     dispatcher { nullptr };
-  rt::ThreadPool* pool       { nullptr };
+  AtomicStore*    store       { nullptr };
+  Dispatcher*     dispatcher  { nullptr };
+  rt::ThreadPool* pool        { nullptr };
+  std::int64_t    eventTimeNs { 0 };
 };
 
 // Computers materialize derived values (TA, aggregates, etc.) from an inbound
