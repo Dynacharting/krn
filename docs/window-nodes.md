@@ -76,15 +76,25 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   merged output then equals a run that saw only the newer copy. Unkeyed values
   still append. The re-sends are bounded by the window's `latenessMs`. Every
   other node either keeps the last value per input (`Pack`, `Aggregate`) or
-  keeps no state.
+  keeps no state. `fn` still sees at most 1000 entries (`MAX_ACC`), the window
+  ending at each output's own entry; the Worker holds 2000 so it can recompute
+  those windows. A re-send more than 1000 entries back is dropped and counted
+  in `worker.late_dropped`, never miscounted.
+- **A rollup's period must be a whole multiple of the upstream grid.** A
+  re-sent upstream bar carries the event time of its newest value, so with a
+  period that does not divide evenly (60 s into 30 s or 90 s) it can land in a
+  different bucket from its first copy and be counted twice. Such a
+  `TumblingWindow` is refused at build.
 - **Refused: several different values under one key into a per-key node.** An
   `Aggregate` forwards a tuple member by member, all under one bucket key
   (join-correctness SPEC Q5), and a multi-output `Tee` sends one input down
-  every branch. Fed keyed input, either gives several values under one key,
+  every branch, as does a `Let` binding read by two or more `Ref`s. Fed keyed
+  input (even through a mid-chain `Listener`), each gives several values under one key,
   which a `Worker` or `TumblingWindow` cannot tell from a re-send. Such a tree
   is refused at build, naming the `Aggregate`/`Tee`. Use `Pack` (one record
-  per bucket) instead, or bucket below the join. The refusal can be lifted once
-  Q5 delivers a tuple as one unit.
+  per bucket) instead, or bucket below the join. The check is structural, so a
+  `Tee` whose branches can never both fire (two exclusive `Filter`s) is refused
+  too. The refusal can be lifted once Q5 delivers a tuple as one unit.
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
   `WARN` per window: it cannot be placed on the grid, and buffering it on a
   feed that stamps no time would grow without bound. **So a live source must
