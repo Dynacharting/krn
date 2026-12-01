@@ -917,9 +917,9 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
 // an arriving value only to its own clock targets, never to a Listener, so a
 // split over `Aggregate(AtomicAccessor, Listener)` must keep delivering: that
 // value is what clocks the accessor (adversarial review, ENC-1822). A timer
-// consumes the value as its clock. Only `Chain` (its head is stages[0]'s) and
-// the push fan-outs `Tee`/`Switch` pass the value on unchanged, and for those
-// the walk continues. A Tee holding a Listener branch beside a branch that
+// consumes the value as its clock. Only `Chain` (the value flows through
+// every stage) and the push fan-outs `Tee`/`Switch` pass the value on, and
+// for those the walk continues. A Tee holding a Listener branch beside a branch that
 // needs the value is the known ENC-1761 limit: neither answer is right, and
 // this one keeps the clock out of the Listener's data.
 bool valueReachesAListener(const rapidjson::Value& spec, int depth = 0) {
@@ -949,23 +949,41 @@ bool valueReachesAListener(const rapidjson::Value& spec, int depth = 0) {
   return false;   // fan-ins, timers, splits and leaf transforms
 }
 
-// ENC-1822 review: does this JSON name a `Ref` anywhere? A GroupSplit builds
-// its child lazily, after the enclosing `Let` builder has returned, so a `Ref`
-// in the child would resolve through a dangling `BindingScope*` (ASan:
-// stack-use-after-return in the Ref builder).
-bool containsRef(const rapidjson::Value& v, int depth = 0) {
+// ENC-1822 review: does this JSON hold a `Ref` that no `Let` INSIDE it binds?
+// A GroupSplit builds its child lazily, after the enclosing `Let` builder has
+// returned, so such a `Ref` would resolve through a dangling `BindingScope*`
+// (ASan: stack-use-after-return in the Ref builder). A `Ref` bound by a `Let`
+// within the child is safe: that scope is created during the lazy build.
+bool containsFreeRef(const rapidjson::Value& v,
+                     std::vector<std::string>& bound, int depth = 0) {
   if (depth > kMaxShapeDepth) return true;   // cannot tell: refuse
-  if (v.IsObject()) {
-    if (v.HasMember("type") && v["type"].IsString() &&
-        std::strcmp(v["type"].GetString(), "Ref") == 0)
-      return true;
-    for (auto m = v.MemberBegin(); m != v.MemberEnd(); ++m)
-      if (containsRef(m->value, depth + 1)) return true;
-  } else if (v.IsArray()) {
+  if (v.IsArray()) {
     for (const auto& e : v.GetArray())
-      if (containsRef(e, depth + 1)) return true;
+      if (containsFreeRef(e, bound, depth + 1)) return true;
+    return false;
   }
-  return false;
+  if (!v.IsObject()) return false;
+  const char* t = (v.HasMember("type") && v["type"].IsString())
+                      ? v["type"].GetString() : "";
+  if (std::strcmp(t, "Ref") == 0) {
+    if (!v.HasMember("name") || !v["name"].IsString()) return true;
+    const std::string name = v["name"].GetString();
+    for (const auto& b : bound) if (b == name) return false;
+    return true;
+  }
+  std::size_t pushed = 0;
+  if (std::strcmp(t, "Let") == 0 && v.HasMember("bindings") &&
+      v["bindings"].IsObject()) {
+    for (auto m = v["bindings"].MemberBegin(); m != v["bindings"].MemberEnd(); ++m) {
+      bound.emplace_back(m->name.GetString());
+      ++pushed;
+    }
+  }
+  bool found = false;
+  for (auto m = v.MemberBegin(); m != v.MemberEnd() && !found; ++m)
+    found = containsFreeRef(m->value, bound, depth + 1);
+  bound.resize(bound.size() - pushed);
+  return found;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1756,14 +1774,16 @@ void registerBuiltinNodeTypes() {
       // ENC-1822 review: the child is built LAZILY, after every enclosing
       // builder has returned — including a `Let`'s, whose binding scope lives
       // on that builder's stack. A `Ref` in the child would resolve through a
-      // dangling pointer. Refuse it at build time rather than crash later.
-      if (containsRef(v["child"]))
+      // dangling pointer. Refuse it at build time rather than crash later. A
+      // `Ref` bound by a `Let` inside the child itself is fine.
+      std::vector<std::string> boundInChild;
+      if (containsFreeRef(v["child"], boundInChild))
         throw std::runtime_error(
-          "GroupSplit: 'child' may not contain a 'Ref'. The child is built per "
-          "key, when the first value for that key arrives, which is after the "
-          "enclosing 'Let' has finished building, so its bindings cannot be "
-          "resolved there. Put the split inside the binding instead "
-          "(ENC-1822).");
+          "GroupSplit: 'child' may not contain a 'Ref' to a binding made "
+          "outside it. The child is built per key, when the first value for "
+          "that key arrives, which is after the enclosing 'Let' has finished "
+          "building, so its bindings cannot be resolved there. Put the 'Let' "
+          "inside the split's child instead (ENC-1822).");
 
       // Deep-copy so the factory lambda owns the JSON independently of the
       // caller's stack-local Document.
