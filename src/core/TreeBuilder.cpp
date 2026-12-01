@@ -716,6 +716,22 @@ public:
     return anyBoundTargetAdvancesClock_;
   }
 
+  // ENC-1764: a fan-in (`Aggregate`, `Pack`) is built behind this node, so it
+  // is what the warm-up ledger records under the fan-in's type. Satisfied
+  // only when every root that reports is; `nullopt` when none reports.
+  std::optional<bool> warmupSatisfied() const noexcept override {
+    if (stopping_.load(std::memory_order_acquire)) return std::nullopt;
+    std::optional<bool> out;
+    for (const auto& r : roots_) {
+      if (!r) continue;
+      const auto s = r->warmupSatisfied();
+      if (!s) continue;
+      if (!*s) return false;
+      out = true;
+    }
+    return out;
+  }
+
   void onValue(const krn::StreamValue& sv) override {
     // The clock tick. Empty for every fan-in whose inputs are all Listeners
     // (45 of the 52 `node`+`pipeline` corpus entries), which is exactly the
@@ -1059,7 +1075,11 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
       "specs/2026-09-20-krn-join-correctness section 5 Q3).");
 
   if (const auto* builder = krn::engine::NodeTypeRegistry::find(type)) {
-    return (*builder)(v, defaultStreamKey, deps, downstream);
+    auto node = (*builder)(v, defaultStreamKey, deps, downstream);
+    // ENC-1764: the one place every JSON-built node passes, so recording here
+    // covers plugin types with no change to their builders.
+    if (deps.warmup) deps.warmup->record(type, v, node);
+    return node;
   }
   throw std::runtime_error("TreeBuilder: unknown node type '" + type + "'");
 }
