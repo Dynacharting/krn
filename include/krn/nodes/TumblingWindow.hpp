@@ -29,10 +29,12 @@ namespace krn {
 //
 // The clock is the window's, not each symbol's: the latest event time any
 // value has shown (the same single clock the wall-clock timer was). So a value
-// of one symbol closes the open bucket for every symbol, and a joined
-// time-message or heartbeat source flowing into the window closes a quiet
-// bucket — the data-side answer to "quiet buckets never close" (D-f, P1).
-// Nothing else closes one: with no later data, the last bucket stays open.
+// of one symbol closes the open bucket for every symbol. Nothing else closes
+// one: with no later data, the last bucket stays open. The data-side answer to
+// "quiet buckets never close" (D-f, P1) is a joined time-message or heartbeat
+// source — but the tree shape that routes one into a window is manifest
+// authoring this node does not provide, and a heartbeat value that does reach
+// the window today is buffered and emitted under its own symbol like any other.
 //
 // A value older than the clock (out of order) does not move the clock; it is
 // buffered into the OPEN bucket, exactly as a value arriving late was buffered
