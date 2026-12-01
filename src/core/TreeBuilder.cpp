@@ -1818,6 +1818,25 @@ void registerBuiltinNodeTypes() {
           bool keyed = false;
           for (const auto& br : b) keyed = keyed || !br.second.mayKeys.empty();
           if (keyed) out.memberwiseAt = std::string(memberwiseType) + " at " + path;
+        } else if (!memberwiseType && out.memberwiseAt.empty()) {
+          // Switch (ENC-1840 review): it routes each input value to ONE case,
+          // so cases that only pass the routed value's keys on are fine. But a
+          // case that buckets for itself — its own source (a Listener head, a
+          // Ref) or its own window over the values routed to it — emits per
+          // bucket on its own, and beside any other keyed case two different
+          // values reach the output under one key.
+          int keyedCases = 0;
+          bool ownBuckets = false;
+          for (const auto& br : b) {
+            if (br.second.mayKeys.empty()) continue;
+            ++keyedCases;
+            const bool passThrough = br.second.declaredAt == in.declaredAt &&
+                                     br.second.mayKeys == in.mayKeys;
+            ownBuckets = ownBuckets || !passThrough;
+          }
+          if (keyedCases >= 2 && ownBuckets)
+            out.memberwiseAt = "Switch at " + path +
+                               " (two or more cases emit keyed values of their own)";
         }
         return out;
       };
