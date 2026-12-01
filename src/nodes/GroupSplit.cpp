@@ -3,8 +3,8 @@
 
 namespace krn {
 
-GroupSplit::GroupSplit(Factory makeChild)
-  : makeChild_(std::move(makeChild)) {}
+GroupSplit::GroupSplit(Factory makeChild, bool deliverToChild)
+  : makeChild_(std::move(makeChild)), deliverToChild_(deliverToChild) {}
 
 void GroupSplit::onValue(const StreamValue& sv) {
   if (!makeChild_) return;
@@ -48,7 +48,8 @@ void GroupSplit::onValue(const StreamValue& sv) {
     child = it->second;
   }
 
-  if (child) child->onValue(sv);
+  // ENC-1822: a self-clocked child was only to be materialized for this key.
+  if (child && deliverToChild_) child->onValue(sv);
 }
 
 void GroupSplit::shutdown() noexcept {
