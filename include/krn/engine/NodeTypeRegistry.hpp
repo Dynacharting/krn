@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 #include <rapidjson/document.h>
+#include "krn/OutputKey.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
 
@@ -19,6 +20,12 @@ using NodeBuilderFn = std::function<std::shared_ptr<INode>(
     const std::string&      defaultStreamKey,
     const tree::Deps&       deps,
     std::shared_ptr<INode>  downstream)>;
+
+// ENC-1763: a node type's output-key declaration (krn/OutputKey.hpp), a
+// function of the node's own JSON spec. It may throw on a spec it cannot
+// read; the build refuses the request with that message.
+using NodeOutputKeysFn =
+    std::function<std::vector<OutputKey>(const rapidjson::Value& spec)>;
 
 class NodeTypeRegistry {
 public:
@@ -76,9 +83,14 @@ public:
   static void clear() {
     std::lock_guard lk(mx());
     map().clear();
+    keyDecls().clear();
   }
 
 private:
+  static std::unordered_map<std::string, NodeOutputKeysFn>& keyDecls() {
+    static std::unordered_map<std::string, NodeOutputKeysFn> m;
+    return m;
+  }
   static std::unordered_map<std::string, NodeBuilderFn>& map() {
     static std::unordered_map<std::string, NodeBuilderFn> m;
     return m;
