@@ -1285,6 +1285,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       "Record (Pack) producer, but this request declares no 'Pack' node "
       "(SPEC specs/2026-11-30-manifest-view-plan D13)");
 
+  // ENC-1763 / chart-fill SPEC D-k — the output keys the tree's bucketing
+  // nodes declare, resolved and validated. STRUCTURAL like the checks around
+  // it: a tree with two event-time keys is refused before any node is built.
+  std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq);
+
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
   // ENC-1336 / SPEC §5 Q7, D5 as amended — A FAN-IN IS NOT A PIPELINE STAGE
@@ -1486,6 +1491,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   BuiltChain out;
   out.head      = head;
   out.keepAlive = std::move(keepAlive);
+  out.keys      = std::move(outputKeys);
   return out;
 }
 
@@ -1609,6 +1615,23 @@ void registerBuiltinNodeTypes() {
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
                                               downstream);
     });
+
+  // ENC-1763 / chart-fill SPEC D-k — the nodes that BUCKET declare their key.
+  // `BucketTime` and `TumblingWindow` stamp every output with the start of its
+  // event-time bucket (`bucketStartMs`), so each declares the one event-time key
+  // `time` with its period as the grid. `Interval` stamps no bucket and declares
+  // none. The period is read exactly as the builders read it; a missing or
+  // out-of-range one declares nothing here and the builder refuses it.
+  {
+    const krn::engine::NodeOutputKeysFn eventTimeBucketKey =
+      [](const rapidjson::Value& v) -> std::vector<OutputKey> {
+        const int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        if (ms <= 0 || ms > 3600000) return {};
+        return {OutputKey::eventTimeBucket(ms)};
+      };
+    NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
+    NodeTypeRegistry::declareOutputKeys("TumblingWindow", eventTimeBucketKey);
+  }
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream
   // emit (typically from TumblingWindow), applies `fn` from the shared

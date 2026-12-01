@@ -884,6 +884,14 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         w.String(labels.kind->data(),
                  static_cast<::rapidjson::SizeType>(labels.kind->size()));
       }
+      // ENC-1763 / chart-fill SPEC D-k: the tree's resolved output keys, in
+      // the JSON shape of treaty `[]dataplane.v1.StreamKey`, for the agent to
+      // copy into StreamSchema.keys. Only when the tree buckets, so an
+      // unbucketed request's ack keeps its exact shape.
+      if (!built.keys.empty()) {
+        w.Key("keys");
+        krn::writeOutputKeysJson(w, built.keys);
+      }
       w.EndObject();
 
       KRN_METRIC_HIT("ws.subscribe");
