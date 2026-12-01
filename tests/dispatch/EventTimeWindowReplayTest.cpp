@@ -248,6 +248,21 @@ TEST(EventTimeWindowReplay, ATimerOnATimersBindPathIsRefused) {
             {"type":"BucketTime","ms":60000,
              "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
             {"type":"Listener","streamKey":"BTC","field":"qty"}]}}})",
+    // A Listener under the INNER timer: refusing must still unsubscribe it.
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Interval","ms":60000,
+          "child":{"type":"BucketTime","ms":60000,
+            "child":{"type":"Aggregate","arity":2,"inputs":[
+              {"type":"Listener","streamKey":"BTC","field":"qty"},
+              {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Interval","ms":60000,
+          "child":{"type":"Aggregate","arity":2,"inputs":[
+            {"type":"BucketTime","ms":60000,
+             "child":{"type":"Aggregate","arity":2,"inputs":[
+               {"type":"Listener","streamKey":"BTC","field":"qty"},
+               {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}},
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})",
   };
   for (const char* json : kShapes) {
     AtomicStore store;
@@ -283,4 +298,45 @@ TEST(EventTimeWindowReplay, OneTimerBehindAJoinStillBuilds) {
         {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})";
   const auto out = replay(kJoin, 0, 60 * kMinMs);
   EXPECT_FALSE(out.empty());
+}
+
+// A timer shuts down the subtree it was built with: a Listener under its
+// "child" is unsubscribed on teardown (before, it stayed registered with the
+// Dispatcher — walked on every tick — after the request was gone).
+TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,
+      "child":{"type":"Aggregate","arity":2,"inputs":[
+        {"type":"Listener","streamKey":"BTC","field":"qty"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})");
+  ASSERT_FALSE(d.HasParseError());
+  const std::size_t before = disp.subscriptionCount();
+  auto chain = tree::buildForRequest(d, deps, std::make_shared<Sink>());
+  ASSERT_GT(disp.subscriptionCount(), before);
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  EXPECT_EQ(disp.subscriptionCount(), before);
+}
+
+// ENC-1761 review finding: a timer inside a nested join, beside a Listener,
+// must still be clocked by the data. The clock walk used to see the sibling
+// Listener, call the whole input self-clocked and leave the timer dead (0
+// outputs; on master its wall-clock thread drove it).
+TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
+  constexpr const char* kNested = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"Aggregate","arity":2,"inputs":[
+        {"type":"BucketTime","ms":60000,
+         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+        {"type":"Listener","streamKey":"BTC","field":"px"}]},
+      {"type":"Listener","streamKey":"BTC","field":"px"}]}})";
+  const auto out = replay(kNested, 0, 60 * kMinMs);
+  EXPECT_FALSE(out.empty()) << "the nested BucketTime was never clocked";
 }
