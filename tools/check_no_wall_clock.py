@@ -5,6 +5,9 @@ Gate: no node source (src/nodes/, include/krn/nodes/) names a clock or a timed
 wait. Comments and string literals are stripped first, so prose that explains
 the rule ("the wall clock used to ...") does not trip it; code does.
 
+Scope: the node directories only, as the ticket asks. A node that calls a
+helper elsewhere which reads the clock is not caught here; review covers that.
+
 Exit 0 pass, 1 violation, 2 could not run (no node sources found — a gate that
 scans nothing must not pass). `--selftest` runs the matcher against inputs that
 violate it and inputs that must not, and needs no source tree.
@@ -32,8 +35,8 @@ FORBIDDEN = [
     (re.compile(r"\b(microsec|second)_clock\b|\bposix_time\s*::\s*\w*clock"), "a boost clock"),
     (re.compile(r"\bclock_gettime\s*\(|\bgettimeofday\s*\(|\btimespec_get\s*\("), "a C clock call"),
     # time(...) / clock() — bare, std:: or :: qualified; not a member (x.time()).
-    (re.compile(r"(?:(?<![\w.>:])|(?<=std::)|(?<![\w:])(?<=::))time\s*\(\s*(nullptr|NULL|0|&\w+)?\s*\)"), "a C clock call (time)"),
-    (re.compile(r"(?:(?<![\w.>:])|(?<=std::)|(?<![\w:])(?<=::))clock\s*\(\s*\)"), "a C clock call (clock)"),
+    (re.compile(r"(?:^|[^\w.>:]|\bstd::|(?:^|[^\w])::)time\s*\(\s*(nullptr|NULL|0|&\w+)?\s*\)"), "a C clock call (time)"),
+    (re.compile(r"(?:^|[^\w.>:]|\bstd::|(?:^|[^\w])::)clock\s*\(\s*\)"), "a C clock call (clock)"),
 ]
 
 _STRIP = re.compile(
