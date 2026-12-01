@@ -209,6 +209,31 @@ TEST(ChainLifecycle, ASplitInsideANodeChainIsTornDown) {
   }
 }
 
+// A Chain is built tail-first, so a bad EARLIER stage throws after the later
+// ones — a GroupSplit, a Listener — already exist. They must be torn down, or
+// every rejected subscribe leaks a subscription (review of ENC-1829).
+TEST(ChainLifecycle, AFailedChainBuildLeavesNoSubscription) {
+  constexpr const char* kBad = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"Worker","fn":"no_such_fn"},
+      {"type":"GroupSplit","child":{"type":"Listener","field":"qty"}},
+      {"type":"Listener","field":"qty"}]}})";
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(kBad);
+  ASSERT_FALSE(d.HasParseError());
+  const std::size_t before = disp.subscriptionCount();
+  EXPECT_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>()),
+               std::exception);
+  EXPECT_EQ(disp.subscriptionCount() - before, 0u)
+      << "a stage built before the throw stayed subscribed";
+}
+
 // A one-stage Chain is its stage: nothing to own, and it still tears down.
 TEST(ChainLifecycle, AOneStageChainIsUnchanged) {
   constexpr const char* kOne = R"({
