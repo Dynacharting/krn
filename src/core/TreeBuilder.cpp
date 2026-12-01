@@ -803,8 +803,9 @@ private:
 // their `onValue` was a no-op. Now there is no timer: their `onValue` IS their
 // clock — the event time of each value their upstream delivers is what fires
 // their pulses. So a timer-headed join input must be clocked like any other
-// pull input, or it never fires at all. A `Listener` inside one still makes
-// the whole subtree self-clocked, as before.
+// pull input, or it never fires at all — even when its child holds a
+// `Listener`, which drives only itself (the timer answers `false` without
+// descending).
 //
 // `Ref` IS NOT ONE OF THEM, and an earlier draft of this function wrongly said
 // it was. A `Ref`'s own head is a `RefStub` no-op, so clocking it is harmless —
@@ -820,7 +821,8 @@ private:
 // pre-ENC-1290 behaviour exactly, so it is the safe answer when we cannot
 // tell — hence depth overflow -> `true`. Returning a wrong `false` is the
 // harmful direction: it injects the clock where something else already drives
-// the input.
+// the input. (Since ENC-1761 a timer is the exception in the other
+// direction: `true` leaves it dead, so a timer node answers `false` outright.)
 bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (depth > kMaxShapeDepth) return true;
   if (spec.IsArray()) {
@@ -832,6 +834,13 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (spec.HasMember("type") && spec["type"].IsString()) {
     const char* t = spec["type"].GetString();
     if (std::strcmp(t, "Listener")   == 0) return true;
+    // ENC-1761: a timer's only clock is its UPSTREAM's event time, so it must
+    // be clocked whatever its child holds. Its child is driven by its pulses,
+    // and a Listener inside the child is that Listener's own business — it
+    // does not drive the timer. Do not descend: a nested Listener answering
+    // `true` here would leave the timer with no clock at all, dead.
+    if (std::strcmp(t, "Interval")   == 0) return false;
+    if (std::strcmp(t, "BucketTime") == 0) return false;
   }
   for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
     if (declaredInputIsSelfClocked(m->value, depth + 1)) return true;

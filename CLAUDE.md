@@ -205,9 +205,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   argument, not a field (ENC-1760, chart-fill SPEC D-f): `header.tsEventNs` is still not exposed
   as a field; the caller passes it as `onRecord(..., eventTimeNs)` (or `Event::eventTimeNs` on
   `onTick`), and it lands on every `StreamValue::eventTimeNs` the tick produces — raw, builtin,
-  computer-notified, and through every node. The engine reads no timestamp out of a payload. The
-  clock nodes (`BucketTime`, `Interval`, `TumblingWindow`'s close) still run on the wall clock
-  until ENC-1761 and stamp 0 on the pulses they make up.
+  computer-notified, and through every node. The engine reads no timestamp out of a payload.
+  **The window nodes run on that event time, never a clock (ENC-1761, D-f).** `TumblingWindow`,
+  `BucketTime` and `Interval` own no thread and need no pool: the event time of each value
+  delivered to them moves their clock across an epoch-aligned grid (`krn/nodes/EventTimeGrid.hpp`),
+  a bucket closes only when later data passes it, and a pulse carries the time of the value that
+  fired it. A quiet final bucket stays open — join a heartbeat source, don't add a timer. A tree
+  builds on a pool-less Dispatcher (the fill replay shape); the live session alone refuses one.
+  `krn_nodes_no_wall_clock` (`tools/check_no_wall_clock.py`) fails the build's tests on any clock or
+  timed wait in `src/nodes/` or `include/krn/nodes/`.
   Mapping table and the reason for each omission: krn-data's `data/include/krn/data/RecordFieldSource.hpp`.
   Pinned by krn-data's `data/tests/RecordIngressParityTest.cpp` (in `krn_data_tests`; the engine-only
   JSON-free and refusal cases are `tests/dispatch/RecordIngressEngineTest.cpp`), which compares deliveries **in

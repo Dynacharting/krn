@@ -34,10 +34,13 @@ namespace krn {
 // bucket — the data-side answer to "quiet buckets never close" (D-f, P1).
 // Nothing else closes one: with no later data, the last bucket stays open.
 //
-// A value with no event time (0), or one older than the clock (out of order),
-// does not move the clock; it is buffered into the OPEN bucket, exactly as a
-// value arriving late was buffered into the open bucket under the wall clock.
-// Re-keying late stragglers is not this node's job (ENC-1762).
+// A value older than the clock (out of order) does not move the clock; it is
+// buffered into the OPEN bucket, exactly as a value arriving late was buffered
+// into the open bucket under the wall clock. Re-keying late stragglers is not
+// this node's job (ENC-1762). A value with NO event time (0) is dropped, with
+// one warning per window: it cannot be placed on the grid, and on a feed that
+// stamps no time at all buffering it would grow without bound (no bucket
+// would ever close).
 //
 // It reads no clock and owns no thread. The close runs inline, on whichever
 // thread delivered the closing value — the request DAG's strand in
@@ -61,6 +64,7 @@ private:
 
   const std::int64_t periodMs_;
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> warnedUntimed_{false};
 
   // mx_ guards everything below. `downstream_` is guarded (not const) because
   // shutdown() drops it so the buffers and the downstream chain are released

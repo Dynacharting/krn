@@ -989,6 +989,45 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
          "not reach it. " << render(vals);
 }
 
+// ENC-1761 review finding: a timer input whose CHILD holds a Listener must
+// still be clocked. The walk used to descend into the child, find the Listener
+// and call the whole input self-clocked — leaving the timer with no clock at
+// all, so it never fired (measured: 0 outputs over 10 one-second ticks).
+TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
+  const char* kRequest = R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"Interval","ms":1000,
+       "child":{"type":"Aggregate","arity":2,"inputs":[
+         {"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"},
+         {"type":"Listener","streamKey":"AAPL","field":"bb"}]}},
+      {"type":"AtomicAccessor","streamKey":"AAPL","field":"cc"}]}
+  })";
+  store_.set("AAPL", "aa", 5.0);
+  store_.set("AAPL", "cc", 7.0);
+
+  rapidjson::Document d;
+  d.Parse(kRequest);
+  ASSERT_FALSE(d.HasParseError());
+  auto sink = std::make_shared<Sink>();
+  tree::BuiltChain chain;
+  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
+
+  for (int n = 0; n < 10; ++n)
+    tick("AAPL", {{"bb", 1.0 + n}, {"lastPrice", 99.0}}, kT0Ns + n * kSecondNs);
+  pool_->drain();
+  const auto vals = sink->values();
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+
+  bool sawTimerBranch = false;
+  for (double v : vals) if (v == 5.0) sawTimerBranch = true;
+  EXPECT_TRUE(sawTimerBranch)
+      << "the Interval input never fired: a Listener inside its child made "
+         "the input 'self-clocked' and the head clock never reached it. "
+      << render(vals);
+}
+
 // The other half of the pair: the timer's `onValue` is its clock. An untimed
 // value moves nothing; a value past a boundary fires the child once. Before
 // ENC-1761 this pinned the opposite (an `onValue` no-op).

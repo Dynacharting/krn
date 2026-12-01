@@ -204,6 +204,10 @@ void WsBridge::handleSubscribe(const std::string& connId, const rapidjson::Docum
     deps.dispatcher = dispatcher_.get();
 
     try {
+      // ENC-1761: buildForRequest accepts a pool-less build (the fill replay
+      // shape); a socket-facing bridge does not run a DAG on its read thread.
+      if (!deps.pool)
+        throw std::runtime_error("subscribe: missing dispatcher/pool");
       auto built = krn::tree::buildForRequest(rq, deps, terminal);
 
       {

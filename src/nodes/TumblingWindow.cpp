@@ -46,6 +46,20 @@ void TumblingWindow::onValue(const StreamValue& sv) {
   std::shared_ptr<INode> ds;
   std::int64_t closedStartMs = 0;
 
+  // An untimed value (eventTimeNs == 0) has no place on an event-time grid:
+  // it cannot say which bucket it belongs to, and nothing it carries can ever
+  // close one. Buffering it would grow without bound on a feed that stamps no
+  // time at all (every bucket stays open forever), so it is dropped — loudly,
+  // once per window, so a source that forgot to stamp event time is visible.
+  if (sv.eventTimeNs == 0) {
+    if (!warnedUntimed_.exchange(true, std::memory_order_relaxed))
+      krn::util::logger().log(krn::util::LogLevel::Warn,
+        "TumblingWindow: dropping values with no event time; the window runs "
+        "on event time only (chart-fill D-f) — stamp Event::eventTimeNs at ingress",
+        {{"symbol", sv.symbol}});
+    return;
+  }
+
   {
     std::lock_guard<std::mutex> lk(mx_);
     if (!downstream_) return;   // shut down
