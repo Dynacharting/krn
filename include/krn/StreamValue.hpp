@@ -155,8 +155,9 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 //   * a value sampled on a clock (AtomicAccessor) carries the clock's;
 //   * a window (TumblingWindow) carries the latest event time it buffered.
 //
-// A pulse from `BucketTime` / `Interval` carries the event time of the value
-// that fired it (ENC-1761).
+// A pulse from `BucketTime` / `Interval` carries the latest event time of the
+// bucket it reports — the data it sampled, not the later value that closed it
+// (ENC-1761).
 //
 // **0 means "no event time"** — an ingress that supplied none. The engine names no timestamp field and reads no
 // payload to find one: the connector that knows its feed hands the time over.

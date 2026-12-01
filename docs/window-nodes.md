@@ -122,15 +122,29 @@ a future `EmitOnEmpty` config addition.
 ## BucketTime and Interval
 
 Pulse sources on the same event-time grid. Their upstream (the head
-`Listener`, or a fan-in's clock) moves their clock: each epoch-aligned boundary
-the data's time crosses fires one pulse into `child` — k pulses for a gap of k
-boundaries, nothing before the first timed value, nothing in a quiet stretch.
-A `BucketTime` pulse carries the `bucketStartMs` of the bucket it closed; an
-`Interval` pulse carries none. Both carry the event time of the value that
-fired them, and both sample a pull child (an `AtomicAccessor`) at the clock
-(ENC-1335). `Interval` "fires every N seconds of event time" (D-f), so its
+`Listener`, or a fan-in's clock) moves their clock. **One pulse per bucket that
+had data**, sampled as of that bucket's last value and delivered when a later
+value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
+
+- **No look-ahead.** The value that closes a bucket belongs to the next one,
+  and the Dispatcher has already written it to the store when it arrives — so
+  the pull child (an `AtomicAccessor`) is sampled at *every* value, on the
+  clock's thread (ENC-1335), and the bucket keeps its latest sample. A minute's
+  bar shows that minute's last value, never the next minute's first.
+- **Empty buckets fire nothing**, exactly as `TumblingWindow` emits nothing for
+  them. A gap of k boundaries is one pulse (the bucket that had data), so the
+  work per value is bounded whatever the timestamp jump. Flat bars across a
+  quiet stretch come from joining a heartbeat source — gaps are data problems
+  first.
+- Untimed values are dropped (one warning); a late value joins the open bucket
+  without moving its clock or its time backwards; a quiet final bucket stays
+  open.
+
+A `BucketTime` pulse carries the `bucketStartMs` of its bucket; an `Interval`
+pulse carries none. Both carry the bucket's latest event time. `Interval`'s
 grid is epoch-aligned too: a start-relative grid would move with wherever a
-replay began. Neither owns a thread or needs a pool.
+replay began. The cost of no look-ahead is one store read per value rather than
+per period. Neither owns a thread or needs a pool.
 
 ### Resource caps
 

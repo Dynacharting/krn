@@ -1404,9 +1404,9 @@ void registerBuiltinNodeTypes() {
       return std::make_shared<Interval>(std::chrono::milliseconds(ms), child);
     });
 
-  // BucketTime pulses once per period boundary of EVENT time the data crosses
-  // (e.g. ms=60000 pulses as the data passes each minute), stamping each pulse
-  // with the bucket it closed. Same JSON shape as Interval.
+  // BucketTime pulses once per period bucket of EVENT time that had data
+  // (e.g. ms=60000: one pulse per minute of data, sampled as of its last
+  // value), stamping each pulse with its bucket. Same JSON shape as Interval.
   NodeTypeRegistry::registerNodeType("BucketTime",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
