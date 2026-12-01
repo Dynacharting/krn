@@ -1128,108 +1128,6 @@ bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
 }
 } // namespace
 
-// ENC-1763 / chart-fill SPEC D-k — the resolved output keys of a request.
-//
-// A generic walk, like `requestDeclaresPack`: every object with a string
-// `type` under `node` and `pipeline`/`stages`, at any depth, is a node, and its
-// type's declaration (`NodeTypeRegistry::declareOutputKeys`) is asked for its
-// keys. It knows no node type's shape, so a `GroupSplit` child (built lazily,
-// after the ack), a `Let` binding and a fan-in input are all reached, and a new
-// type declares keys with no change here.
-//
-// MERGING. One key per name. Two declarations of the same key that are
-// identical are one key — an OHLC `Pack` of four 1-minute `BucketTime`s has one
-// `time` key, not four. Two that differ are refused, and so are two distinct
-// event-time keys under any names: a region selects history by ONE event-time
-// range (SPEC D-l, treaty StreamSchema.keys), and an output stamped by two
-// event-time grids has no single bucket.
-//
-// Unlike the Pack scan, a request nested past the bound is REFUSED rather than
-// truncated: an unreported key would be a silent wrong schema.
-namespace {
-constexpr int kMaxKeyScanDepth = 128;
-
-struct KeyResolution {
-  std::vector<krn::OutputKey> keys;
-  std::vector<std::string>    declaredAt;   // path of each key's first declarer
-};
-
-void addOutputKey(KeyResolution& r, const krn::OutputKey& k,
-                  const std::string& path) {
-  for (std::size_t i = 0; i < r.keys.size(); ++i) {
-    const auto& have = r.keys[i];
-    if (have == k) return;   // the same key, declared again
-    if (have.eventTime && k.eventTime)
-      throw std::runtime_error(
-        "buildForRequest: two event-time output keys, '" + have.name + "' (at " +
-        r.declaredAt[i] + ") and '" + k.name + "' (at " + path + ") — an output "
-        "has at most one event-time key (chart-fill SPEC D-k, D-l)");
-    if (have.name == k.name)
-      throw std::runtime_error(
-        "buildForRequest: output key '" + k.name + "' is declared differently "
-        "at " + r.declaredAt[i] + " and at " + path + " — one output has one "
-        "value per key, so its declarations must agree (chart-fill SPEC D-k)");
-  }
-  r.keys.push_back(k);
-  r.declaredAt.push_back(path);
-}
-
-void collectOutputKeys(const rapidjson::Value& v, const std::string& path,
-                       int depth, KeyResolution& r) {
-  if (depth > kMaxKeyScanDepth)
-    throw std::runtime_error(
-      "buildForRequest: request nests deeper than " +
-      std::to_string(kMaxKeyScanDepth) + " levels at " + path +
-      "; its output keys cannot be resolved");
-  if (v.IsObject()) {
-    auto t = v.FindMember("type");
-    if (t != v.MemberEnd() && t->value.IsString()) {
-      const std::string type = t->value.GetString();
-      if (auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type)) {
-        const std::string where = "node type '" + type + "' at " + path;
-        std::vector<krn::OutputKey> declared;
-        try {
-          declared = decl(v);
-        } catch (const std::exception& ex) {
-          throw std::runtime_error("buildForRequest: " + where +
-                                   ": its output-key declaration failed: " + ex.what());
-        }
-        for (const auto& k : declared) {
-          krn::validateOutputKey(k, "buildForRequest: " + where);
-          addOutputKey(r, k, path);
-        }
-      }
-    }
-    for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it)
-      collectOutputKeys(it->value, path + "." + it->name.GetString(), depth + 1, r);
-  } else if (v.IsArray()) {
-    const auto arr = v.GetArray();
-    for (rapidjson::SizeType i = 0; i < arr.Size(); ++i)
-      collectOutputKeys(arr[i], path + "[" + std::to_string(i) + "]", depth + 1, r);
-  }
-}
-} // namespace
-
-std::vector<krn::OutputKey> resolveOutputKeys(const rapidjson::Value& request) {
-  KeyResolution r;
-  if (!request.IsObject()) return {};
-  // `node` first: its subtree is upstream of the pipeline (ENC-1290). Then
-  // the pipeline exactly as `buildForRequest` picks it — the FIRST of
-  // `pipeline` / `stages` that is an array — so a spelling that is never built
-  // declares nothing.
-  auto node = request.FindMember("node");
-  if (node != request.MemberEnd() && node->value.IsObject())
-    collectOutputKeys(node->value, "node", 1, r);
-  for (const char* k : {"pipeline", "stages"}) {
-    auto it = request.FindMember(k);
-    if (it != request.MemberEnd() && it->value.IsArray()) {
-      collectOutputKeys(it->value, k, 1, r);
-      break;
-    }
-  }
-  return std::move(r.keys);
-}
-
 // High-level entry: request JSON -> Listener head wired into optional pipeline -> terminal
 BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
                            const Deps&                  depsIn,
@@ -1639,6 +1537,132 @@ void registerBuiltinNodeTypes() {
       };
     NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
     NodeTypeRegistry::declareOutputKeys("TumblingWindow", eventTimeBucketKey);
+  }
+
+  // ENC-1763 — how keys flow through the engine's COMBINATORS (the rule is in
+  // krn/KeyFlow.hpp). Each mirrors where its builder sends values; the leaf
+  // types (`Worker`, `Expr`, `Field`, `Filter`, `VectorReducer`,
+  // `AtomicAccessor`) need nothing, because a node that neither buckets nor
+  // combines passes its input's keys on, and `TumblingWindow` needs only its
+  // declaration above.
+  {
+    using krn::KeyFlowContext;
+    using krn::KeyFlowState;
+    using Branches = std::vector<std::pair<std::string, KeyFlowState>>;
+
+    // A Listener is a SOURCE: it emits the Dispatcher's raw values, whatever
+    // reached it (in a Chain, the thing before it only clocks it).
+    NodeTypeRegistry::declareKeyFlow("Listener",
+      [](const rapidjson::Value&, const KeyFlowState&, KeyFlowContext&,
+         const std::string&) { return KeyFlowState{}; });
+
+    // The timers' upstream only moves their clock; the child receives the
+    // PULSES. A BucketTime pulse carries its bucket, an Interval pulse none.
+    NodeTypeRegistry::declareKeyFlow("BucketTime",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowState pulse = ctx.declared(v, path);
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? pulse : ctx.flow(c->value, pulse, path + ".child");
+      });
+    NodeTypeRegistry::declareKeyFlow("Interval",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? KeyFlowState{}
+                                  : ctx.flow(c->value, KeyFlowState{}, path + ".child");
+      });
+
+    // Chain: stages[0] receives the input, each later stage the one before.
+    NodeTypeRegistry::declareKeyFlow("Chain",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowState st = in;
+        auto s = v.FindMember("stages");
+        if (s == v.MemberEnd() || !s->value.IsArray()) return st;
+        const auto arr = s->value.GetArray();
+        for (rapidjson::SizeType i = 0; i < arr.Size(); ++i)
+          st = ctx.flow(arr[i], st, path + ".stages[" + std::to_string(i) + "]");
+        return st;
+      });
+
+    // Branches that all receive the input and all feed one output.
+    auto arrayBranches = [](const char* member) {
+      return [member](const rapidjson::Value& v, const KeyFlowState& in,
+                      KeyFlowContext& ctx, const std::string& path) {
+        Branches b;
+        auto m = v.FindMember(member);
+        if (m != v.MemberEnd() && m->value.IsArray()) {
+          const auto arr = m->value.GetArray();
+          for (rapidjson::SizeType i = 0; i < arr.Size(); ++i) {
+            const std::string p = path + "." + member + "[" + std::to_string(i) + "]";
+            b.emplace_back(p, ctx.flow(arr[i], in, p));
+          }
+        }
+        if (std::strcmp(member, "cases") == 0) {   // Switch's fallback branch
+          auto d = v.FindMember("default");
+          if (d != v.MemberEnd())
+            b.emplace_back(path + ".default", ctx.flow(d->value, in, path + ".default"));
+        }
+        return ctx.merge(b);
+      };
+    };
+    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs"));
+    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases"));
+    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs"));
+
+    NodeTypeRegistry::declareKeyFlow("Pack",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        Branches b;
+        auto f = v.FindMember("fields");
+        if (f != v.MemberEnd() && f->value.IsObject())
+          for (auto it = f->value.MemberBegin(); it != f->value.MemberEnd(); ++it) {
+            const std::string p = path + ".fields." + it->name.GetString();
+            b.emplace_back(p, ctx.flow(it->value, in, p));
+          }
+        return ctx.merge(b);
+      });
+
+    // GroupSplit routes each value into a per-group child built from one
+    // JSON, so the child's flow is every group's flow (and is reported at
+    // subscribe, though the child is built lazily).
+    const krn::engine::NodeKeyFlowFn splitFlow =
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? in : ctx.flow(c->value, in, path + ".child");
+      };
+    NodeTypeRegistry::declareKeyFlow("GroupSplit", splitFlow);
+    NodeTypeRegistry::declareKeyFlow("SymbolSplit", splitFlow);
+
+    // Let: the body receives the input; each binding, built only when a Ref
+    // names it, is fed the same input in the Let's enclosing scope.
+    NodeTypeRegistry::declareKeyFlow("Let",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto bnd  = v.FindMember("bindings");
+        auto body = v.FindMember("body");
+        if (bnd == v.MemberEnd() || body == v.MemberEnd()) return in;
+        ctx.enterScope(bnd->value, in, path);
+        KeyFlowState out;
+        try {
+          out = ctx.flow(body->value, in, path + ".body");
+        } catch (...) {
+          ctx.leaveScope();
+          throw;
+        }
+        ctx.leaveScope();
+        return out;
+      });
+    NodeTypeRegistry::declareKeyFlow("Ref",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto n = v.FindMember("name");
+        return (n == v.MemberEnd() || !n->value.IsString())
+                 ? KeyFlowState{}
+                 : ctx.ref(n->value.GetString(), path);
+      });
   }
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream
