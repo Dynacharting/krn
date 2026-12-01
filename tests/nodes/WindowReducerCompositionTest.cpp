@@ -51,44 +51,29 @@ private:
 
 } // namespace
 
-// End-to-end: 10 values pushed in one window → VectorReducer(max) → 5.0.
-// Period = 100ms; we sleep 350ms to reliably catch ≥ 1 boundary.
+// End-to-end: 10 values pushed in one window -> VectorReducer(max) -> 5.0.
+// The window closes on event time (ENC-1761): ten values inside one 100 ms
+// bucket, then one value in the next bucket closes it — exactly one emit.
 TEST(WindowReducerCompositionTest, MaxOverWindowEmitsExpectedScalar) {
-  rt::ThreadPool pool(1);
   auto rec = std::make_shared<ScalarRecorder>();
   auto fn  = FunctionMap::instance().getFunction("max");
   auto reducer = std::make_shared<VectorReducer>(fn, rec);
-  auto window  = std::make_shared<TumblingWindow>(100ms, reducer, &pool);
-  window->start();
+  auto window  = std::make_shared<TumblingWindow>(100ms, reducer);
 
-  // 10 values, max = 5.0 (each value appears twice; the second copies are
-  // also included so the bucket has 10 entries total).
+  constexpr std::int64_t kT0Ns = 1'789'862'400'000'000'000LL;
+  constexpr std::int64_t kMsNs = 1'000'000LL;
   for (int i = 1; i <= 5; ++i) {
-    window->onValue(StreamValue{"NEXO", ArgType{static_cast<double>(i)}});
-    window->onValue(StreamValue{"NEXO", ArgType{static_cast<double>(i)}});
+    window->onValue(StreamValue{"NEXO", ArgType{static_cast<double>(i)}, 0, kT0Ns + i * kMsNs});
+    window->onValue(StreamValue{"NEXO", ArgType{static_cast<double>(i)}, 0, kT0Ns + (i + 50) * kMsNs});
   }
-
-  std::this_thread::sleep_for(350ms);
+  window->onValue(StreamValue{"NEXO", ArgType{-1.0}, 0, kT0Ns + 100 * kMsNs});
 
   auto values = rec->snapshot();
-  ASSERT_GE(values.size(), 1u);
-  // Every emitted scalar in this run must be the max of *that* bucket's
-  // contents. With all 10 pushes landing before the first boundary, the
-  // entire batch goes into one bucket → one emit with max=5.0. If the
-  // alignment split the batch across two boundaries (rare but possible),
-  // each emit is still the max of its bucket, and 5.0 must appear in
-  // *some* frame (the one containing the i=5 push).
-  bool saw_5 = false;
-  for (double v : values) {
-    EXPECT_LE(v, 5.0);
-    EXPECT_GE(v, 1.0);
-    if (v == 5.0) saw_5 = true;
-  }
-  EXPECT_TRUE(saw_5);
+  ASSERT_EQ(values.size(), 1u);
+  EXPECT_DOUBLE_EQ(values[0], 5.0);
 
   window->shutdown();
   reducer->shutdown();
-  pool.shutdown();
 }
 
 // The same shape via TreeBuilder JSON: a Listener clock with a

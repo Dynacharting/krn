@@ -994,7 +994,6 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 // ENC-1761 this pinned the opposite (an `onValue` no-op).
 TEST_F(ComposedChain, TimerOnValueIsItsEventTimeClock) {
   auto child = std::make_shared<Sink>();
-  store_.set("AAPL", "x", 1.0);
 
   Interval interval(std::chrono::milliseconds(1000), child);
   interval.onValue(StreamValue{"AAPL", 42.0});              // untimed
