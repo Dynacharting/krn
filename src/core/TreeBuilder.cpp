@@ -1032,16 +1032,12 @@ std::shared_ptr<krn::INode> buildSimple(const std::string&      streamKey,
   auto accessor =
     std::make_shared<krn::AtomicAccessor>(streamKey, field, deps.store, terminal);
 
+  // ENC-1761 (chart-fill D-f): the poll is every `pollMs` of EVENT time. The
+  // returned head is the Interval, and the values the caller feeds it are what
+  // move its clock — there is no timer and no pool.
   if (pollMs > 0) {
-    krn::rt::ThreadPool* pool = deps.pool;
-    if (!pool && krn::gThreadPool)
-      pool = krn::gThreadPool.get();
-    if (!pool)
-      throw std::runtime_error("buildSimple: no thread pool available");
-    auto interval = std::make_shared<krn::Interval>(
-        std::chrono::milliseconds(pollMs), accessor, pool);
-    interval->start();
-    return interval;
+    return std::make_shared<krn::Interval>(
+        std::chrono::milliseconds(pollMs), accessor);
   }
   return accessor;
 
@@ -1376,11 +1372,6 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("Interval: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("Interval: positive 'ms' required");
@@ -1392,25 +1383,18 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      auto interval = std::make_shared<Interval>(
-          std::chrono::milliseconds(ms), child, pool);
-      interval->start();
-      return interval;
+      // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
+      // values carry the event time that moves this Interval's clock.
+      return std::make_shared<Interval>(std::chrono::milliseconds(ms), child);
     });
 
-  // BucketTime emits ticks aligned to wall-clock period boundaries (e.g.
-  // ms=60000 ticks at every minute boundary regardless of when the node
-  // was constructed). Same JSON shape as Interval — pipelines that need
-  // alignment swap "Interval" for "BucketTime" without other changes.
+  // BucketTime pulses once per period boundary of EVENT time the data crosses
+  // (e.g. ms=60000 pulses as the data passes each minute), stamping each pulse
+  // with the bucket it closed. Same JSON shape as Interval.
   NodeTypeRegistry::registerNodeType("BucketTime",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("BucketTime: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("BucketTime: positive 'ms' required");
@@ -1422,27 +1406,19 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      auto bucket = std::make_shared<BucketTime>(
-          std::chrono::milliseconds(ms), child, pool);
-      bucket->start();
-      return bucket;
+      return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child);
     });
 
   // TumblingWindow taps an upstream scalar stream, buffers per (streamKey)
-  // until each wall-clock-aligned boundary, then emits one
-  // StreamValue{symbol, vector<double>} downstream and clears. Pipeline-
-  // stage shape (no "child" / no "input" key) — wired via the standard
-  // pipeline-array reverse-iteration in buildForRequest; the OUTER caller
-  // passes `downstream`.
+  // until the data's event time crosses into the next period bucket, then
+  // emits one StreamValue{symbol, vector<double>} per symbol downstream and
+  // clears. Pipeline-stage shape (no "child" / no "input" key) — wired via the
+  // standard pipeline-array reverse-iteration in buildForRequest; the OUTER
+  // caller passes `downstream`. No timer thread and no pool (ENC-1761).
   NodeTypeRegistry::registerNodeType("TumblingWindow",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
-       const tree::Deps& deps, std::shared_ptr<INode> downstream)
+       const tree::Deps& /*deps*/, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      rt::ThreadPool* pool = deps.pool;
-      if (!pool && gThreadPool) pool = gThreadPool.get();
-      if (!pool)
-        throw std::runtime_error("TumblingWindow: no thread pool available");
-
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("TumblingWindow: positive 'periodMs' required");
