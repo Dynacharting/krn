@@ -1,0 +1,98 @@
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace krn::util { class Config; }
+
+namespace krn::engine {
+
+// ENC-1764 — chart-fill SPEC specs/2026-12-01-chart-fill/SPEC.md §2.4 item 1,
+// D-o, D-p.
+//
+// Every node type, event computer and atomic provider DECLARES whether it is
+// replayable and how much history it needs before its first correct output.
+// `krn_fill` replays a tree's raw inputs over a region's event-time range plus
+// the warm-up this declaration sums to, so the declaration is what decides both
+// whether a tree may be filled at all and how far back the replay starts.
+//
+// UNDECLARED MEANS UNFILLABLE. Nothing defaults to "replayable": a plugin that
+// registers a node type, a computer or a provider and says nothing about it
+// makes every tree that can reach it unfillable, and the walk
+// (`krn/engine/Fillability.hpp`) names it. The plugin owner declares it
+// (SPEC D-e). A new type therefore needs no change anywhere in the fill path —
+// only its own declaration, written beside its registration.
+
+// How much history a component needs. Two independent components, because a
+// warm-up may be stated either way (D-p): a span of EVENT time, or a count.
+//
+//   * `spanNs` — event-time nanoseconds before the first output that must be
+//     correct (a window of period P needs P, to complete the bucket that
+//     straddles the region's lower edge).
+//   * `count`  — how many values the component must have seen. For a NODE it
+//     is values arriving at that node's
+//     input, which is a raw record only when nothing upstream re-rates the
+//     stream; `Fillability.cpp` documents how the walk bounds the other case.
+//     For an event computer or a provider it is raw records of the stream.
+//
+// Both saturate rather than overflow, so "all of it" may be declared as the
+// maximum value.
+struct HistoryDepth {
+  std::int64_t  spanNs { 0 };
+  std::uint64_t count  { 0 };
+
+  HistoryDepth& operator+=(const HistoryDepth& o) noexcept {
+    constexpr auto kMaxSpan  = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMaxCount = std::numeric_limits<std::uint64_t>::max();
+    const std::int64_t a = spanNs < 0 ? 0 : spanNs;
+    const std::int64_t b = o.spanNs < 0 ? 0 : o.spanNs;
+    spanNs = (a > kMaxSpan - b) ? kMaxSpan : a + b;
+    count  = (count > kMaxCount - o.count) ? kMaxCount : count + o.count;
+    return *this;
+  }
+  friend bool operator==(const HistoryDepth&, const HistoryDepth&) = default;
+};
+
+// One component's declaration.
+struct FillDeclaration {
+  // True iff the component's output is a pure function of the data replayed
+  // into it — it reads no wall clock, starts no timer, and does not depend on
+  // how records of DIFFERENT streams interleave (D-o). A component that cannot
+  // say so declares false and gives `reason`, which the walk reports.
+  bool         replayable { false };
+  HistoryDepth depth      {};
+  std::string  reason     {};   // why not replayable; reported verbatim
+
+  // NODES ONLY — what the node reads at execution time, so the walk can follow
+  // it to the components that produce it without knowing the node's shape.
+  //   * `reads`   — atomic keys of the stream the node reads (pushed or
+  //     pulled). The walk refuses a Dispatcher builtin key and checks the
+  //     declaration of any atomic provider whose namespace the key names.
+  //   * `streams` — stream keys the node reads explicitly. A tree that reads
+  //     more than one stream depends on multi-symbol interleaving and is
+  //     refused (D-o).
+  std::vector<std::string> reads   {};
+  std::vector<std::string> streams {};
+
+  static FillDeclaration replayableWith(HistoryDepth d = {}) {
+    FillDeclaration f;
+    f.replayable = true;
+    f.depth      = d;
+    return f;
+  }
+  static FillDeclaration notReplayable(std::string why) {
+    FillDeclaration f;
+    f.replayable = false;
+    f.reason     = std::move(why);
+    return f;
+  }
+};
+
+// The declaration of an event computer or an atomic provider. A function of
+// the engine config, because a depth commonly is (`taHistoryMax`, TA periods).
+using ComponentFillFn = std::function<FillDeclaration(const util::Config&)>;
+
+} // namespace krn::engine
