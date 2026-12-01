@@ -11,7 +11,8 @@ closed form of ReferenceConnector's inputs (sample_n = 100 + n):
     reference.sumsq Q_n = sum_{i<=n} (100 + i)^2
 
 Warm-up values (n in 1..3) are NaN, which the wire encodes as JSON null
-(ENC-1584): each warm-up frame must be byte-exactly NULL_FRAME, at least one
+(ENC-1584): each warm-up frame must be byte-exactly NULL_FRAME followed by its
+watermark (ENC-1762; every frame's watermark must rise per key), at least one
 and at most 3 per key, all before the first finite value, which must be tick
 4. Every frame is parsed strictly (no NaN/Infinity literals, no duplicate
 keys). Then it sends SIGTERM and requires exit 0 with the "stopped" log line.
