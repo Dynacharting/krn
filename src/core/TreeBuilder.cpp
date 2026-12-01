@@ -874,7 +874,9 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   // timer reached through joins counts (`declaresUnclockedTimer`): a nested
   // join's clock reaches only ITS clock targets, so it never pushes the clock
   // into the Listener beside the timer.
-  if (declaresUnclockedTimer(spec, depth)) return false;
+  // Asked once, of the whole input: inside the walk below, a bare array (a
+  // `Tee`'s `outputs`) would answer for a push node's branches.
+  if (depth == 0 && declaresUnclockedTimer(spec)) return false;
   if (spec.IsArray()) {
     for (const auto& v : spec.GetArray())
       if (declaredInputIsSelfClocked(v, depth + 1)) return true;
