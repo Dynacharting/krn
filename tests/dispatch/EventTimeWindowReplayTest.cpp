@@ -224,3 +224,57 @@ TEST(EventTimeWindowReplay, ALaterStartReproducesTheFullRunsBuckets) {
       ASSERT_EQ(part[i], full[off + i]) << json << " output " << i;
   }
 }
+
+// ─── A timer on a timer's bind path is refused, not silently dead ───────────
+//
+// ENC-1761 review finding. A timer re-binds its pull child on every value and
+// keeps only the latest bind — right for a sample, wrong for a clock. A child
+// that is itself a timer (directly, as the next pipeline stage, or through a
+// join's input) would lose every pulse it fired: measured 0 outputs where one
+// timer gives 9. The build now fails loudly, and leaves nothing subscribed.
+TEST(EventTimeWindowReplay, ATimerOnATimersBindPathIsRefused) {
+  const char* kShapes[] = {
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Interval","ms":60000,
+          "child":{"type":"BucketTime","ms":60000,
+            "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "pipeline":[{"type":"Interval","ms":60000},
+                    {"type":"BucketTime","ms":60000,
+                     "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Interval","ms":60000,
+          "child":{"type":"Aggregate","arity":2,"inputs":[
+            {"type":"BucketTime","ms":60000,
+             "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+            {"type":"Listener","streamKey":"BTC","field":"qty"}]}}})",
+  };
+  for (const char* json : kShapes) {
+    AtomicStore store;
+    Dispatcher disp(/*threadPool=*/nullptr, &store);
+    tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = &disp;
+    rapidjson::Document d;
+    d.Parse(json);
+    ASSERT_FALSE(d.HasParseError()) << json;
+    const std::size_t before = disp.subscriptionCount();
+    EXPECT_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>()),
+                 std::exception) << json;
+    EXPECT_EQ(disp.subscriptionCount(), before)
+        << "a refused build left a Listener subscribed: " << json;
+  }
+}
+
+// A single timer per bind path still builds and runs, including one behind a
+// join — the refusal is exactly the nested shape, nothing wider.
+TEST(EventTimeWindowReplay, OneTimerBehindAJoinStillBuilds) {
+  constexpr const char* kJoin = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Interval","ms":60000,
+      "child":{"type":"Aggregate","arity":2,"inputs":[
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})";
+  const auto out = replay(kJoin, 0, 60 * kMinMs);
+  EXPECT_FALSE(out.empty());
+}
