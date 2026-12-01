@@ -32,6 +32,8 @@ void ReferenceConnector::registerWith(engine::EngineRegistries& reg) {
   if (!reg.dispatcher || !reg.io || !reg.computers || !reg.protocols) {
     throw std::runtime_error("ReferenceConnector: incomplete EngineRegistries");
   }
+  // Validate the logical clock before anything is registered (ENC-1803).
+  (void)LogicalClock::make(_opts.originNs, _opts.tickMs, "ReferenceConnector");
   reg.computers->registerFactory(std::string(ReferenceComputer::kEventType), [] {
     return std::make_unique<ReferenceComputer>();
   });
@@ -51,13 +53,17 @@ void ReferenceConnector::start() {
   double base      = _opts.sampleBase;
   auto  counter    = std::make_shared<std::uint64_t>(0);
   auto* dispatcher = _dispatcher;
+  // ENC-1803: event time comes from this logical clock, not from the timer.
+  const LogicalClock clock = LogicalClock::make(_opts.originNs, _opts.tickMs,
+                                                "ReferenceConnector");
 
   _tickHandler = std::make_shared<std::function<void(const boost::system::error_code&)>>();
   std::weak_ptr<std::function<void(const boost::system::error_code&)>> weakSelf = _tickHandler;
-  *_tickHandler = [timer, streamKey, period, maxTicks, base, counter, dispatcher, weakSelf]
-                  (const boost::system::error_code& ec) {
+  *_tickHandler = [timer, streamKey, period, maxTicks, base, counter, dispatcher, clock,
+                   weakSelf](const boost::system::error_code& ec) {
     if (ec) return;
     if (maxTicks > 0 && *counter >= static_cast<std::uint64_t>(maxTicks)) return;
+    if (!clock.fits(*counter)) return;   // the logical clock would overflow
 
     auto doc = std::make_shared<rapidjson::Document>();
     doc->SetObject();
@@ -65,12 +71,13 @@ void ReferenceConnector::start() {
                                         ReferenceComputer::kInputField.size()),
                    rapidjson::Value(base + static_cast<double>(*counter)),
                    doc->GetAllocator());
-    ++*counter;
 
     Event ev;
-    ev.type    = std::string(ReferenceComputer::kEventType);
-    ev.symbol  = streamKey;
-    ev.payload = std::move(doc);
+    ev.type        = std::string(ReferenceComputer::kEventType);
+    ev.symbol      = streamKey;
+    ev.payload     = std::move(doc);
+    ev.eventTimeNs = clock.at(*counter);
+    ++*counter;
     dispatcher->onTick(ev);
 
     if (auto self = weakSelf.lock()) {
