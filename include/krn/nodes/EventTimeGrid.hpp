@@ -39,4 +39,33 @@ inline std::int64_t bucketStartMs(std::int64_t index,
   return index * periodMs;
 }
 
+// The clock of an event-time window: which grid bucket the data's time is in.
+// Not synchronised — the owning node guards it.
+struct BucketClock {
+  bool         started{false};
+  std::int64_t bucket{0};
+
+  // Advance to `eventTimeNs`. Returns how many boundaries the data crossed and
+  // sets `firstClosed` to the index of the first bucket that closed; the
+  // closed buckets are firstClosed, firstClosed+1, ... (that many). The first
+  // timed value only starts the clock — the data has not shown a boundary yet.
+  // An untimed value (0) and a value older than the clock move nothing: the
+  // clock never runs backwards.
+  std::int64_t advance(std::int64_t eventTimeNs, std::int64_t periodMs,
+                       std::int64_t& firstClosed) noexcept {
+    if (eventTimeNs == 0 || periodMs <= 0) return 0;
+    const std::int64_t idx = bucketIndex(eventTimeNs, periodMs);
+    if (!started) {
+      started = true;
+      bucket  = idx;
+      return 0;
+    }
+    if (idx <= bucket) return 0;
+    firstClosed = bucket;
+    const std::int64_t n = idx - bucket;
+    bucket = idx;
+    return n;
+  }
+};
+
 } // namespace krn::eventtime
