@@ -145,7 +145,7 @@ TEST(BucketStartStampTest, TumblingWindowStampsTheBarItAggregated) {
   EXPECT_EQ(frames[0].bucketStartMs, t0);
 }
 
-// BucketTime's pulse carries the identity of the bucket that closed;
+// BucketTime's pulse carries the identity of its bucket (every bucket has data here);
 // consecutive pulses are exactly one period apart on the grid.
 TEST(BucketStartStampTest, BucketTimePulseCarriesConsecutiveAlignedBuckets) {
   const std::int64_t periodMs = 50;

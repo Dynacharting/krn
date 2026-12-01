@@ -132,7 +132,7 @@ constexpr const char* kInterval = R"({
 // ─── One bucket per minute of event time ────────────────────────────────────
 
 TEST(EventTimeWindowReplay, TumblingWindowGivesOneBucketPerMinuteOfADay) {
-  // The day plus the first tick of the next minute, which closes the last one.
+  // The day plus the first tick of the next day, which closes the last minute.
   const auto out = replay(kTumbling, 0, kDayMs);
   ASSERT_EQ(out.size(), 1440u) << "one bucket per minute of event time";
   for (std::size_t i = 0; i < out.size(); ++i) {
