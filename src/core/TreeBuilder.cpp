@@ -1628,6 +1628,11 @@ void registerBuiltinNodeTypes() {
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("Interval: positive 'ms' required");
+      // ENC-1823: an Interval stamps no bucket, so it has no key to re-emit a
+      // late bucket under. A declared bound would do nothing — refuse it.
+      if (v.HasMember("latenessMs"))
+        throw std::runtime_error("Interval: 'latenessMs' is not supported (an Interval "
+          "stamps no bucket to re-emit under; use BucketTime)");
       static constexpr int MAX_INTERVAL_MS = 3600000;
       if (ms > MAX_INTERVAL_MS)
         throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
