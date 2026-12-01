@@ -2338,7 +2338,7 @@ void registerBuiltinNodeTypes() {
         } else {
           // Borrowed consumers: a RefFanOut, never a Tee, so tearing the Let
           // down never shuts a node the Let did not build (ENC-1837).
-          auto fan = std::make_shared<Tee>(consumers);
+          auto fan = std::make_shared<RefFanOut>(consumers);
           roots.push_back(fan);  // own the fan-out (a Listener producer holds it weakly)
           sink = fan;            // lifecycle, NOT a clock target (ENC-1290)
         }
