@@ -44,16 +44,25 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   buffered and emitted under its own symbol.
 - **The clock is the window's**, not each symbol's: a value of any symbol
   closes the open bucket for every symbol.
-- **A value older than the clock** does not move it; it is buffered into the
-  open bucket and stamped with it. The window never re-opens a closed bucket:
-  it keeps no closed bucket's contents. **So a straggler through a window is
-  counted in the wrong bucket** — live puts it in the open bucket, while a fill
-  replaying L1 in event-time order puts it in its own — and both views carry
-  the same watermark. Keying a late value to its own bucket is ENC-1823.
-  ENC-1762 changed only what is downstream: `Pack`'s `onBucketClose` no longer
-  refuses a set that completes an already-emitted bucket (reachable only when
-  every field re-delivers that bucket's stamp), and every output leaves the
-  `Responder` with a watermark (chart-fill SPEC D-g, D-h).
+- **A value older than the clock** does not move it; it joins **its own
+  bucket** (ENC-1823, chart-fill SPEC D-g: a closed bucket is only logical).
+  In the open bucket it is simply buffered. In a closed bucket it updates that
+  bucket, which is **emitted again at once** — that symbol's whole bucket,
+  every value it holds, under the bucket's own `bucketStartMs`. The
+  `Responder` stamps the re-emission with a strictly higher watermark, so the
+  consumer's per-key merge replaces the earlier view (D-h). Within a bucket the
+  values are kept in **event-time order** (arrival order among equal times), so
+  a live bucket that took a straggler holds exactly what a fill replaying L1 in
+  event-time order puts there — a candle's open included.
+- **Lateness is declared, and bounded** (`latenessMs`, default one period;
+  Nick, 2026-12-01). To re-emit a closed bucket the window keeps it. The bound
+  is in event time: with `latest` the newest event time the window has seen, a
+  value older than `latest − latenessMs` is **dropped** — one `WARN` per node
+  and the counter `window.late_dropped` — and is **never counted in the open
+  bucket**; a closed bucket is kept only while a value inside the bound can
+  still reach it. No clock is involved: the bound moves with the data (D-f).
+  `latenessMs: 0` keeps no closed bucket. A history fill recomputes from L1 in
+  event-time order, has no stragglers, and is unaffected by the bound.
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
   `WARN` per window: it cannot be placed on the grid, and buffering it on a
   feed that stamps no time would grow without bound. **So a live source must
@@ -85,13 +94,18 @@ takes no `child` / `input` key.
 Keys:
 - **`periodMs`** (required, integer, > 0, ≤ 3,600,000) — boundary period
   in milliseconds. `ms` is accepted as an alias.
+- **`latenessMs`** (optional, integer, ≥ 0; default = the period) — how far
+  behind the newest event time a value may be and still update its own closed
+  bucket (ENC-1823). Anything that is not a non-negative integer is refused at
+  build, never defaulted. `BucketTime` takes the same key.
 
 ### Emit shape
 
 Each non-empty bucket produces one `StreamValue` whose `symbol` matches
 the upstream scalar's `streamKey` and whose `value` holds the variant
 alternative `std::vector<double>` containing the scalars accumulated
-during the closed window, in arrival order.
+during the closed window, in event-time order (arrival order among equal
+times; ENC-1823).
 
 Since ENC-1280 the emit also carries **`StreamValue::bucketStartMs`** — the
 epoch-ms start of the window it just closed (since ENC-1761, the event-time
@@ -158,9 +172,20 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   work per value is bounded whatever the timestamp jump. Flat bars across a
   quiet stretch come from joining a heartbeat source — gaps are data problems
   first.
-- Untimed values are dropped (one warning); a late value joins the open bucket
-  without moving its clock or its time backwards; a quiet final bucket stays
-  open.
+- Untimed values are dropped (one warning); a quiet final bucket stays open.
+- **A late value** (ENC-1823). On `BucketTime`, a value in a bucket the clock
+  has passed updates **that** bucket, never the open one: if it is the
+  bucket's latest event, the bucket's sample is now this value's, so the
+  bucket fires again at once under its own `bucketStartMs` (a pull child is
+  sampled then, from the store the Dispatcher just wrote this value into); if
+  a later event already sampled the bucket, its output is unchanged and
+  nothing fires. The bound is `latenessMs` on the node, exactly as for
+  `TumblingWindow` (default one period; older is dropped and counted in
+  `window.late_dropped`). A multi-field pull child reads the store as it is
+  when the straggler arrives, so its *other* fields may be newer than the
+  bucket — exact for the field the straggler carries. `Interval` stamps no
+  bucket, so it has no key to re-emit under: there a late value still joins
+  the open bucket without moving its clock or its time backwards.
 
 A `BucketTime` pulse carries the `bucketStartMs` of its bucket; an `Interval`
 pulse carries none. Both carry the bucket's latest event time. `Interval`'s
