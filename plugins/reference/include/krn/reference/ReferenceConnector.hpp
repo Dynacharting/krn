@@ -10,6 +10,7 @@
 #include <boost/system/error_code.hpp>
 
 #include "krn/engine/IConnector.hpp"
+#include "krn/reference/LogicalClock.hpp"
 
 namespace krn {
 class Dispatcher;
@@ -22,13 +23,15 @@ namespace krn::synthetic {
 // `ReferenceComputer::kInputField` is sampleBase + n for the n-th tick, and it
 // registers the ReferenceComputer factory. With sampleBase > 1 every input is
 // > 1, so each post-warm-up `reference.sum` / `reference.sumsq` is distinct.
+// ENC-1803: tick n carries eventTimeNs = originNs + n * tickMs (LogicalClock).
 class ReferenceConnector final : public engine::IConnector {
 public:
   struct Options {
-    std::string streamKey  = "REF";
-    int         tickMs     = 100;
-    int         maxTicks   = 0;     // 0 = unbounded
-    double      sampleBase = 100.0;
+    std::string  streamKey  = "REF";
+    int          tickMs     = 100;
+    int          maxTicks   = 0;     // 0 = unbounded
+    double       sampleBase = 100.0;
+    std::int64_t originNs   = LogicalClock::kDefaultOriginNs;  // tick 0's event time
   };
 
   ReferenceConnector();

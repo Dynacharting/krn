@@ -43,6 +43,8 @@ void SyntheticConnector::registerWith(engine::EngineRegistries& reg) {
   if (!reg.dispatcher || !reg.io || !reg.computers) {
     throw std::runtime_error("SyntheticConnector: incomplete EngineRegistries");
   }
+  // Validate the logical clock before anything is registered (ENC-1803).
+  (void)LogicalClock::make(_opts.originNs, _opts.tickMs, "SyntheticConnector");
 
   // Register the synthetic.tick computer factory. Each Dispatcher's onTick
   // lazily instantiates one fresh SyntheticEventComputer per type.

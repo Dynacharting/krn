@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -11,6 +12,7 @@
 
 #include "krn/engine/IConnector.hpp"
 #include "krn/engine/IEventComputer.hpp"
+#include "krn/reference/LogicalClock.hpp"
 
 namespace krn {
 class Dispatcher;
@@ -23,12 +25,15 @@ namespace krn::synthetic {
 // Emits synthetic events of type "synthetic.tick" every tickMs milliseconds
 // carrying a monotonic counter; installs a computer that writes sin()/cos() of
 // the counter to AtomicStore under keys "synthetic.sin" and "synthetic.cos".
+// ENC-1803: tick n carries eventTimeNs = originNs + n * tickMs (LogicalClock),
+// so windows over SYN fire and a run is reproducible tick for tick.
 class SyntheticConnector final : public engine::IConnector {
 public:
   struct Options {
-    std::string streamKey = "SYN";
-    int         tickMs    = 100;
-    int         maxTicks  = 0;    // 0 = unbounded
+    std::string  streamKey = "SYN";
+    int          tickMs    = 100;
+    int          maxTicks  = 0;    // 0 = unbounded
+    std::int64_t originNs  = LogicalClock::kDefaultOriginNs;  // tick 0's event time
   };
 
   SyntheticConnector();
