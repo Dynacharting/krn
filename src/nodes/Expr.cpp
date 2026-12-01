@@ -34,7 +34,7 @@ void ExprNode::onValue(const StreamValue& sv) {
   }
 
   // ENC-1280: an expression rewrites the value, not the bucket it came from.
-  ds->onValue(StreamValue{sv.symbol, out, sv.bucketStartMs, sv.eventTimeNs});
+  ds->onValue(StreamValue{sv.symbol, out, sv.bucketStartMs});
 }
 
 void ExprNode::shutdown() noexcept {

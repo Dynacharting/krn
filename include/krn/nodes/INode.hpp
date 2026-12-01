@@ -113,14 +113,6 @@ public:
     (void)clock;
     return {};
   }
-
-  // ENC-1761: true when `bindAtClock` is not a pure sample but MOVES A CLOCK —
-  // an event-time timer (`Interval`, `BucketTime`), or a clock hop that binds
-  // one. An event-time timer re-binds its pull child on every value and keeps
-  // only the latest bind, which is right for a sample and wrong for a clock: a
-  // timer bound that way loses the pulses it fires. So a timer refuses such a
-  // child on its bind path (the build fails loudly instead of emitting nothing).
-  virtual bool bindAdvancesClock() const noexcept { return false; }
 };
 
 } // namespace krn

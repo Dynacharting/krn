@@ -198,10 +198,8 @@ void ClientSession::close() {
     // fixed Interval and ENC-1080 fixed TumblingWindow and BucketTime: none of
     // them holds a reference back to itself any more, so dropping the last
     // owner destroys the node and its destructor stops and joins the thread.
-    // Since ENC-1761 those nodes own no thread at all (they run on event
-    // time). The sweep is kept because it still stops nodes *early* (at
-    // close, not at refcount zero) and covers any future node that needs the
-    // nudge.
+    // The sweep is kept because it still stops timers *early* (at close, not
+    // at refcount zero) and covers any future node that needs the nudge.
     {
       std::lock_guard<std::mutex> lk(self->reqMu_);
       for (auto& kv : self->active_) {
@@ -638,18 +636,6 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
       continue;
     }
 
-    // ENC-1715 / SPEC 2026-11-30-manifest-view-plan D9, D11: optional opaque
-    // `name` (logical stream name) and `kind` (data type) labels. Validated
-    // here, never interpreted, and echoed in the `subscribed` ack below. A
-    // request without them takes exactly the path it took before.
-    krn::JsonValidator::StreamLabels labels;
-    try {
-      labels = krn::JsonValidator::parseStreamLabels(r);
-    } catch (const std::exception& ex) {
-      sendError("subscribe", ex.what(), key);
-      continue;
-    }
-
     // Callback from Responder -> send update message over this WS session.
     // Capture weak_ptr to avoid reference cycle:
     //   ClientSession → chains_ → Responder → sendFn → ClientSession
@@ -676,8 +662,9 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         w.Key("streamKey"); w.String(sv.symbol.c_str());
         w.Key("value");  krn::util::writeArgTypeJson(w, sv.value);
         // ENC-1280 / SPEC specs/2026-09-20-timestamps-on-the-wire D9: the
-        // epoch-ms start of the event-time bucket this value belongs to,
-        // stamped by TumblingWindow / BucketTime (ENC-1761). embassy derives baseMs (first bucket seen on
+        // epoch-ms start of the wall-clock-aligned bucket this value belongs
+        // to, stamped by TumblingWindow / BucketTime from the same boundary
+        // they already align on. embassy derives baseMs (first bucket seen on
         // the stream) and the D7 bar ordinal from it.
         //
         // Emitted as a JSON integer, NOT through writeArgTypeJson's double
@@ -690,15 +677,6 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         // exact four-key shape they have today.
         if (sv.bucketStartMs != 0) {
           w.Key("bucketStartMs"); w.Int64(sv.bucketStartMs);
-        }
-        // ENC-1762 / chart-fill SPEC D-h: how far into the data this stream
-        // has seen, epoch-ns of event time, strictly rising per stream (the
-        // Responder stamps it). The consumer keeps, per bucket key, the value
-        // with the higher watermark. Int64 for the same reason as above, and
-        // omitted when 0: a stream that has seen no event time has no
-        // position to report.
-        if (sv.watermarkNs != 0) {
-          w.Key("watermarkNs"); w.Int64(sv.watermarkNs);
         }
         w.EndObject();
 
@@ -740,15 +718,6 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
       ::rapidjson::Value node(::rapidjson::kObjectType);
       node.CopyFrom(r["node"], a);
       rq.AddMember("node", node, a);
-    }
-    // ENC-1720 / SPEC 2026-11-30-manifest-view-plan D13: the request's emit
-    // policy, forwarded verbatim (whatever its type) so `buildForRequest` is
-    // the one place that validates and applies it. Absent stays absent, so an
-    // undeclared request builds exactly as before.
-    if (r.HasMember("emit")) {
-      ::rapidjson::Value emit;
-      emit.CopyFrom(r["emit"], a);
-      rq.AddMember("emit", emit, a);
     }
 
     // Validate pipeline/stages/node sub-trees before building
@@ -830,16 +799,6 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         }
       }
 
-      // A live session never runs a DAG on its own read thread. With no pool
-      // there is no executor to hand the DAG to, so the subscription is
-      // refused before anything is built. This check lived in
-      // `buildForRequest` until ENC-1761 made pool-less builds legal for the
-      // fill path (chart-fill §2.4); the session keeps the refusal.
-      if (!deps.pool)
-        throw std::runtime_error(
-            "subscribe: missing dispatcher/pool — a live session does not run "
-            "a request DAG on its read thread");
-
       // Build pipeline OUTSIDE the lock — buildForRequest may be expensive
       // and should not block other subscribe/cancel operations.
       auto built = krn::tree::buildForRequest(rq, deps, terminal);
@@ -872,26 +831,6 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
       w.StartObject();
       w.Key("type"); w.String("subscribed");
       krn::server::writeRequestKeyJSON(w, key);
-      // ENC-1715: echo the opaque labels only when the request carried them,
-      // so an unlabelled request's ack keeps its exact two-key shape.
-      if (labels.name) {
-        w.Key("name");
-        w.String(labels.name->data(),
-                 static_cast<::rapidjson::SizeType>(labels.name->size()));
-      }
-      if (labels.kind) {
-        w.Key("kind");
-        w.String(labels.kind->data(),
-                 static_cast<::rapidjson::SizeType>(labels.kind->size()));
-      }
-      // ENC-1763 / chart-fill SPEC D-k: the tree's resolved output keys, in
-      // the JSON shape of treaty `[]dataplane.v1.StreamKey`, for the agent to
-      // copy into StreamSchema.keys. Only when the tree buckets, so an
-      // unbucketed request's ack keeps its exact shape.
-      if (!built.keys.empty()) {
-        w.Key("keys");
-        krn::writeOutputKeysJson(w, built.keys);
-      }
       w.EndObject();
 
       KRN_METRIC_HIT("ws.subscribe");

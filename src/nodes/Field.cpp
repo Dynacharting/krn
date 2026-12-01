@@ -23,7 +23,7 @@ void Field::onValue(const StreamValue& sv) {
 
   // ENC-1280: carry the bar identity through unchanged — a projection does
   // not change which bucket the value belongs to (SPEC D9).
-  ds->onValue(StreamValue{sv.symbol, *f, sv.bucketStartMs, sv.eventTimeNs});
+  ds->onValue(StreamValue{sv.symbol, *f, sv.bucketStartMs});
 }
 
 void Field::shutdown() noexcept {

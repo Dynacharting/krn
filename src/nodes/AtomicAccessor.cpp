@@ -81,9 +81,7 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   // is torn down still delivers, and every node's `onValue` is a no-op once it
   // has been shut down.
   return [ds = std::move(ds),
-          // ENC-1760: sampled at the clock's event, so dated by it.
-          out = StreamValue{ symbol_, opt.value(), clock.bucketStartMs,
-                             clock.eventTimeNs }]() {
+          out = StreamValue{ symbol_, opt.value(), clock.bucketStartMs }]() {
     ds->onValue(out);
   };
 }

@@ -1,6 +1,5 @@
 #pragma once
 #include <atomic>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -37,25 +36,6 @@ namespace krn {
 // The gap between the two bullets is SPEC section 5 **Q5**, open, and it is why
 // `corpus_id 86` still does not report a 0.02 spread on a fully composed chain.
 // Whoever closes Q5 owns this comment.
-//
-// ONE CONTRIBUTION PER BUCKET KEY (ENC-1840, chart-fill SPEC D-g: "the newer
-// view of a key wins"; a closed bucket is only logical). A window re-sends a
-// bucket when a late value updates it (ENC-1762, ENC-1823). A value carrying a
-// bucket key (`bucketStartMs` != 0) therefore REPLACES the accumulator entry
-// that holds the same key instead of being appended; a key the accumulator has
-// not seen is placed in key order. Because every later output's input prefix
-// changed with it, the Worker recomputes and re-emits that key AND every later
-// keyed entry it holds, each under its own key and event time (the Responder
-// stamps each with a strictly higher watermark, so the consumer's per-key
-// merge keeps the newer view). The result is exactly what the Worker emits for
-// those keys had it seen only the newer copy. Unkeyed values (0) append as
-// before. Re-sends are bounded by the upstream window's declared lateness
-// (`latenessMs`): only a window re-sends, and only within that span.
-//
-// This rule cannot tell a re-sent key from SEVERAL DIFFERENT values that share
-// one key — which is what an `Aggregate` (member by member, Q5 above) or a
-// multi-output `Tee` delivers. So such a tree is refused at build, by the key
-// flow (src/core/KeyFlow.cpp, "member-wise"), never approximated.
 class Worker final : public INode {
 public:
   using Fn = std::function<ArgType(Span<const ArgType>)>;
@@ -74,14 +54,7 @@ private:
 
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
-  // One symbol's accumulator: values with their bucket key (0 = none) and
-  // event time, parallel. `vals` stays contiguous because `fn_` takes a Span.
-  struct Acc {
-    std::vector<ArgType>      vals;
-    std::vector<std::int64_t> keys;
-    std::vector<std::int64_t> ets;
-  };
-  std::unordered_map<std::string, Acc> acc_;
+  std::unordered_map<std::string, std::vector<ArgType>> acc_;
 };
 
 } // namespace krn

@@ -4,40 +4,12 @@
 
 #include <algorithm>
 #include <mutex>
-#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 using namespace krn;
-
-namespace {
-// ENC-1760. The event time of the ingest running on THIS thread, and which
-// Dispatcher is running it. Set by `ingest` for the duration of its computer
-// loop, so a computer's synchronous `notifyListeners(sym, field, v)` is dated
-// by the tick it is computing with no change to the computer. Keyed on the
-// Dispatcher so a computer notifying some OTHER Dispatcher never borrows this
-// one's time, and restored on scope exit so a nested ingest cannot leak its
-// time to the outer one.
-struct IngestTime {
-  const Dispatcher* owner  { nullptr };
-  std::int64_t      timeNs { 0 };
-};
-thread_local IngestTime tlIngest{};
-
-class IngestTimeScope {
-public:
-  IngestTimeScope(const Dispatcher* d, std::int64_t t) : saved_(tlIngest) {
-    tlIngest = IngestTime{ d, t };
-  }
-  ~IngestTimeScope() { tlIngest = saved_; }
-  IngestTimeScope(const IngestTimeScope&) = delete;
-  IngestTimeScope& operator=(const IngestTimeScope&) = delete;
-private:
-  IngestTime saved_;
-};
-} // namespace
 
 void Dispatcher::addComputer(std::unique_ptr<engine::IEventComputer> c) {
   if (!c) return;
@@ -151,7 +123,7 @@ Dispatcher::listenersFor(const std::string& symbol,
 void Dispatcher::onTick(const Event& tick) {
   if (tick.symbol.empty() || !tick.payload) return;
   const engine::JsonFieldSource fields(*tick.payload);
-  ingest(tick.symbol, tick.type, fields, tick.eventTimeNs);
+  ingest(tick.symbol, tick.type, fields);
 }
 
 // ENC-1486 — THE ingress body, shared by `onTick` and `onRecord`.
@@ -169,8 +141,7 @@ void Dispatcher::onTick(const Event& tick) {
 // present non-numeric field) were both a silent `continue` and still are.
 void Dispatcher::ingest(const std::string& symbol,
                         const std::string& eventType,
-                        const engine::FieldSource& fields,
-                        std::int64_t eventTimeNs) {
+                        const engine::FieldSource& fields) {
   // ENC-1007: publish the RAW injected fields into the AtomicStore before
   // anything derived runs.
   //
@@ -293,12 +264,7 @@ void Dispatcher::ingest(const std::string& symbol,
     }
   }
 
-  engine::ComputeContext ctx{ _store, this, _threadPool, eventTimeNs };
-  // ENC-1760: dates every synchronous `notifyListeners` a computer makes from
-  // here to the end of the computer loops. Scoped to exactly those loops —
-  // the fan-out below stamps its own values explicitly.
-  std::optional<IngestTimeScope> timeScope;
-  timeScope.emplace(this, eventTimeNs);
+  engine::ComputeContext ctx{ _store, this, _threadPool };
 
   // Per-type cache fed from EventComputerRegistry. First event of a given
   // type instantiates the registered factories; subsequent events reuse the
@@ -339,7 +305,6 @@ void Dispatcher::ingest(const std::string& symbol,
   for (auto* c : directComputers) {
     c->compute(symbol, fields, ctx);
   }
-  timeScope.reset();
 
   // Walk, from one listener snapshot, each subscribed field this tick carries
   // together with ALL of its Listeners.
@@ -393,9 +358,9 @@ void Dispatcher::ingest(const std::string& symbol,
       histVec.assign(hist.begin(), hist.end());
     }
 
-    computeAndStoreAtomics(symbol, field, histVec, elide, readKeys, eventTimeNs);
+    computeAndStoreAtomics(symbol, field, histVec, elide, readKeys);
 
-    const StreamValue out{ symbol, raw, 0, eventTimeNs };
+    const StreamValue out{ symbol, raw };
     for (auto& node : nodes) {
       deliver(node, out);
     }
@@ -445,15 +410,6 @@ void Dispatcher::deliver(const std::shared_ptr<INode>& node,
 void Dispatcher::notifyListeners(const std::string& symbol,
                                        const std::string& field,
                                        double value) {
-  // ENC-1760: inside this Dispatcher's own ingest the tick's time, else none.
-  const std::int64_t t = (tlIngest.owner == this) ? tlIngest.timeNs : 0;
-  notifyListeners(symbol, field, value, t);
-}
-
-void Dispatcher::notifyListeners(const std::string& symbol,
-                                 const std::string& field,
-                                 double value,
-                                 std::int64_t eventTimeNs) {
   // ENC-1634: deliver straight out of the snapshot; it is immutable, and
   // holding it keeps every target alive exactly as the copied vector did.
   const auto snap = listenerSnapshot(symbol);
@@ -463,7 +419,7 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   const auto& targets = fit->second;
   if (targets.empty()) return;
 
-  StreamValue out{ symbol, value, 0, eventTimeNs };
+  StreamValue out{ symbol, value };
   for (auto& node : targets) {
     deliver(node, out);
   }
@@ -473,8 +429,7 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
                                               const std::string& field,
                                               const std::vector<double>& history,
                                               bool elide,
-                                              const std::unordered_set<std::string>* readKeys,
-                                              std::int64_t eventTimeNs)
+                                              const std::unordered_set<std::string>* readKeys)
 {
   // ENC-1008. `field` is folded into the stored key only when
   // `atomicKeyNamespaceByField` is on; see the ATOMIC-KEY CONTRACT on the
@@ -546,7 +501,7 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
     }
 
     // Same routing rule as the raw-field path — see Dispatcher::deliver.
-    const StreamValue derived{ symbol, result, 0, eventTimeNs };
+    const StreamValue derived{ symbol, result };
     const auto notify = [&](const std::vector<std::shared_ptr<INode>>& targets) {
       for (auto& listener : targets) {
         deliver(listener, derived);

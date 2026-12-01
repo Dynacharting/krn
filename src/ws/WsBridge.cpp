@@ -87,22 +87,6 @@ void WsBridge::handleSubscribe(const std::string& connId, const rapidjson::Docum
       continue;
     }
 
-    // ENC-1715 (D9, D11): optional opaque `name` / `kind` labels, validated
-    // and echoed in the ack, never interpreted.
-    krn::JsonValidator::StreamLabels labels;
-    try {
-      labels = krn::JsonValidator::parseStreamLabels(r);
-    } catch (const std::exception& ex) {
-      rapidjson::StringBuffer sb;
-      rapidjson::Writer<rapidjson::StringBuffer> w(sb);
-      w.StartObject();
-      w.Key("type");    w.String("error");
-      w.Key("message"); w.String(ex.what());
-      w.EndObject();
-      sendTo(connId, sb.GetString());
-      continue;
-    }
-
     // Subscription limit check (before building to avoid wasting resources).
     {
       bool overLimit = false;
@@ -163,13 +147,6 @@ void WsBridge::handleSubscribe(const std::string& connId, const rapidjson::Docum
       rapidjson::Value node(rapidjson::kObjectType);
       node.CopyFrom(r["node"], a);
       rq.AddMember("node", node, a);
-    }
-    // ENC-1720 (D13): forward the emit policy verbatim; buildForRequest
-    // validates and applies it.
-    if (r.HasMember("emit")) {
-      rapidjson::Value emit;
-      emit.CopyFrom(r["emit"], a);
-      rq.AddMember("emit", emit, a);
     }
 
     // Validate pipeline/stages/node sub-trees before building.
@@ -232,16 +209,6 @@ void WsBridge::handleSubscribe(const std::string& connId, const rapidjson::Docum
       w.StartObject();
       w.Key("type"); w.String("subscribed");
       w.Key("id");   w.String(reqId.c_str());
-      if (labels.name) {
-        w.Key("name");
-        w.String(labels.name->data(),
-                 static_cast<rapidjson::SizeType>(labels.name->size()));
-      }
-      if (labels.kind) {
-        w.Key("kind");
-        w.String(labels.kind->data(),
-                 static_cast<rapidjson::SizeType>(labels.kind->size()));
-      }
       w.EndObject();
       sendTo(connId, sb.GetString());
 
