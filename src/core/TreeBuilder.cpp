@@ -1443,7 +1443,8 @@ void registerBuiltinNodeTypes() {
       // is already built — and may hold Listeners subscribed to the
       // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
       try {
-        return std::make_shared<Interval>(std::chrono::milliseconds(ms), child);
+        return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
+            /*ownsChild=*/child != downstream);
       } catch (...) {
         if (child && child != downstream) child->shutdown();
         throw;
@@ -1472,7 +1473,8 @@ void registerBuiltinNodeTypes() {
       // is already built — and may hold Listeners subscribed to the
       // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
       try {
-        return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child);
+        return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
+            /*ownsChild=*/child != downstream);
       } catch (...) {
         if (child && child != downstream) child->shutdown();
         throw;

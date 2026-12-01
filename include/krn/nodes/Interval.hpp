@@ -56,7 +56,12 @@ namespace krn {
 // its pulses; the constructor refuses it (`INode::bindAdvancesClock`).
 class Interval final : public INode {
 public:
-  Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child);
+  // `ownsChild`: the child is a subtree this node was built with (a JSON
+  // "child"), so `shutdown()` shuts it down too — it may hold Listeners
+  // subscribed to the Dispatcher. False for a pipeline's downstream, which
+  // its builder tears down.
+  Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child,
+           bool ownsChild = false);
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -69,6 +74,7 @@ private:
   const std::int64_t periodMs_;
   const std::shared_ptr<INode> child_;
   const bool childSamplesAtClock_;
+  const bool ownsChild_;
 
   std::atomic<bool> stopping_{false};
   std::atomic<bool> warnedUntimed_{false};

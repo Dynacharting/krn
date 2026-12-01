@@ -6,10 +6,12 @@
 
 namespace krn {
 
-Interval::Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child)
+Interval::Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child,
+                   bool ownsChild)
   : periodMs_(period.count()),
     child_(std::move(child)),
     childSamplesAtClock_(child_ && child_->samplesAtClock()),
+    ownsChild_(ownsChild),
     sampler_(periodMs_, /*stampBucket=*/false)
 {
   // A timer (or a clock hop binding one) on the bind path would be re-bound
@@ -61,6 +63,7 @@ void Interval::onValue(const StreamValue& sv) {
 void Interval::shutdown() noexcept {
   stopping_.store(true, std::memory_order_release);
   sampler_.reset();
+  if (ownsChild_ && child_) child_->shutdown();
 }
 
 } // namespace krn
