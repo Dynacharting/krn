@@ -38,8 +38,9 @@ namespace krn {
 //
 // A value older than the clock (out of order) does not move the clock; it is
 // buffered into the OPEN bucket, exactly as a value arriving late was buffered
-// into the open bucket under the wall clock. Re-keying late stragglers is not
-// this node's job (ENC-1762). A value with NO event time (0) is dropped, with
+// into the open bucket under the wall clock. This node keeps no closed
+// bucket, so it never re-emits one; a straggler that re-emits a bucket does so
+// at Pack's onBucketClose (ENC-1762). A value with NO event time (0) is dropped, with
 // one warning per window: it cannot be placed on the grid, and on a feed that
 // stamps no time at all buffering it would grow without bound (no bucket
 // would ever close).

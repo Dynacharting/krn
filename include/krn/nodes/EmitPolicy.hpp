@@ -13,13 +13,21 @@ namespace krn {
 //                                     request before ENC-1720: a complete Pack
 //                                     emits on EVERY field arrival
 //                                     (combineLatest, ENC-643).
-//   "onBucketClose"  (OnBucketClose) — a Pack emits exactly ONE record per
-//                                     bucket, and only once every field's
-//                                     latest value carries that same bucket's
+//   "onBucketClose"  (OnBucketClose) — a Pack emits a record for a bucket
+//                                     only once every field's latest value
+//                                     carries that same bucket's
 //                                     `bucketStartMs`. The record therefore
 //                                     never mixes two buckets' inputs, and it
 //                                     goes out when the bucket's last field
 //                                     arrives, i.e. when the bucket closes.
+//                                     A closed bucket is only LOGICAL
+//                                     (ENC-1762, chart-fill SPEC D-g): a later
+//                                     value that completes the set for an
+//                                     already-emitted bucket, the same or an
+//                                     older one, emits it AGAIN, and the
+//                                     Responder gives it a strictly higher
+//                                     watermark so the consumer's per-key
+//                                     merge keeps the newer view.
 //
 // Why it exists (ENC-1700's finding): under onUpdate, a Pack{o,h,l,c} over a
 // TumblingWindow emits up to four records per later bucket; the first three
