@@ -1,0 +1,372 @@
+// ENC-1764 — replayable and history-depth declarations, and the fill tree walk
+// (chart-fill SPEC specs/2026-12-01-chart-fill/SPEC.md §2.4 item 1, D-o, D-p).
+//
+// The walk reads three process-wide registries. Event computers are swapped
+// out for each test (`ScopedComputers`), because every other test in this
+// binary leaves its own undeclared computers registered and any one of them
+// makes every tree unfillable — which is the rule working, not noise. Node
+// types and provider namespaces are named per invocation (ENC-1102), so
+// `--gtest_repeat` never meets a name its own earlier iteration registered.
+
+#include "krn/atomic/AtomicProviderRegistry.hpp"
+#include "krn/engine/EventComputerRegistry.hpp"
+#include "krn/engine/FillDeclaration.hpp"
+#include "krn/engine/Fillability.hpp"
+#include "krn/engine/IEventComputer.hpp"
+#include "krn/engine/NodeTypeRegistry.hpp"
+#include "krn/nodes/Worker.hpp"
+#include "krn/util/Config.hpp"
+
+#include "support/CorpusPath.hpp"
+
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+#include <rapidjson/istreamwrapper.h>
+
+#include <atomic>
+#include <cstdint>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+using krn::AtomicProviderRegistry;
+using krn::engine::analyzeFill;
+using krn::engine::EventComputerRegistry;
+using krn::engine::FillAnalysis;
+using krn::engine::FillDeclaration;
+using krn::engine::HistoryDepth;
+using krn::engine::NodeTypeRegistry;
+
+namespace {
+
+constexpr std::int64_t kSec = 1'000'000'000;
+
+std::string uniqueName(const char* stem) {
+  static std::atomic<int> n{0};
+  return std::string(stem) + std::to_string(n.fetch_add(1));
+}
+
+rapidjson::Document parse(const std::string& json) {
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  if (d.HasParseError()) throw std::runtime_error("bad test JSON: " + json);
+  return d;
+}
+
+HistoryDepth depth(std::int64_t spanNs, std::uint64_t count) {
+  HistoryDepth h;
+  h.spanNs = spanNs;
+  h.count  = count;
+  return h;
+}
+
+std::string describe(const FillAnalysis& a) {
+  std::string s;
+  for (const auto& r : a.refusals)
+    s += "\n  " + r.culprit + " @ " + r.path + ": " + r.reason;
+  return s.empty() ? "(no refusals)" : s;
+}
+
+class NoopComputer final : public krn::engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return "fill.test"; }
+  void compute(const std::string&, const krn::engine::FieldSource&,
+               krn::engine::ComputeContext&) override {}
+};
+
+// Gives one test an empty computer registry and restores the process's after.
+class ScopedComputers {
+public:
+  ScopedComputers() : saved_(EventComputerRegistry::exchangeForTest({})) {}
+  ~ScopedComputers() { EventComputerRegistry::exchangeForTest(std::move(saved_)); }
+  ScopedComputers(const ScopedComputers&) = delete;
+  ScopedComputers& operator=(const ScopedComputers&) = delete;
+
+private:
+  EventComputerRegistry::Table saved_;
+};
+
+// A provider namespace for one test, removed (with its declaration) after.
+class ScopedProvider {
+public:
+  explicit ScopedProvider(std::string ns) : ns_(std::move(ns)) {
+    AtomicProviderRegistry::registerNamespace(
+        ns_, [](const std::string&, const std::string&) { return 1.0; });
+  }
+  ~ScopedProvider() { AtomicProviderRegistry::unregisterNamespace(ns_); }
+  const std::string& ns() const { return ns_; }
+
+private:
+  std::string ns_;
+};
+
+void registerComputer(const std::string& name, FillDeclaration d) {
+  EventComputerRegistry::registerFactory(
+      "fill.test", name,
+      [](const krn::util::Config&) { return std::make_unique<NoopComputer>(); },
+      std::move(d));
+}
+
+// A plugin node type the engine has never heard of, with its sub-node under a
+// member name no builtin uses. It is never built — the walk builds nothing.
+std::string registerPluginNode() {
+  const std::string type = uniqueName("FillTestPluginNode");
+  NodeTypeRegistry::registerNodeType(type,
+      [](const rapidjson::Value&, const std::string&, const krn::tree::Deps&,
+         std::shared_ptr<krn::INode>) -> std::shared_ptr<krn::INode> {
+        throw std::runtime_error("never built");
+      });
+  return type;
+}
+
+// The all-declared request the acceptance tests share: a plugin node wrapping
+// a BucketTime whose child reads a provider key.
+//
+//   head Listener on 'price'              0
+//   plugin node                           span 2 s (declared below)
+//   BucketTime ms=60000                   span 60 s
+//   AtomicAccessor '<ns>.x'               0, plus the provider: span 5 s, count 10
+//   pipeline Expr                         0
+//   computer                              count 20
+std::string acceptanceRequest(const std::string& pluginType, const std::string& ns) {
+  return R"({"streamKey":"S","field":"price",
+             "node":{"type":")" + pluginType + R"(","wrapped":{"inner":
+               {"type":"BucketTime","ms":60000,
+                "child":{"type":"AtomicAccessor","field":")" + ns + R"(.x"}}}},
+             "pipeline":[{"type":"Expr","expr":{"ref":"value"}}]})";
+}
+
+TEST(FillabilityTest, AllDeclaredTreeIsFillableWithTheSummedDepth) {
+  ScopedComputers computers;
+  ScopedProvider  provider(uniqueName("fillns"));
+  AtomicProviderRegistry::declareFill(provider.ns(),
+                                      FillDeclaration::replayableWith(depth(5 * kSec, 10)));
+  registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
+  const auto plugin = registerPluginNode();
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith(depth(2 * kSec, 0)));
+
+  auto rq = parse(acceptanceRequest(plugin, provider.ns()));
+  const auto a = analyzeFill(rq, krn::util::Config{});
+
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  // No node declares a count, so nothing is re-rated: the plain sum.
+  EXPECT_EQ(a.warmup, depth(2 * kSec + 60 * kSec + 5 * kSec, 10 + 20))
+      << "span=" << a.warmup.spanNs << " count=" << a.warmup.count;
+}
+
+TEST(FillabilityTest, OneUndeclaredProviderIsUnfillableAndNamed) {
+  ScopedComputers computers;
+  ScopedProvider  provider(uniqueName("fillns"));   // registered, NOT declared
+  registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
+  const auto plugin = registerPluginNode();
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith(depth(2 * kSec, 0)));
+
+  auto rq = parse(acceptanceRequest(plugin, provider.ns()));
+  const auto a = analyzeFill(rq, krn::util::Config{});
+
+  ASSERT_FALSE(a.fillable());
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "atomic provider '" + provider.ns() + "'");
+  EXPECT_EQ(a.refusals[0].path, "node.wrapped.inner.child");
+  EXPECT_NE(a.refusals[0].reason.find("undeclared means unfillable"), std::string::npos)
+      << a.refusals[0].reason;
+}
+
+// The control for the test above: declaring that one provider is the only
+// difference between fillable and not.
+TEST(FillabilityTest, DeclaringTheProviderIsTheOnlyDifference) {
+  ScopedComputers computers;
+  ScopedProvider  provider(uniqueName("fillns"));
+  registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
+  const auto plugin = registerPluginNode();
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith(depth(2 * kSec, 0)));
+  auto rq = parse(acceptanceRequest(plugin, provider.ns()));
+
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
+  AtomicProviderRegistry::declareFill(provider.ns(), FillDeclaration::replayableWith());
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+  // unregisterNamespace drops the declaration with the provider, so a later
+  // registration under the same name starts undeclared again.
+  AtomicProviderRegistry::unregisterNamespace(provider.ns());
+  AtomicProviderRegistry::registerNamespace(
+      provider.ns(), [](const std::string&, const std::string&) { return 0.0; });
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
+}
+
+TEST(FillabilityTest, UndeclaredPluginNodeTypeIsNamedWithItsPath) {
+  ScopedComputers computers;
+  const auto plugin = registerPluginNode();   // registered, NOT declared
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+                      "pipeline":[{"type":"Expr","expr":{"ref":"value"}},
+                                  {"type":")" + plugin + R"("}]})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "node type '" + plugin + "'");
+  EXPECT_EQ(a.refusals[0].path, "pipeline[1]");
+}
+
+TEST(FillabilityTest, UndeclaredEventComputerIsNamed) {
+  ScopedComputers computers;
+  EventComputerRegistry::registerFactory(
+      "fill.test", [] { return std::make_unique<NoopComputer>(); });   // undeclared
+  registerComputer("test.declared", FillDeclaration::replayableWith());
+  auto rq = parse(R"({"streamKey":"S","field":"price"})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit,
+            "event computer #0 for event type 'fill.test' (unnamed)");
+}
+
+// D-o: a component that touches a wall clock declares itself not replayable,
+// and the walk refuses it with the component's own reason.
+TEST(FillabilityTest, WallClockDependenceIsRefusedWithItsReason) {
+  ScopedComputers computers;
+  const auto plugin = registerPluginNode();
+  NodeTypeRegistry::declareFill(plugin,
+      FillDeclaration::notReplayable("samples the wall clock on each value"));
+  registerComputer("test.clocky",
+      FillDeclaration::notReplayable("stamps receive time"));
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+                      "node":{"type":")" + plugin + R"("}})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 2u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "node type '" + plugin + "'");
+  EXPECT_NE(a.refusals[0].reason.find("samples the wall clock"), std::string::npos);
+  EXPECT_EQ(a.refusals[1].culprit, "event computer 'test.clocky' for event type 'fill.test'");
+  EXPECT_NE(a.refusals[1].reason.find("stamps receive time"), std::string::npos);
+}
+
+// D-o: reading a second stream makes the output depend on interleaving.
+TEST(FillabilityTest, MultiSymbolTreeIsRefused) {
+  ScopedComputers computers;
+  auto rq = parse(R"({"streamKey":"AAA","field":"price",
+                      "node":{"type":"Aggregate","arity":2,"inputs":[
+                        {"type":"Listener","field":"price"},
+                        {"type":"Listener","streamKey":"BBB","field":"price"}]}})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "request");
+  EXPECT_NE(a.refusals[0].reason.find("'AAA', 'BBB'"), std::string::npos)
+      << a.refusals[0].reason;
+
+  // Naming the request's own stream explicitly is still one stream.
+  auto same = parse(R"({"streamKey":"AAA","field":"price",
+                        "node":{"type":"AtomicAccessor","streamKey":"AAA","field":"bid"}})");
+  EXPECT_TRUE(analyzeFill(same, krn::util::Config{}).fillable());
+}
+
+TEST(FillabilityTest, UnknownTypeAndMalformedRequestAreRefusedNotThrown) {
+  ScopedComputers computers;
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+                      "node":{"type":"NoSuchNodeTypeEver"}})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "node type 'NoSuchNodeTypeEver'");
+
+  auto bad = parse(R"({"field":"price"})");
+  EXPECT_FALSE(analyzeFill(bad, krn::util::Config{}).fillable());
+  auto arr = parse(R"([1,2])");
+  EXPECT_FALSE(analyzeFill(arr, krn::util::Config{}).fillable());
+}
+
+// The builtin declarations, one depth rule each.
+TEST(FillabilityTest, BuiltinDepths) {
+  ScopedComputers computers;
+  krn::util::Config cfg;
+  cfg.taHistoryMax = 50;
+
+  // A Dispatcher builtin read by the head Listener costs taHistoryMax records.
+  auto mean = parse(R"({"streamKey":"S","field":"mean"})");
+  auto a = analyzeFill(mean, cfg);
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.warmup, depth(0, 50));
+
+  // ... but not a raw field, and under namespaced keys only `<field>.<fn>`.
+  auto raw = parse(R"({"streamKey":"S","field":"price"})");
+  EXPECT_EQ(analyzeFill(raw, cfg).warmup, depth(0, 0));
+  cfg.atomicKeyNamespaceByField = true;
+  EXPECT_EQ(analyzeFill(mean, cfg).warmup, depth(0, 0));
+  auto nsMean = parse(R"({"streamKey":"S","field":"price.mean"})");
+  EXPECT_EQ(analyzeFill(nsMean, cfg).warmup, depth(0, 50));
+  cfg.atomicKeyNamespaceByField = false;
+
+  // Each window costs one period; `periodMs` is read when `ms` is absent.
+  auto windows = parse(R"({"streamKey":"S","field":"price",
+      "node":{"type":"Interval","ms":1000,"child":{"type":"Expr","expr":{"ref":"value"}}},
+      "pipeline":[{"type":"TumblingWindow","periodMs":3000},
+                  {"type":"VectorReducer","fn":"mean"}]})");
+  a = analyzeFill(windows, cfg);
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.warmup, depth(4 * kSec, 0));
+}
+
+// A node's count is values at ITS input. Below a window that is one value per
+// bucket, and the walk cannot see which counts sit below which window, so
+// every node count is also bounded by the widest window in the tree.
+TEST(FillabilityTest, NodeCountsBelowAWindowAreBoundedInEventTime) {
+  ScopedComputers computers;
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+      "node":{"type":"BucketTime","ms":60000,
+              "child":{"type":"Worker","fn":"mean"}}})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  const auto n = static_cast<std::int64_t>(krn::Worker::kMaxAccumulated);
+  EXPECT_EQ(a.warmup, depth(60 * kSec + n * 60 * kSec,
+                            krn::Worker::kMaxAccumulated));
+
+  // With no window anywhere a count is a count of records and nothing else.
+  auto plain = parse(R"({"streamKey":"S","field":"price",
+      "pipeline":[{"type":"Worker","fn":"mean"}]})");
+  EXPECT_EQ(analyzeFill(plain, krn::util::Config{}).warmup,
+            depth(0, krn::Worker::kMaxAccumulated));
+}
+
+// Every node type registerBuiltinNodeTypes() registers is declared. Listed by
+// hand because the registry also holds other tests' types; a builtin added
+// without a declaration is caught by the corpus test below only if the corpus
+// uses it, so add it here too.
+TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
+  for (const char* t : {"Listener", "Interval", "BucketTime", "TumblingWindow",
+                        "VectorReducer", "AtomicAccessor", "Worker", "Aggregate",
+                        "GroupSplit", "SymbolSplit", "Chain", "Tee", "Pack", "Field",
+                        "Expr", "Filter", "Switch", "Ref", "Let"}) {
+    EXPECT_TRUE(NodeTypeRegistry::contains(t)) << t;
+    auto fn = NodeTypeRegistry::fillDeclaration(t);
+    ASSERT_TRUE(static_cast<bool>(fn)) << t << " has no fill declaration";
+    rapidjson::Document empty;
+    empty.SetObject();
+    EXPECT_TRUE(fn(empty, krn::util::Config{}).replayable) << t;
+  }
+}
+
+// The checked-in corpus, through the real walk with no computers registered.
+// Every entry gets an answer; the only refusal any of them earns is reading
+// more than one stream. 23 of 272 name more than one distinct `streamKey`
+// (measured over the JSON independently of the walk: 249 one, 20 two, 2 three,
+// 1 four).
+TEST(FillabilityTest, CorpusIsFillableExceptMultiStreamRequests) {
+  ScopedComputers computers;
+  std::ifstream ifs = krn::testsupport::openCorpusRequests();
+  ASSERT_TRUE(ifs.is_open()) << krn::testsupport::corpusNotFoundDiagnostic();
+  rapidjson::IStreamWrapper isw(ifs);
+  rapidjson::Document corpus;
+  corpus.ParseStream(isw);
+  ASSERT_TRUE(corpus.IsArray());
+  ASSERT_EQ(corpus.Size(), 272u);
+
+  int fillable = 0, multiStream = 0;
+  for (const auto& e : corpus.GetArray()) {
+    const auto a = analyzeFill(e["request"], krn::util::Config{});
+    if (a.fillable()) { ++fillable; continue; }
+    ASSERT_EQ(a.refusals.size(), 1u)
+        << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
+    EXPECT_EQ(a.refusals[0].culprit, "request");
+    EXPECT_NE(a.refusals[0].reason.find("multi-symbol interleaving"), std::string::npos);
+    ++multiStream;
+  }
+  EXPECT_EQ(fillable, 249);
+  EXPECT_EQ(multiStream, 23);
+}
+
+} // namespace
