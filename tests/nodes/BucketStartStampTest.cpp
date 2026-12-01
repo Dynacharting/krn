@@ -6,13 +6,12 @@
 // emitted without it, so nothing downstream could say which bar a value
 // belonged to. Now the bucket's start rides `StreamValue::bucketStartMs`.
 //
-// What is pinned here, in order:
-//   1. the pure arithmetic, against HARD-CODED known bucket boundaries — the
-//      acceptance criterion. No clock is read, so this test cannot be flaky
-//      and cannot be satisfied by a wall-clock stamp (D10 forbids one).
+// What is pinned here, in order (rewritten for ENC-1761, chart-fill D-f — the
+// grid is now EVENT time, `krn/nodes/EventTimeGrid.hpp`, and no clock is read
+// anywhere in this file):
+//   1. the pure arithmetic, against HARD-CODED known bucket boundaries.
 //   2. the bridging invariant: the stamp is exactly the floor-aligned bucket
-//      CONTAINING the instant the timer node sampled, i.e. the same alignment
-//      `nextAlignedAfter` already guarantees, one period earlier.
+//      CONTAINING the instant, swept across whole periods.
 //   3. TumblingWindow and BucketTime actually stamping it.
 //   4. survival across a value-transforming node (VectorReducer), which is
 //      what sits between TumblingWindow and the Responder in the canonical
@@ -30,7 +29,7 @@
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/TumblingWindow.hpp"
 #include "krn/nodes/VectorReducer.hpp"
-#include "krn/rt/ThreadPool.hpp"
+#include "krn/nodes/EventTimeGrid.hpp"
 
 #include <gtest/gtest.h>
 
@@ -39,7 +38,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace krn;
@@ -73,155 +71,93 @@ private:
   std::vector<Frame> frames_;
 };
 
-std::int64_t nowMs() {
-  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-}
+constexpr std::int64_t kMsNs = 1'000'000;
 
-system_clock::time_point tpFromMs(std::int64_t ms) {
-  return system_clock::time_point{milliseconds{ms}};
+StreamValue at(const std::string& sym, double x, std::int64_t ms) {
+  return StreamValue{sym, ArgType{x}, 0, ms * kMsNs};
 }
 
 } // namespace
 
 // ---------------------------------------------------------------------------
-// 1. The arithmetic, against known bucket boundaries. Clock-free.
+// 1. The arithmetic, against known bucket boundaries.
 // ---------------------------------------------------------------------------
 
-// Each row is (instant, period, expected next boundary, expected bucket start),
-// worked out by hand from the wall-clock grid. 1789000012345 ms is
-// 2026-09-20T05:46:52.345Z; on a 60 s grid it sits inside the 05:46:00 bar,
-// which closes at 05:47:00.
-TEST(BucketStartStampTest, BucketStartMsForPinsKnownBoundaries) {
+// Each row is (instant, period, expected bucket start), worked out by hand.
+// 1789000012345 ms is 2026-09-20T05:46:52.345Z; on a 60 s grid it sits inside
+// the 05:46:00 bar.
+TEST(BucketStartStampTest, BucketStartPinsKnownBoundaries) {
   struct Row {
-    std::int64_t fromMs;
+    std::int64_t atMs;
     std::int64_t periodMs;
-    std::int64_t expectNextMs;
     std::int64_t expectStartMs;
   };
   const Row rows[] = {
-    // 1-minute bars around a fixed instant.
-    {1789000012345LL, 60000LL, 1789000020000LL, 1788999960000LL},
-    // The same instant on a 1 s and a 100 ms grid.
-    {1789000012345LL,  1000LL, 1789000013000LL, 1789000012000LL},
-    {1789000012345LL,   100LL, 1789000012400LL, 1789000012300LL},
-    // Exactly ON a boundary: nextAlignedAfter is strictly-after, so the bar
-    // being waited through is the one that STARTS at `from`.
-    {1789000020000LL, 60000LL, 1789000080000LL, 1789000020000LL},
+    {1789000012345LL, 60000LL, 1788999960000LL},
+    {1789000012345LL,  1000LL, 1789000012000LL},
+    {1789000012345LL,   100LL, 1789000012300LL},
+    // Exactly ON a boundary: the instant belongs to the bar it starts.
+    {1789000020000LL, 60000LL, 1789000020000LL},
+    // Pre-epoch floors, not truncates.
+    {-1LL,             1000LL, -1000LL},
   };
-
   for (const auto& r : rows) {
-    const auto period = milliseconds{r.periodMs};
-    const auto next   = BucketTime::nextAlignedAfter(tpFromMs(r.fromMs), period);
-    const auto nextMs =
-        duration_cast<milliseconds>(next.time_since_epoch()).count();
-    EXPECT_EQ(nextMs, r.expectNextMs)
-        << "nextAlignedAfter(" << r.fromMs << ", " << r.periodMs << ")";
-
-    const std::int64_t startMs = BucketTime::bucketStartMsFor(next, period);
-    EXPECT_EQ(startMs, r.expectStartMs)
-        << "bucketStartMsFor(" << nextMs << ", " << r.periodMs << ")";
-
-    // The three properties every consumer downstream relies on.
+    const auto idx = eventtime::bucketIndex(r.atMs * kMsNs, r.periodMs);
+    const auto startMs = eventtime::bucketStartMs(idx, r.periodMs);
+    EXPECT_EQ(startMs, r.expectStartMs) << r.atMs << " / " << r.periodMs;
     EXPECT_EQ(startMs % r.periodMs, 0) << "stamp must sit on the period grid";
-    EXPECT_EQ(nextMs - startMs, r.periodMs) << "bar must be exactly one period wide";
-    EXPECT_LE(startMs, r.fromMs);
-    EXPECT_LT(r.fromMs, startMs + r.periodMs)
-        << "the stamped bar must CONTAIN the instant the node sampled";
+    EXPECT_LE(startMs, r.atMs);
+    EXPECT_LT(r.atMs, startMs + r.periodMs)
+        << "the stamped bar must CONTAIN the instant";
   }
 }
 
-// A non-positive period has no bucket grid, so there is no bucket identity to
-// report: 0, the StreamValue "not bucketed" sentinel, never a garbage epoch.
-// (This mirrors nextAlignedAfter's own defensive branch.)
-TEST(BucketStartStampTest, BucketStartMsForRejectsNonPositivePeriod) {
-  EXPECT_EQ(BucketTime::bucketStartMsFor(tpFromMs(1789000012345LL), 0ms), 0);
-  EXPECT_EQ(BucketTime::bucketStartMsFor(tpFromMs(1789000012345LL), -5ms), 0);
-}
-
-// The bridging invariant, swept across a whole period at ms resolution: the
-// stamp derived from the boundary is ALWAYS the floor-aligned bucket
-// containing the sampled instant. This is the formal statement of "the same
-// alignment TumblingWindow already guarantees" — and it is what makes the
-// stamp bucket-derived rather than wall-clock-derived (D10).
-TEST(BucketStartStampTest, StampIsTheFloorAlignedBucketContainingTheSample) {
+// The invariant, swept across three periods at ns resolution steps of 1 ms
+// plus the sub-ms edges: the stamp is ALWAYS the floor-aligned bucket
+// containing the instant.
+TEST(BucketStartStampTest, StampIsTheFloorAlignedBucketContainingTheInstant) {
   const std::int64_t periodMs = 250;
-  const auto period = milliseconds{periodMs};
-  const std::int64_t base = 1789000000000LL; // on the 250 ms grid
-
+  const std::int64_t base = 1789000000000LL;   // on the 250 ms grid
   for (std::int64_t off = 0; off < periodMs * 3; ++off) {
-    const std::int64_t sample = base + off;
-    const auto boundary = BucketTime::nextAlignedAfter(tpFromMs(sample), period);
-    const std::int64_t startMs = BucketTime::bucketStartMsFor(boundary, period);
-    EXPECT_EQ(startMs, (sample / periodMs) * periodMs) << "sample=" << sample;
+    for (std::int64_t sub : {0LL, 1LL, kMsNs - 1}) {
+      const std::int64_t tNs = (base + off) * kMsNs + sub;
+      const auto startMs =
+          eventtime::bucketStartMs(eventtime::bucketIndex(tNs, periodMs), periodMs);
+      EXPECT_EQ(startMs, ((base + off) / periodMs) * periodMs) << "t=" << tNs;
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
-// 2. The two timer nodes actually stamp it.
+// 2. The two bucketing nodes actually stamp it.
 // ---------------------------------------------------------------------------
 
-// TumblingWindow's emit carries the bar it aggregated. Asserted against the
-// wall clock read either side of the run rather than against a fixed value,
-// because the node reads the real clock: the stamp must be grid-aligned, must
-// be non-zero, and must name a bar inside the window the test was running.
 TEST(BucketStartStampTest, TumblingWindowStampsTheBarItAggregated) {
   const std::int64_t periodMs = 100;
-
-  rt::ThreadPool pool(1);
+  const std::int64_t t0 = 1789000012300LL;   // on the 100 ms grid
   auto rec = std::make_shared<StampRecorder>();
-  auto tw  = std::make_shared<TumblingWindow>(milliseconds{periodMs}, rec, &pool);
-  tw->start();
-
-  const std::int64_t t0 = nowMs();
-  for (double v = 1.0; v <= 5.0; v += 1.0)
-    tw->onValue(StreamValue{"NEXO", ArgType{v}});
-  std::this_thread::sleep_for(350ms);
-  const std::int64_t t1 = nowMs();
-
-  tw->shutdown();
-  pool.shutdown();
+  TumblingWindow tw(milliseconds{periodMs}, rec);
+  for (int i = 0; i < 5; ++i) tw.onValue(at("NEXO", i + 1.0, t0 + 7 + 10 * i));
+  tw.onValue(at("NEXO", 6.0, t0 + periodMs));
 
   auto frames = rec->snapshot();
-  ASSERT_GE(frames.size(), 1u);
-  for (const auto& f : frames) {
-    EXPECT_NE(f.bucketStartMs, 0) << "boundary was discarded — the ENC-1280 bug";
-    EXPECT_EQ(f.bucketStartMs % periodMs, 0) << "stamp off the period grid";
-    // The bar must have closed during the test: it starts no earlier than the
-    // bar containing t0, and no later than the bar containing t1.
-    EXPECT_GE(f.bucketStartMs, (t0 / periodMs) * periodMs - periodMs);
-    EXPECT_LE(f.bucketStartMs, (t1 / periodMs) * periodMs);
-  }
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].bucketStartMs, t0);
 }
 
-// BucketTime is a bare clock pulse (StreamValue{"", 0.0}); it now carries the
-// identity of the bucket that closed. Consecutive pulses must be exactly one
-// period apart on the grid — which is the alignment guarantee the node exists
-// for, now observable downstream instead of only inferable from arrival times.
+// BucketTime's pulse carries the identity of the bucket that closed;
+// consecutive pulses are exactly one period apart on the grid.
 TEST(BucketStartStampTest, BucketTimePulseCarriesConsecutiveAlignedBuckets) {
   const std::int64_t periodMs = 50;
-
-  rt::ThreadPool pool(1);
+  const std::int64_t t0 = 1789000012300LL;
   auto rec = std::make_shared<StampRecorder>();
-  auto bt  = std::make_shared<BucketTime>(milliseconds{periodMs}, rec, &pool);
-  bt->start();
-  std::this_thread::sleep_for(320ms);
-  bt->shutdown();
-  pool.shutdown();
+  BucketTime bt(milliseconds{periodMs}, rec);
+  for (std::int64_t t = 0; t <= 320; t += 9) bt.onValue(at("", 0.0, t0 + t));
 
   auto frames = rec->snapshot();
-  ASSERT_GE(frames.size(), 2u) << "need two pulses to compare bars";
-  for (const auto& f : frames) {
-    EXPECT_NE(f.bucketStartMs, 0);
-    EXPECT_EQ(f.bucketStartMs % periodMs, 0);
-  }
-  // Strictly increasing, and every gap a whole number of periods. A skipped
-  // bar (a late wake-up under load) shows as a gap of 2 periods — the D7
-  // behaviour — never as a fractional or negative step.
-  for (std::size_t i = 1; i < frames.size(); ++i) {
-    const std::int64_t d = frames[i].bucketStartMs - frames[i - 1].bucketStartMs;
-    EXPECT_GT(d, 0) << "bars must advance";
-    EXPECT_EQ(d % periodMs, 0) << "gap of " << d << "ms is not a whole number of bars";
-  }
+  ASSERT_EQ(frames.size(), 6u);
+  for (std::size_t i = 0; i < frames.size(); ++i)
+    EXPECT_EQ(frames[i].bucketStartMs, t0 + periodMs * static_cast<std::int64_t>(i));
 }
 
 // ---------------------------------------------------------------------------
@@ -235,32 +171,20 @@ TEST(BucketStartStampTest, BucketTimePulseCarriesConsecutiveAlignedBuckets) {
 // wire. This is the regression guard for that.
 TEST(BucketStartStampTest, StampSurvivesVectorReducer) {
   const std::int64_t periodMs = 100;
+  const std::int64_t t0 = 1789000012300LL;
   krn::registerBuiltinFunctions();
 
-  rt::ThreadPool pool(1);
   auto rec     = std::make_shared<StampRecorder>();
   auto reducer = std::make_shared<VectorReducer>(
       FunctionMap::instance().getFunction("max"), rec);
-  auto tw = std::make_shared<TumblingWindow>(milliseconds{periodMs}, reducer, &pool);
-  tw->start();
-
-  const std::int64_t t0 = nowMs();
+  TumblingWindow tw(milliseconds{periodMs}, reducer);
   for (int i = 1; i <= 5; ++i)
-    tw->onValue(StreamValue{"NEXO", ArgType{static_cast<double>(i)}});
-  std::this_thread::sleep_for(350ms);
-  const std::int64_t t1 = nowMs();
-
-  tw->shutdown();
-  pool.shutdown();
+    tw.onValue(at("NEXO", static_cast<double>(i), t0 + i));
+  tw.onValue(at("NEXO", 0.0, t0 + periodMs));
 
   auto frames = rec->snapshot();
-  ASSERT_GE(frames.size(), 1u);
-  for (const auto& f : frames) {
-    EXPECT_NE(f.bucketStartMs, 0) << "VectorReducer dropped the bar identity";
-    EXPECT_EQ(f.bucketStartMs % periodMs, 0);
-    EXPECT_GE(f.bucketStartMs, (t0 / periodMs) * periodMs - periodMs);
-    EXPECT_LE(f.bucketStartMs, (t1 / periodMs) * periodMs);
-  }
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].bucketStartMs, t0) << "VectorReducer dropped the bar identity";
 }
 
 // ---------------------------------------------------------------------------
