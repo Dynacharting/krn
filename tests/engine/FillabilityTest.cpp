@@ -8,6 +8,10 @@
 // types and provider namespaces are named per invocation (ENC-1102), so
 // `--gtest_repeat` never meets a name its own earlier iteration registered.
 
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/Event.hpp"
+#include "krn/TreeBuilder.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/FillDeclaration.hpp"
@@ -29,6 +33,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 using krn::AtomicProviderRegistry;
 using krn::engine::analyzeFill;
@@ -331,25 +337,151 @@ TEST(FillabilityTest, ReplacingAProviderDropsItsDeclaration) {
   EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
 }
 
-// A node's count is values at ITS input. Below a window that is one value per
-// bucket, and the walk cannot see which counts sit below which window, so
-// every node count is also bounded by the widest window in the tree.
-TEST(FillabilityTest, NodeCountsBelowAWindowAreBoundedInEventTime) {
+// Decision A for D-p: a node count (Worker) and unbounded last-value state
+// (AtomicAccessor, Aggregate, Pack) are not planned — the walk says the tree
+// needs the runtime check, and its planned warm-up holds spans and component
+// record counts only.
+TEST(FillabilityTest, UnplannableWarmupIsFlaggedNotSummed) {
   ScopedComputers computers;
+  registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
   auto rq = parse(R"({"streamKey":"S","field":"price",
       "node":{"type":"BucketTime","ms":60000,
               "child":{"type":"Worker","fn":"mean"}}})");
-  const auto a = analyzeFill(rq, krn::util::Config{});
+  auto a = analyzeFill(rq, krn::util::Config{});
   ASSERT_TRUE(a.fillable()) << describe(a);
-  const auto n = static_cast<std::int64_t>(krn::Worker::kMaxAccumulated);
-  EXPECT_EQ(a.warmup, depth(60 * kSec + n * 60 * kSec,
-                            krn::Worker::kMaxAccumulated));
+  EXPECT_TRUE(a.nodesReportWarmup);
+  EXPECT_EQ(a.warmup, depth(60 * kSec, 20));   // the Worker's 1000 is not in it
 
-  // With no window anywhere a count is a count of records and nothing else.
-  auto plain = parse(R"({"streamKey":"S","field":"price",
-      "pipeline":[{"type":"Worker","fn":"mean"}]})");
-  EXPECT_EQ(analyzeFill(plain, krn::util::Config{}).warmup,
-            depth(0, krn::Worker::kMaxAccumulated));
+  for (const char* json : {
+         R"({"streamKey":"S","field":"price","pipeline":[{"type":"AtomicAccessor","field":"bid"}]})",
+         R"({"streamKey":"S","field":"price","node":{"type":"Pack","fields":{"a":{"type":"Listener","field":"price"}}}})",
+         R"({"streamKey":"S","field":"price","node":{"type":"Aggregate","arity":1,"inputs":[{"type":"Listener","field":"price"}]}})"}) {
+    auto t = parse(json);
+    EXPECT_TRUE(analyzeFill(t, krn::util::Config{}).nodesReportWarmup) << json;
+  }
+  auto windowsOnly = parse(R"({"streamKey":"S","field":"price",
+      "pipeline":[{"type":"TumblingWindow","ms":1000},{"type":"VectorReducer","fn":"max"}]})");
+  EXPECT_FALSE(analyzeFill(windowsOnly, krn::util::Config{}).nodesReportWarmup);
+}
+
+class Sink final : public krn::INode {
+public:
+  void onValue(const krn::StreamValue&) override {}
+  void shutdown() noexcept override {}
+};
+
+// A plugin node that declares `reportsWarmup` but never answers.
+class SilentNode final : public krn::INode {
+public:
+  explicit SilentNode(std::shared_ptr<krn::INode> d) : d_(std::move(d)) {}
+  void onValue(const krn::StreamValue& sv) override { if (d_) d_->onValue(sv); }
+  void shutdown() noexcept override { d_.reset(); }
+private:
+  std::shared_ptr<krn::INode> d_;
+};
+
+// The replay shape (pool-less Dispatcher) with a WarmupLedger on Deps.
+struct Replay {
+  krn::AtomicStore                           store;
+  krn::Dispatcher                            disp{nullptr, &store};
+  std::shared_ptr<krn::engine::WarmupLedger> ledger =
+      std::make_shared<krn::engine::WarmupLedger>(krn::util::Config{});
+  krn::tree::BuiltChain                      chain;
+  std::int64_t                               t = 1'000'000'000;
+
+  explicit Replay(const std::string& json) {
+    krn::tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = &disp;
+    deps.warmup     = ledger;
+    auto d = parse(json);
+    chain = krn::tree::buildForRequest(d, deps, std::make_shared<Sink>());
+  }
+  ~Replay() {
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+  }
+  void tick(std::initializer_list<std::pair<const char*, double>> fields) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    for (const auto& [k, v] : fields)
+      payload->AddMember(rapidjson::StringRef(k), v, payload->GetAllocator());
+    krn::Event ev;
+    ev.symbol      = "S";
+    ev.payload     = payload;
+    ev.eventTimeNs = (t += 1'000'000);
+    disp.onTick(ev);
+  }
+  std::vector<std::string> pending() const { return ledger->status().pending; }
+};
+
+TEST(WarmupLedgerTest, AtomicAccessorIsWarmOnceItsKeyHasAValue) {
+  Replay r(R"({"streamKey":"S","field":"px",
+               "pipeline":[{"type":"AtomicAccessor","field":"bid"}]})");
+  ASSERT_EQ(r.ledger->tracked(), 1u);
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"AtomicAccessor#0"});
+  r.tick({{"px", 1.0}});
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"AtomicAccessor#0"});
+  r.tick({{"px", 2.0}, {"bid", 5.0}});
+  EXPECT_TRUE(r.ledger->status().satisfied());
+}
+
+TEST(WarmupLedgerTest, WorkerIsWarmOnceItsAccumulatorIsFull) {
+  Replay r(R"({"streamKey":"S","field":"px",
+               "pipeline":[{"type":"Worker","fn":"mean"}]})");
+  ASSERT_EQ(r.ledger->tracked(), 1u);
+  for (std::size_t i = 0; i + 1 < krn::Worker::kMaxAccumulated; ++i)
+    r.tick({{"px", static_cast<double>(i)}});
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#0"});
+  r.tick({{"px", 1.0}});
+  EXPECT_TRUE(r.ledger->status().satisfied());
+}
+
+TEST(WarmupLedgerTest, AggregateIsWarmAfterOneCompleteTuple) {
+  Replay r(R"({"streamKey":"S","field":"px",
+               "node":{"type":"Aggregate","arity":2,"inputs":[
+                 {"type":"Listener","field":"px"},{"type":"Listener","field":"qty"}]}})");
+  ASSERT_EQ(r.ledger->tracked(), 1u);   // the fan-in; its Listeners do not report
+  r.tick({{"px", 1.0}});
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Aggregate#0"});
+  r.tick({{"qty", 3.0}});
+  EXPECT_TRUE(r.ledger->status().satisfied());
+}
+
+TEST(WarmupLedgerTest, PackIsWarmOnceEveryFieldHasAValue) {
+  Replay r(R"({"streamKey":"S","field":"px",
+               "node":{"type":"Pack","fields":{
+                 "p":{"type":"Listener","field":"px"},"q":{"type":"Listener","field":"qty"}}}})");
+  ASSERT_EQ(r.ledger->tracked(), 1u);
+  r.tick({{"px", 1.0}});
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Pack#0"});
+  r.tick({{"qty", 3.0}});
+  EXPECT_TRUE(r.ledger->status().satisfied());
+}
+
+// A node that declares it reports but never answers is a defect, surfaced as
+// unreported — never counted as satisfied.
+TEST(WarmupLedgerTest, ADeclaredButSilentNodeIsUnreportedNotSatisfied) {
+  const std::string type = uniqueName("FillTestSilentNode");
+  NodeTypeRegistry::registerNodeType(type,
+      [](const rapidjson::Value&, const std::string&, const krn::tree::Deps&,
+         std::shared_ptr<krn::INode> down) -> std::shared_ptr<krn::INode> {
+        return std::make_shared<SilentNode>(std::move(down));
+      });
+  NodeTypeRegistry::declareFill(type, FillDeclaration::replayableReportingWarmup());
+  Replay r(R"({"streamKey":"S","field":"px","pipeline":[{"type":")" + type + R"("}]})");
+  const auto s = r.ledger->status();
+  EXPECT_FALSE(s.satisfied());
+  EXPECT_EQ(s.unreported, std::vector<std::string>{type + "#0"});
+}
+
+// Window nodes are planned by span and are not tracked; live builds (no
+// ledger on Deps) record nothing — covered by every other build in the binary.
+TEST(WarmupLedgerTest, PlannedNodesAreNotTracked) {
+  Replay r(R"({"streamKey":"S","field":"px",
+               "pipeline":[{"type":"TumblingWindow","ms":1000},{"type":"VectorReducer","fn":"max"}]})");
+  EXPECT_EQ(r.ledger->tracked(), 0u);
+  EXPECT_TRUE(r.ledger->status().satisfied());
 }
 
 // Every node type registerBuiltinNodeTypes() registers is declared. Listed by
