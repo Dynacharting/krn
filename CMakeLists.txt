@@ -366,6 +366,7 @@ set(KRN_SYNTHETIC_SOURCES
 list(TRANSFORM KRN_SYNTHETIC_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
 set(KRN_SYNTHETIC_HEADERS
   plugins/reference/include/krn/reference/ReferenceComputer.hpp
+  plugins/reference/include/krn/reference/LogicalClock.hpp
   plugins/reference/include/krn/reference/ReferenceConnector.hpp
   plugins/reference/include/krn/reference/SyntheticConnector.hpp
 )
