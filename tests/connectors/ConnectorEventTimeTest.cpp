@@ -35,6 +35,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -194,6 +195,16 @@ TEST(ConnectorEventTimeTest, LogicalClockIsOriginPlusTicks) {
   EXPECT_EQ(synthetic::LogicalClock::make(1, 0, "t").stepNs, kMsNs);
   EXPECT_THROW(synthetic::LogicalClock::make(0, 1, "t"), std::invalid_argument);
   EXPECT_THROW(synthetic::LogicalClock::make(-1, 1, "t"), std::invalid_argument);
+
+  // The overflow guard: the last tick that fits is exactly representable.
+  const auto big = synthetic::LogicalClock::make(
+      synthetic::LogicalClock::kDefaultOriginNs, 2'147'483'647, "t");
+  const std::int64_t room = std::numeric_limits<std::int64_t>::max() - big.originNs;
+  const std::uint64_t last = static_cast<std::uint64_t>(room / big.stepNs);
+  EXPECT_TRUE(big.fits(last));
+  EXPECT_FALSE(big.fits(last + 1));
+  EXPECT_LE(big.at(last), std::numeric_limits<std::int64_t>::max());
+  EXPECT_GT(big.at(last), big.at(last - 1));
 }
 
 TEST(ConnectorEventTimeTest, SyntheticWindowEmitsBucketsOnLogicalTime) {

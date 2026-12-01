@@ -63,6 +63,7 @@ void ReferenceConnector::start() {
                    weakSelf](const boost::system::error_code& ec) {
     if (ec) return;
     if (maxTicks > 0 && *counter >= static_cast<std::uint64_t>(maxTicks)) return;
+    if (!clock.fits(*counter)) return;   // the logical clock would overflow
 
     auto doc = std::make_shared<rapidjson::Document>();
     doc->SetObject();

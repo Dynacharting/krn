@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -29,6 +30,14 @@ struct LogicalClock {
   std::int64_t originNs;
   std::int64_t stepNs;
 
+  // True while tick n's timestamp fits in int64 (originNs > 0, stepNs > 0).
+  // A generator stops emitting once it does not, rather than overflow.
+  constexpr bool fits(std::uint64_t n) const {
+    return n <= static_cast<std::uint64_t>(
+                    (std::numeric_limits<std::int64_t>::max() - originNs) / stepNs);
+  }
+
+  // Precondition: fits(n).
   constexpr std::int64_t at(std::uint64_t n) const {
     return originNs + static_cast<std::int64_t>(n) * stepNs;
   }
