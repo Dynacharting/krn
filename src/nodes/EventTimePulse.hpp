@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <exception>
 #include <mutex>
+#include <string>
 #include <utility>
 
 #include "krn/StreamValue.hpp"
@@ -42,11 +44,13 @@ public:
     : periodMs_(periodMs), stampBucket_(stampBucket) {}
 
   // Returns the closed bucket's delivery when `eventTimeNs` crossed a
-  // boundary, else empty. Throws whatever the child's bind throws; the
-  // bucket's previous sample is then kept.
+  // boundary, else empty. Never throws: a child's bind that throws (it runs
+  // inline on the ingress thread) sets `bindError` and leaves the open bucket
+  // with no new sample, and the closed bucket is still handed out.
   std::function<void()> onClock(const std::shared_ptr<INode>& child,
                                 bool childSamplesAtClock,
-                                std::int64_t eventTimeNs) {
+                                std::int64_t eventTimeNs,
+                                std::string& bindError) {
     if (!child || eventTimeNs == 0) return {};
     std::lock_guard<std::mutex> lk(mx_);
     std::int64_t firstClosed = 0;
@@ -69,27 +73,18 @@ public:
       } else {
         pending_ = [c = child, p = std::move(pulse)]() { c->onValue(p); };
       }
+    } catch (const std::exception& ex) {
+      bindError = ex.what();
     } catch (...) {
-      // Hand out the closed bucket anyway; the caller logs.
-      if (closed) { pendingThrowDelivery_ = std::move(closed); }
-      throw;
+      bindError = "unknown exception";
     }
     return closed;
   }
 
-  // A closed bucket whose delivery was held back because binding the next
-  // bucket threw; the caller delivers it after logging.
-  std::function<void()> takeHeldDelivery() {
-    std::lock_guard<std::mutex> lk(mx_);
-    auto d = std::move(pendingThrowDelivery_);
-    pendingThrowDelivery_ = nullptr;
-    return d;
-  }
-
+  // Drop the open bucket's sample: a quiet final bucket never fires.
   void reset() noexcept {
     std::lock_guard<std::mutex> lk(mx_);
     pending_ = nullptr;
-    pendingThrowDelivery_ = nullptr;
   }
 
 private:
@@ -97,9 +92,8 @@ private:
   const bool stampBucket_;
   std::mutex mx_;
   BucketClock clock_;
-  std::function<void()> pending_;              // the open bucket's latest sample
-  std::function<void()> pendingThrowDelivery_; // see takeHeldDelivery
-  std::int64_t bucketEventNs_{0};              // the open bucket's latest event time
+  std::function<void()> pending_;   // the open bucket's latest sample
+  std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
 };
 
 } // namespace krn::eventtime
