@@ -9,6 +9,7 @@
 #include <numeric>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -2043,12 +2044,24 @@ void registerBuiltinNodeTypes() {
       if (stages.Size() == 0)
         throw std::runtime_error("Chain: 'stages' must not be empty");
 
+      // Built tail-first. A throw on stage i must not strand the stages
+      // already built after it (ENC-1291's hole, one level down).
+      SubBuildUnwind unwind;
+      std::vector<std::shared_ptr<INode>> built;   // downstream first
+      built.reserve(stages.Size());
       auto curDown = downstream;
       for (size_t i = stages.Size(); i > 0; --i) {
         curDown = tree::buildOne(stages[static_cast<rapidjson::SizeType>(i - 1)],
                                  defaultStreamKey, deps, curDown);
+        unwind.keep(curDown);
+        built.push_back(curDown);
       }
-      return curDown;
+      unwind.disarm();
+      if (built.size() == 1) return curDown;   // a one-stage Chain is its stage
+
+      // ENC-1829: the caller keeps only the head; the Chain must own the rest.
+      std::reverse(built.begin(), built.end());
+      return std::make_shared<ChainRoot>(std::move(built));
     });
 
   // Tee fans each incoming value out to every output subtree, unchanged. Each
