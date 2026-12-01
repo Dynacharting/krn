@@ -270,16 +270,46 @@ TEST(OutputKeysTest, WindowThenSamplerReportsTheSamplersKey) {
   shutdownAll(iv);
 }
 
-// A raw branch (a joined heartbeat, P1) merges with a keyed one without
-// conflict: the output carries the keyed branch's key.
-TEST(OutputKeysTest, RawBranchTakesTheKeyedBranchesKey) {
-  krn::registerBuiltinNodeTypes();
-  auto req = parse(R"({"streamKey":"S","field":"px","node":{"type":"Aggregate","inputs":[
+// A keyed branch beside a keyless one gives outputs that only sometimes
+// carry the key (every merge stamps the arriving value's bucket), so no key is
+// reported — and the tree is not refused. Driven, to prove the outputs mix.
+TEST(OutputKeysTest, MixedKeyedAndKeylessBranchesReportNoKey) {
+  PoolLess p;
+  auto tee = p.build(R"({"key":1,"streamKey":"MX","field":"px","node":{"type":"Tee","outputs":[
       {"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},
-      {"type":"Listener","streamKey":"HB","field":"beat"}]}})");
-  const auto keys = krn::tree::resolveOutputKeys(req);
-  ASSERT_EQ(keys.size(), 1u);
-  EXPECT_EQ(keys[0], OutputKey::eventTimeBucket(60000));
+      {"type":"Expr","expr":{"op":"add","args":[{"ref":"value"},0]}}]}})");
+  EXPECT_TRUE(tee.keys.empty()) << keysJson(tee.keys);
+  const std::int64_t t0 = 1'764'460'800'000'000'000LL;
+  for (int s = 0; s < 3 * 60; ++s) p.tick("MX", 1.0, t0 + s * 1'000'000'000LL);
+  std::size_t stamped = 0;
+  for (const auto& sv : p.out) stamped += sv.bucketStartMs != 0;
+  EXPECT_GT(stamped, 0u);
+  EXPECT_LT(stamped, p.out.size()) << "the outputs must really be mixed";
+  shutdownAll(tee);
+
+  // The same for a merge of a keyed field and a keyless one in a Pack.
+  krn::registerBuiltinNodeTypes();
+  auto pack = parse(R"({"streamKey":"S","field":"px","node":{"type":"Pack","fields":{
+      "h":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},
+      "p":{"type":"AtomicAccessor","field":"px"}}}})");
+  EXPECT_TRUE(krn::tree::resolveOutputKeys(pack).empty());
+}
+
+// A Listener after a window forwards the window's stamped values AND its own
+// raw ticks: mixed, so no key.
+TEST(OutputKeysTest, ListenerAfterAWindowReportsNoKey) {
+  PoolLess p;
+  auto chain = p.build(R"({"key":1,"streamKey":"LW","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},
+      {"type":"Listener","streamKey":"LW","field":"px"}]})");
+  EXPECT_TRUE(chain.keys.empty()) << keysJson(chain.keys);
+  const std::int64_t t0 = 1'764'460'800'000'000'000LL;
+  for (int s = 0; s < 3 * 60; ++s) p.tick("LW", 1.0, t0 + s * 1'000'000'000LL);
+  std::size_t stamped = 0;
+  for (const auto& sv : p.out) stamped += sv.bucketStartMs != 0;
+  EXPECT_GT(stamped, 0u);
+  EXPECT_LT(stamped, p.out.size());
+  shutdownAll(chain);
 }
 
 // Identical declarations are one key: the same period in two branches.

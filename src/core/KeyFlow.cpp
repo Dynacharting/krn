@@ -116,8 +116,9 @@ KeyFlowState KeyFlowContext::flow(const rapidjson::Value& spec,
 KeyFlowState KeyFlowContext::merge(
     const std::vector<std::pair<std::string, KeyFlowState>>& branches) {
   const std::pair<std::string, KeyFlowState>* first = nullptr;
+  bool anyKeyless = false;
   for (const auto& b : branches) {
-    if (b.second.keys.empty()) continue;   // a raw branch takes the others' keys
+    if (b.second.keys.empty()) { anyKeyless = true; continue; }
     if (!first) { first = &b; continue; }
     if (b.second.keys == first->second.keys) continue;
 
@@ -138,6 +139,13 @@ KeyFlowState KeyFlowContext::merge(
       "buildForRequest: branches merging into one output carry different keys: " +
       branchA + "; " + branchB + " (chart-fill SPEC D-k: one output, one key list)");
   }
+  // Every merge stamps its output with the bucket of the value that ARRIVED
+  // (Tee/Switch forward it; Pack and Aggregate date the record by the field
+  // that completed it). So a keyed branch beside a keyless one gives outputs
+  // that only sometimes carry the key: not a keyed stream, so no keys are
+  // reported. The tree is not refused — it works live as it always has, and
+  // with no event-time key it is simply unfillable (SPEC D-l).
+  if (anyKeyless) return KeyFlowState{};
   return first ? first->second : KeyFlowState{};
 }
 

@@ -1550,8 +1550,9 @@ void registerBuiltinNodeTypes() {
     using krn::KeyFlowState;
     using Branches = std::vector<std::pair<std::string, KeyFlowState>>;
 
-    // A Listener is a SOURCE: it emits the Dispatcher's raw values, whatever
-    // reached it (in a Chain, the thing before it only clocks it).
+    // A Listener is a SOURCE: it emits the Dispatcher's raw, unstamped values.
+    // Mid-chain it also forwards what reaches it, so its output mixes keyed
+    // and keyless values — which, as at any merge, carries no keys.
     NodeTypeRegistry::declareKeyFlow("Listener",
       [](const rapidjson::Value&, const KeyFlowState&, KeyFlowContext&,
          const std::string&) { return KeyFlowState{}; });

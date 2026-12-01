@@ -389,8 +389,12 @@ declaration (`engine::NodeTypeRegistry::declareOutputKeys`, a function of the
 node's JSON spec), so a 1-minute → 5-minute rollup reports the 5-minute key and
 a window followed by an `Interval` reports none; a node that neither buckets
 nor combines passes keys on; where branches merge into one output (`Tee`,
-`Switch`, `Pack`, `Aggregate`) they must agree, a raw branch (a joined
-heartbeat) taking the others' keys. Combinators register how keys pass through
+`Switch`, `Pack`, `Aggregate`) they must agree. A keyed branch beside a
+keyless one (a raw `Listener`, a mid-chain `Listener`, an unbucketed field)
+yields outputs only some of which carry the key, because every merge stamps
+the arriving value's bucket; such an output reports no keys (it still builds
+and runs live, and is unfillable) — join a heartbeat upstream of the window to
+keep the key. Combinators register how keys pass through
 them (`declareKeyFlow`); a plugin's simple bucketing node needs only its
 declaration. The array is treaty's
 `[]dataplane.v1.StreamKey` in protojson's JSON mapping (enum names, camelCase,
