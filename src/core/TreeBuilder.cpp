@@ -893,6 +893,15 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
     // `true` here would leave the timer with no clock at all, dead.
     if (std::strcmp(t, "Interval")   == 0) return false;
     if (std::strcmp(t, "BucketTime") == 0) return false;
+    // ENC-1822: a GroupSplit builds its child LAZILY, for the key of the first
+    // value its upstream hands it. A Listener in the child's JSON does not
+    // exist until then, so it cannot be the split's clock: counting it left
+    // `AGG(GroupSplit{child:Listener}, …)` with no clock and no Listener — a
+    // join that never fired. The split is clocked like any pull input, and
+    // does not hand that clock to a child with a clock of its own (the
+    // builder's `deliverToChild`, decided by this same function).
+    if (std::strcmp(t, "GroupSplit")  == 0) return false;
+    if (std::strcmp(t, "SymbolSplit") == 0) return false;
   }
   for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
     if (declaredInputIsSelfClocked(m->value, depth + 1)) return true;
@@ -1695,7 +1704,11 @@ void registerBuiltinNodeTypes() {
                                 sym.empty() ? defaultStreamKey : sym,
                                 deps, downstream);
         };
-      return std::make_shared<GroupSplit>(std::move(f));
+      // ENC-1822: a child that carries its own clock (a Listener) is only
+      // materialized per key; the incoming value is not handed to it, or its
+      // head would forward that value on as the child's own data.
+      const bool deliverToChild = !declaredInputIsSelfClocked(v["child"]);
+      return std::make_shared<GroupSplit>(std::move(f), deliverToChild);
     };
   NodeTypeRegistry::registerNodeType("GroupSplit", groupSplitBuilder);
   NodeTypeRegistry::registerNodeType("SymbolSplit", groupSplitBuilder);
