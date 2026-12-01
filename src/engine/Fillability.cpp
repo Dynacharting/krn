@@ -66,13 +66,13 @@ bool isPlainBuiltin(const std::string& name) {
   }
 }
 
-// True iff `key` is a key `Dispatcher::computeAndStoreAtomics` writes: a plain
-// FunctionMap builtin under its bare name, or `<field>.<fn>` when
-// `atomicKeyNamespaceByField` is on. Such a value is a function of the last
-// `taHistoryMax` values of its source field, so reading it costs that much
-// warm-up.
+// True iff `key` names a value `Dispatcher::computeAndStoreAtomics` produces:
+// a plain FunctionMap builtin under its bare name (pushed in BOTH key modes —
+// namespacing moves only the store key), or `<field>.<fn>` when
+// `atomicKeyNamespaceByField` is on.
 bool isDispatcherBuiltinKey(const std::string& key, const util::Config& cfg) {
-  if (!cfg.atomicKeyNamespaceByField) return isPlainBuiltin(key);
+  if (isPlainBuiltin(key)) return true;
+  if (!cfg.atomicKeyNamespaceByField) return false;
   const auto dot = key.rfind('.');
   if (dot == std::string::npos || dot == 0) return false;
   return isPlainBuiltin(key.substr(dot + 1));
@@ -118,10 +118,20 @@ struct Walk {
   }
 
   void readKey(const std::string& key, const std::string& path) {
+    // A Dispatcher builtin is NOT a function of this tree's data. It is
+    // computed only for raw fields some Listener in the PROCESS subscribes
+    // (src/core/Dispatcher.cpp, the per-field loop in `ingest`), its history
+    // grows only while one does, and under flat keys every subscribed field of
+    // the stream overwrites one shared slot and re-notifies it. So its value
+    // and its cadence depend on other requests, which replay cannot
+    // reproduce. Refused (D-o: never filled approximately). The connector
+    // computers that also write some of these names are judged separately.
     if (isDispatcherBuiltinKey(key, cfg)) {
-      HistoryDepth h;
-      h.count = cfg.taHistoryMax > 0 ? static_cast<std::uint64_t>(cfg.taHistoryMax) : 1;
-      componentDepth += h;
+      refuse("Dispatcher builtin '" + key + "'", path,
+             "its value is computed only over raw fields that some Listener in "
+             "the process subscribes, so it depends on requests outside this "
+             "tree and replay cannot reproduce it (chart-fill SPEC D-o)");
+      return;
     }
 
     const auto dot = key.find('.');
@@ -306,9 +316,9 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 // a clock (`krn_nodes_no_wall_clock` gates that) and the window nodes run on
 // event time (ENC-1761). Depths:
 //
-//   Listener, AtomicAccessor   0 — plus, through `reads`, the Dispatcher's
-//                              builtin history for a builtin key and any
-//                              provider the key's namespace names.
+//   Listener, AtomicAccessor   0 — plus, through `reads`, any provider the
+//                              key's namespace names. A Dispatcher builtin key
+//                              is refused (see `readKey`).
 //   Interval, BucketTime,      one period of event time: the bucket straddling
 //   TumblingWindow             the region's lower edge needs data from its own
 //                              start (D-p, I2).
