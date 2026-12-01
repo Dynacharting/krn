@@ -156,8 +156,9 @@ def main():
         print("usage: engine_server_window_test.py <krn_engine_server>", file=sys.stderr)
         return 2
     problems = []
-    a = run_once(sys.argv[1], "run1", problems)
-    b = run_once(sys.argv[1], "run2", problems)
+    server = os.path.abspath(sys.argv[1])   # the server runs with cwd=workdir
+    a = run_once(server, "run1", problems)
+    b = run_once(server, "run2", problems)
     for k in (1, 2):
         shared = sorted(set(a[k]) & set(b[k]))
         if not shared and a[k] and b[k]:
