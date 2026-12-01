@@ -59,12 +59,19 @@ struct KeyFlowState {
   // A node that keeps one contribution per bucket key (chart-fill D-g: a
   // re-sent bucket replaces its earlier view — `Worker`, `TumblingWindow`)
   // cannot tell those values from a re-send, so it refuses such an input at
-  // build (`refuseMemberwise`). Never approximated. A node that buckets or
-  // joins into one value per key (`BucketTime`, `TumblingWindow`, `Pack`)
-  // clears it; every other node passes it on. Lift it once Q5 delivers a
+  // build (`refuseMemberwise`). Never approximated. A node that buckets
+  // (`BucketTime`, `TumblingWindow`) clears it; every other node passes it
+  // on — a `Pack` too, since a member-wise field makes it emit one record per
+  // member. Lift it once Q5 delivers a
   // tuple as one unit. A Let binding read by two or more Refs is fanned out
-  // through a Tee too, so its Refs are member-wise the same way.
+  // through a Tee too: where two of its Refs' paths MEET again (a Tee or
+  // Switch merge), the output is member-wise the same way (see `refTags`).
   std::string            memberwiseAt;
+  // ENC-1840 — keyed Let bindings fanned out to two or more Refs that this
+  // value may have come through, one tag per binding instance. A merge that
+  // receives one tag from two branches is where the copies meet: member-wise.
+  // A Pack field does not meet its sibling (one record per completion).
+  std::vector<std::string> refTags;
   // ENC-1840 — every key a value here MAY carry at runtime: a superset of
   // `keys`. `keys` is what every output reliably carries (the schema); a
   // mid-chain Listener or a keyed branch merged beside a keyless one reports
@@ -87,7 +94,11 @@ public:
 
   // Merges branches that feed one output: (branch path, its state). Empty
   // branches defer to the rest; differing non-empty ones are refused.
-  KeyFlowState merge(const std::vector<std::pair<std::string, KeyFlowState>>& branches);
+  // `refsMeet` (ENC-1840): the branches' values reach one output stream, so a
+  // Ref tag arriving on two branches makes the output member-wise. False for
+  // Pack, whose fields are joined into one record.
+  KeyFlowState merge(const std::vector<std::pair<std::string, KeyFlowState>>& branches,
+                     bool refsMeet = true);
 
   // Let / Ref. `enterScope` makes `bindings` (a JSON object) visible to the
   // sub-flows that follow, each binding fed `in`; `leaveScope` pops it. A Ref
