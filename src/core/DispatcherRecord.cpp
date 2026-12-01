@@ -38,6 +38,7 @@
 #include "krn/util/Logger.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <string>
 
 namespace krn {
@@ -62,7 +63,8 @@ const std::string& Dispatcher::recordEventType() {
 // `Dispatcher::onRecord(` and checks that body, which must be the real one.
 void Dispatcher::onRecord(data::SymbolId symbolId,
                           const std::string& eventType,
-                          const engine::FieldSource& fields) {
+                          const engine::FieldSource& fields,
+                          std::int64_t eventTimeNs) {
   const data::SymbolTable* symbols = _symbols.load(std::memory_order_acquire);
   if (!symbols) {
     // No resolver installed. REFUSE rather than degrade: a record names a
@@ -147,7 +149,7 @@ void Dispatcher::onRecord(data::SymbolId symbolId,
   // `RecordFieldSource` (krn-data's data/include/krn/data/RecordFieldSource.hpp), whose
   // mapping table also *defines* "the equivalent tick" the parity test drives
   // down the JSON path.
-  ingest(symbol, eventType, fields);
+  ingest(symbol, eventType, fields, eventTimeNs);
 }
 
 void Dispatcher::onRecord(data::SymbolId symbolId,
