@@ -9,6 +9,7 @@
 #include <numeric>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -1044,6 +1045,57 @@ struct SubBuildUnwind {
   }
 };
 
+// ChainRoot: what a `Chain` of two or more stages returns (ENC-1829).
+//
+// A Chain's head is stages[0]'s head, and every caller keeps only the head it
+// is handed. That is not enough to own the Chain:
+//   * a `Listener` holds its downstream as a weak_ptr, so with a Listener at
+//     stages[0] nothing kept stages[1..] alive — `GroupSplit{child:
+//     Chain[Listener, Worker]}` freed its Worker and emitted nothing;
+//   * `shutdown()` does not travel downstream through a Worker, so a
+//     GroupSplit (or anything else holding Listeners) at stages[1..] was never
+//     shut down and its Listeners stayed subscribed after teardown.
+//
+// So this node owns every stage and shuts each down, upstream first. On the
+// data plane it is invisible: every INode query is answered by stages[0]'s
+// head, which is what the Chain returned before. `head_` is never cleared, so
+// a value racing teardown reaches a head that is already inert rather than a
+// container being emptied.
+class ChainRoot final : public krn::INode {
+public:
+  explicit ChainRoot(std::vector<std::shared_ptr<krn::INode>> stagesUpstreamFirst)
+    : head_(stagesUpstreamFirst.front()),
+      stages_(std::move(stagesUpstreamFirst)) {}
+
+  void onValue(const krn::StreamValue& sv) override { head_->onValue(sv); }
+
+  bool deliversOnOwnExecutor() const noexcept override {
+    return head_->deliversOnOwnExecutor();
+  }
+  bool samplesAtClock() const noexcept override { return head_->samplesAtClock(); }
+  std::function<void()> bindAtClock(const krn::StreamValue& sv) override {
+    return head_->bindAtClock(sv);
+  }
+  bool bindAdvancesClock() const noexcept override {
+    return head_->bindAdvancesClock();
+  }
+
+  void shutdown() noexcept override {
+    std::vector<std::shared_ptr<krn::INode>> stages;
+    {
+      std::lock_guard<std::mutex> lk(mx_);
+      stages.swap(stages_);
+    }
+    for (auto& s : stages)
+      if (s) s->shutdown();
+  }
+
+private:
+  const std::shared_ptr<krn::INode>        head_;
+  std::mutex                               mx_;
+  std::vector<std::shared_ptr<krn::INode>> stages_;   // upstream first
+};
+
 // RefStub: the no-op head a `Ref` returns (ENC-647). A Ref has no local
 // upstream — its binding's producer feeds the Ref's downstream directly (via a
 // Tee) — so this stub never receives values. It exists only to satisfy the
@@ -1992,12 +2044,24 @@ void registerBuiltinNodeTypes() {
       if (stages.Size() == 0)
         throw std::runtime_error("Chain: 'stages' must not be empty");
 
+      // Built tail-first. A throw on stage i must not strand the stages
+      // already built after it (ENC-1291's hole, one level down).
+      SubBuildUnwind unwind;
+      std::vector<std::shared_ptr<INode>> built;   // downstream first
+      built.reserve(stages.Size());
       auto curDown = downstream;
       for (size_t i = stages.Size(); i > 0; --i) {
         curDown = tree::buildOne(stages[static_cast<rapidjson::SizeType>(i - 1)],
                                  defaultStreamKey, deps, curDown);
+        unwind.keep(curDown);
+        built.push_back(curDown);
       }
-      return curDown;
+      unwind.disarm();
+      if (built.size() == 1) return curDown;   // a one-stage Chain is its stage
+
+      // ENC-1829: the caller keeps only the head; the Chain must own the rest.
+      std::reverse(built.begin(), built.end());
+      return std::make_shared<ChainRoot>(std::move(built));
     });
 
   // Tee fans each incoming value out to every output subtree, unchanged. Each
