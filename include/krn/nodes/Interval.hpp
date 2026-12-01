@@ -1,71 +1,67 @@
 #pragma once
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include "krn/nodes/INode.hpp"
-#include "krn/rt/ThreadPool.hpp"
 
 namespace krn {
 
-// Periodic tick source. Spawns a dedicated timer thread that sleeps for
-// `period` between ticks and posts each tick to the thread pool.
-// shutdown() is synchronous — the timer thread is joined before returning.
+// Periodic pulse source on EVENT time (ENC-1761, SPEC
+// specs/2026-12-01-chart-fill D-f: "`Interval` fires every N seconds of event
+// time. That makes it deterministic and fillable.").
 //
-// ENC-1065 — the timer thread must not own the Interval. It used to capture
-// shared_from_this(), so the refcount could never reach zero, ~Interval could
-// never run, and dropping the last owning reference without first calling
-// shutdown() leaked a live thread that went on firing into a child, a
-// ThreadPool and a store that had already been torn down. That failure does
-// not surface where it is caused: in the ENC-1007 work it appeared as a SIGFPE
-// in an unrelated suite roughly 40 suites later.
+// It reads no clock and owns no thread. Its upstream — the head `Listener`, or
+// a fan-in's clock — is what moves time forward: every value that arrives
+// carries the data's own `eventTimeNs`, and each epoch-aligned multiple of
+// `period` that the data's time reaches fires one pulse into `child`. A gap in
+// the data that spans k boundaries fires k pulses when the next value proves
+// the time has passed — the pulses the wall clock would have fired over the
+// gap, now fired by the data. Nothing fires before the first timed value, and
+// nothing fires during a quiet stretch: closing quiet time is a data question
+// (join a time-message or heartbeat source), not a timer's (D-f, P1).
 //
-// Ownership now runs one way only. The thread shares a `State` block; the
-// Interval owns the thread. So:
-//   * dropping the last owning reference destroys the Interval, and ~Interval
-//     stops and joins the timer thread — shutdown() is no longer load-bearing
-//     for correctness, only for stopping early; and
-//   * a thread detached by a re-entrant shutdown() keeps the State alive but
-//     never the Interval, so it can still finish its loop safely.
+// THE GRID IS EPOCH-ALIGNED, not "period after the first value". A grid
+// anchored on the first value would move with wherever a replay began, so a
+// fill and the live run would pulse at different instants on the same data;
+// aligned to the epoch, they cannot. That makes `Interval`'s pulses the same
+// instants as `BucketTime`'s; the one difference is that a `BucketTime` pulse
+// carries the identity of the bucket it closed, and an `Interval` pulse does
+// not (`bucketStartMs` 0, as before).
+//
+// Every pulse carries the event time of the value that fired it (ENC-1760's
+// rule for a step triggered by an input). A value with no event time (0)
+// carries no time and moves nothing; a value older than the clock does not
+// move it backwards.
+//
+// SAMPLING AT THE CLOCK (ENC-1335). The canonical child is an
+// `AtomicAccessor`, which reads the store; it must read it on the clock's
+// thread, where the store is coherent with the value that fired the pulse. So
+// this node is a clock hop like `TreeBuilder`'s `CompositeRoot`: it answers
+// `samplesAtClock()` with its child's answer, and `bindAtClock` advances the
+// clock and binds the child's sample for each pulse right there. The only work
+// it adds on the clock's thread is the boundary arithmetic.
 class Interval final : public INode {
 public:
-  Interval(std::chrono::milliseconds period,
-           std::shared_ptr<INode> child,
-           krn::rt::ThreadPool* pool);
+  Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child);
 
-  ~Interval();
-
-  // Starts the timer thread. Safe to call once; later calls are no-ops.
-  void start();
-
-  void onValue(const StreamValue&) override; // no-op (source node)
+  void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
+  bool samplesAtClock() const noexcept override { return childSamplesAtClock_; }
+  std::function<void()> bindAtClock(const StreamValue& clock) override;
+
 private:
-  // Everything the timer thread touches. Held by shared_ptr so that a detached
-  // thread keeps it alive without keeping the Interval alive.
-  struct State {
-    State(std::chrono::milliseconds p,
-          std::shared_ptr<INode> c,
-          krn::rt::ThreadPool* pl)
-      : period(p), child(std::move(c)), pool(pl) {}
+  const std::int64_t periodMs_;
+  const std::shared_ptr<INode> child_;
+  const bool childSamplesAtClock_;
 
-    const std::chrono::milliseconds period;
-    const std::shared_ptr<INode> child;
-    krn::rt::ThreadPool* const pool;
-
-    std::atomic<bool> stopping{false};
-    std::mutex mx;
-    std::condition_variable cv;
-  };
-
-  static void timerLoop(const std::shared_ptr<State>& st);
-
-  const std::shared_ptr<State> state_;
-  std::atomic<bool> started_{false};
-  std::thread timerThread_;
+  std::atomic<bool> stopping_{false};
+  std::mutex mx_;               // guards the clock below
+  bool started_{false};
+  std::int64_t bucket_{0};      // index of the bucket the clock is in
 };
 
 } // namespace krn
