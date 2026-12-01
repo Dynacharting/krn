@@ -198,8 +198,10 @@ const std::vector<Case>& cases() {
   static const std::vector<Case> c = {
     {"Listener raw",
      R"({"streamKey":"EVT","field":"bid"})", oncePerTick},
+    // Flat builtin namespace (ENC-1008 off): `mean` is recomputed for each
+    // subscribed source field — ask and bid — so twice per tick.
     {"Dispatcher builtin (mean)",
-     R"({"streamKey":"EVT","field":"mean"})", oncePerTick},
+     R"({"streamKey":"EVT","field":"mean"})", twicePerTick},
     {"computer notify, synchronous",
      R"({"streamKey":"EVT","field":"derived.sync"})", oncePerTick},
     {"computer notify, ctx.eventTimeNs",
