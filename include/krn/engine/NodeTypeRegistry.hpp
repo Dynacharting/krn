@@ -67,16 +67,18 @@ public:
   }
 
   // ENC-1764 — declare whether `name` is replayable and its history depth.
-  // Independent of registerNodeType (either may come first); a later
-  // declaration REPLACES an earlier one. A registered type with no declaration
-  // makes every tree containing it unfillable.
-  static void declareFill(std::string name, NodeFillFn fn) {
-    if (!fn) return;
+  // Independent of registerNodeType (either may come first). FIRST WINS, as
+  // registerNodeType does, so the declaration that stands is the one written
+  // beside the builder that stands; returns false when `name` was already
+  // declared. A registered type with no declaration makes every tree
+  // containing it unfillable.
+  static bool declareFill(std::string name, NodeFillFn fn) {
+    if (!fn) return false;
     std::lock_guard lk(mx());
-    fills()[std::move(name)] = std::move(fn);
+    return fills().emplace(std::move(name), std::move(fn)).second;
   }
-  static void declareFill(std::string name, FillDeclaration decl) {
-    declareFill(std::move(name),
+  static bool declareFill(std::string name, FillDeclaration decl) {
+    return declareFill(std::move(name),
                 [d = std::move(decl)](const rapidjson::Value&, const util::Config&) {
                   return d;
                 });

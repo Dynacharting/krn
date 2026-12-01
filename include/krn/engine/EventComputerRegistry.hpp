@@ -54,6 +54,15 @@ public:
     map()[std::move(eventType)].push_back(
         Entry{std::move(factory), std::move(name), std::move(fill)});
   }
+  // Same, for a no-arg factory (the shape the reference plugin uses).
+  static void registerFactory(std::string eventType, std::string name,
+                              std::function<std::unique_ptr<IEventComputer>()> nullary,
+                              FillDeclaration decl) {
+    if (!nullary) return;
+    registerFactory(std::move(eventType), std::move(name),
+                    Factory{[f = std::move(nullary)](const util::Config&) { return f(); }},
+                    std::move(decl));
+  }
   static void registerFactory(std::string eventType, std::string name,
                               Factory factory, FillDeclaration decl) {
     registerFactory(std::move(eventType), std::move(name), std::move(factory),

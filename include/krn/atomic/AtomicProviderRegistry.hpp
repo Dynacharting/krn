@@ -23,19 +23,25 @@ public:
   }
 
   // Register (or replace) a provider function for a namespace prefix.
+  //
+  // ENC-1764: a REPLACED provider is a different provider, so its fill
+  // declaration is dropped with the old function and the namespace is
+  // undeclared until `declareFill` is called again. Register, then declare.
   static void registerNamespace(const std::string& ns, ProviderFn fn) {
     std::lock_guard<std::mutex> lk(mx());
     map()[ns] = std::move(fn);
+    fills().erase(ns);
   }
 
   // ENC-1764 — register a provider together with its fill declaration
-  // (`krn/engine/FillDeclaration.hpp`). A provider registered through the
-  // two-argument overload above keeps whatever it had declared before.
+  // (`krn/engine/FillDeclaration.hpp`), in one step. An empty `fill` leaves
+  // the namespace undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn,
                                 engine::ComponentFillFn fill) {
     std::lock_guard<std::mutex> lk(mx());
     map()[ns] = std::move(fn);
     if (fill) fills()[ns] = std::move(fill);
+    else      fills().erase(ns);
   }
 
   // Remove a namespace and its fill declaration; returns true if a provider

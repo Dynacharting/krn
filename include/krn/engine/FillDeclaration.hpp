@@ -32,11 +32,11 @@ namespace krn::engine {
 //   * `spanNs` — event-time nanoseconds before the first output that must be
 //     correct (a window of period P needs P, to complete the bucket that
 //     straddles the region's lower edge).
-//   * `count`  — how many values the component must have seen. For an event
-//     computer, a provider and the Dispatcher's builtin history this is raw
-//     records of the stream. For a NODE it is values arriving at that node's
+//   * `count`  — how many values the component must have seen. For a NODE it
+//     is values arriving at that node's
 //     input, which is a raw record only when nothing upstream re-rates the
 //     stream; `Fillability.cpp` documents how the walk bounds the other case.
+//     For an event computer or a provider it is raw records of the stream.
 //
 // Both saturate rather than overflow, so "all of it" may be declared as the
 // maximum value.
@@ -69,9 +69,8 @@ struct FillDeclaration {
   // NODES ONLY — what the node reads at execution time, so the walk can follow
   // it to the components that produce it without knowing the node's shape.
   //   * `reads`   — atomic keys of the stream the node reads (pushed or
-  //     pulled). The walk adds the Dispatcher's builtin history for a builtin
-  //     key and checks the declaration of any atomic provider whose namespace
-  //     the key names.
+  //     pulled). The walk refuses a Dispatcher builtin key and checks the
+  //     declaration of any atomic provider whose namespace the key names.
   //   * `streams` — stream keys the node reads explicitly. A tree that reads
   //     more than one stream depends on multi-symbol interleaving and is
   //     refused (D-o).
