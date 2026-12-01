@@ -134,6 +134,19 @@ void expectStrictlyRising(const Replayed& r) {
     EXPECT_GT(r.values[i].watermarkNs, r.values[i - 1].watermarkNs) << r.frames[i];
 }
 
+// The watermarks must be exactly what the rule computes from the stream's own
+// sequence of event times, and nothing else: a reference model written
+// independently of the Responder. Byte-identity between two replays alone
+// would miss a nudge driven by process state that happens to line up twice.
+void expectPureFunctionOfEventTimes(const Replayed& r) {
+  std::int64_t seen = 0, last = 0;
+  for (std::size_t i = 0; i < r.values.size(); ++i) {
+    if (r.values[i].eventTimeNs > seen) seen = r.values[i].eventTimeNs;
+    if (seen > 0) last = (seen > last + 1) ? seen : last + 1;
+    EXPECT_EQ(r.values[i].watermarkNs, last) << "frame " << i << ": " << r.frames[i];
+  }
+}
+
 } // namespace
 
 TEST(WatermarkReplayTest, SameInputReplayedGivesByteIdenticalWatermarks) {
@@ -149,6 +162,8 @@ TEST(WatermarkReplayTest, SameInputReplayedGivesByteIdenticalWatermarks) {
     if (sv.eventTimeNs != 0 && sv.watermarkNs != sv.eventTimeNs) ++nudged;
   EXPECT_GE(nudged, 6u) << "the bursts did not exercise the nudge";
   expectStrictlyRising(a);
+  expectPureFunctionOfEventTimes(a);
+  expectPureFunctionOfEventTimes(b);
 }
 
 TEST(WatermarkReplayTest, BucketedRecordsReplayByteIdentically) {
@@ -161,4 +176,6 @@ TEST(WatermarkReplayTest, BucketedRecordsReplayByteIdentically) {
     EXPECT_NE(sv.watermarkNs, 0);
   }
   expectStrictlyRising(a);
+  expectPureFunctionOfEventTimes(a);
+  expectPureFunctionOfEventTimes(b);
 }

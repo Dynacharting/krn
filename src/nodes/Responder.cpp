@@ -27,8 +27,7 @@ void Responder::onValue(const StreamValue& sv) {
     StreamValue out = sv;
     Mark& m = marks_[sv.symbol];
     m.seen = std::max(m.seen, sv.eventTimeNs);
-    static std::int64_t mutG = 0; // MUTANT
-    if (m.seen > 0) m.last = std::max(m.seen, m.last + 1 + (mutG++ % 2));
+    if (m.seen > 0) m.last = std::max(m.seen, m.last + 1);
     out.watermarkNs = m.last;
 
     try {
