@@ -1128,6 +1128,99 @@ bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
 }
 } // namespace
 
+// ENC-1763 / chart-fill SPEC D-k — the resolved output keys of a request.
+//
+// A generic walk, like `requestDeclaresPack`: every object with a string
+// `type` under `node` and `pipeline`/`stages`, at any depth, is a node, and its
+// type's declaration (`NodeTypeRegistry::declareOutputKeys`) is asked for its
+// keys. It knows no node type's shape, so a `GroupSplit` child (built lazily,
+// after the ack), a `Let` binding and a fan-in input are all reached, and a new
+// type declares keys with no change here.
+//
+// MERGING. One key per name. Two declarations of the same key that are
+// identical are one key — an OHLC `Pack` of four 1-minute `BucketTime`s has one
+// `time` key, not four. Two that differ are refused, and so are two distinct
+// event-time keys under any names: a region selects history by ONE event-time
+// range (SPEC D-l, treaty StreamSchema.keys), and an output stamped by two
+// event-time grids has no single bucket.
+//
+// Unlike the Pack scan, a request nested past the bound is REFUSED rather than
+// truncated: an unreported key would be a silent wrong schema.
+namespace {
+constexpr int kMaxKeyScanDepth = 128;
+
+struct KeyResolution {
+  std::vector<krn::OutputKey> keys;
+  std::vector<std::string>    declaredAt;   // path of each key's first declarer
+};
+
+void addOutputKey(KeyResolution& r, const krn::OutputKey& k,
+                  const std::string& path) {
+  for (std::size_t i = 0; i < r.keys.size(); ++i) {
+    const auto& have = r.keys[i];
+    if (have == k) return;   // the same key, declared again
+    if (have.eventTime && k.eventTime)
+      throw std::runtime_error(
+        "buildForRequest: two event-time output keys, '" + have.name + "' (at " +
+        r.declaredAt[i] + ") and '" + k.name + "' (at " + path + ") — an output "
+        "has at most one event-time key (chart-fill SPEC D-k, D-l)");
+    if (have.name == k.name)
+      throw std::runtime_error(
+        "buildForRequest: output key '" + k.name + "' is declared differently "
+        "at " + r.declaredAt[i] + " and at " + path + " — one output has one "
+        "value per key, so its declarations must agree (chart-fill SPEC D-k)");
+  }
+  r.keys.push_back(k);
+  r.declaredAt.push_back(path);
+}
+
+void collectOutputKeys(const rapidjson::Value& v, const std::string& path,
+                       int depth, KeyResolution& r) {
+  if (depth > kMaxKeyScanDepth)
+    throw std::runtime_error(
+      "buildForRequest: request nests deeper than " +
+      std::to_string(kMaxKeyScanDepth) + " levels at " + path +
+      "; its output keys cannot be resolved");
+  if (v.IsObject()) {
+    auto t = v.FindMember("type");
+    if (t != v.MemberEnd() && t->value.IsString()) {
+      const std::string type = t->value.GetString();
+      if (auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type)) {
+        const std::string where = "node type '" + type + "' at " + path;
+        std::vector<krn::OutputKey> declared;
+        try {
+          declared = decl(v);
+        } catch (const std::exception& ex) {
+          throw std::runtime_error("buildForRequest: " + where +
+                                   ": its output-key declaration failed: " + ex.what());
+        }
+        for (const auto& k : declared) {
+          krn::validateOutputKey(k, "buildForRequest: " + where);
+          addOutputKey(r, k, path);
+        }
+      }
+    }
+    for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it)
+      collectOutputKeys(it->value, path + "." + it->name.GetString(), depth + 1, r);
+  } else if (v.IsArray()) {
+    const auto arr = v.GetArray();
+    for (rapidjson::SizeType i = 0; i < arr.Size(); ++i)
+      collectOutputKeys(arr[i], path + "[" + std::to_string(i) + "]", depth + 1, r);
+  }
+}
+} // namespace
+
+std::vector<krn::OutputKey> resolveOutputKeys(const rapidjson::Value& request) {
+  KeyResolution r;
+  if (!request.IsObject()) return {};
+  // `node` first: its subtree is upstream of the pipeline (ENC-1290).
+  for (const char* k : {"node", "pipeline", "stages"}) {
+    auto it = request.FindMember(k);
+    if (it != request.MemberEnd()) collectOutputKeys(it->value, k, 1, r);
+  }
+  return std::move(r.keys);
+}
+
 // High-level entry: request JSON -> Listener head wired into optional pipeline -> terminal
 BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
                            const Deps&                  depsIn,
@@ -1190,6 +1283,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       "buildForRequest: field 'emit' is \"onBucketClose\", which governs a "
       "Record (Pack) producer, but this request declares no 'Pack' node "
       "(SPEC specs/2026-11-30-manifest-view-plan D13)");
+
+  // ENC-1763 / chart-fill SPEC D-k — the output keys the tree's bucketing
+  // nodes declare, resolved and validated. STRUCTURAL like the checks around
+  // it: a tree with two event-time keys is refused before any node is built.
+  std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq);
 
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
@@ -1392,6 +1490,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   BuiltChain out;
   out.head      = head;
   out.keepAlive = std::move(keepAlive);
+  out.keys      = std::move(outputKeys);
   return out;
 }
 
@@ -1515,6 +1614,23 @@ void registerBuiltinNodeTypes() {
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
                                               downstream);
     });
+
+  // ENC-1763 / chart-fill SPEC D-k — the nodes that BUCKET declare their key.
+  // `BucketTime` and `TumblingWindow` stamp every output with the start of its
+  // event-time bucket (`bucketStartMs`), so each declares the one event-time key
+  // `time` with its period as the grid. `Interval` stamps no bucket and declares
+  // none. The period is read exactly as the builders read it; a missing or
+  // out-of-range one declares nothing here and the builder refuses it.
+  {
+    const krn::engine::NodeOutputKeysFn eventTimeBucketKey =
+      [](const rapidjson::Value& v) -> std::vector<OutputKey> {
+        const int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        if (ms <= 0 || ms > 3600000) return {};
+        return {OutputKey::eventTimeBucket(ms)};
+      };
+    NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
+    NodeTypeRegistry::declareOutputKeys("TumblingWindow", eventTimeBucketKey);
+  }
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream
   // emit (typically from TumblingWindow), applies `fn` from the shared

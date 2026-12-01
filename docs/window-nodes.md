@@ -109,6 +109,12 @@ and the wire key is then **omitted**, not sent as zero. See
 `docs/ARCHITECTURE.md` §"Server replies" and
 `specs/2026-09-20-timestamps-on-the-wire/SPEC.md` D9/D10.
 
+Both nodes also **declare** that key (ENC-1763, chart-fill SPEC D-k): `time`,
+ORDERED INT64 nanoseconds of event time, `eventTime`, grid = the period in ns.
+The `subscribed` ack reports it, and a tree whose windows declare two different
+grids is refused at build, because an output has at most one event-time key.
+See `docs/ARCHITECTURE.md` §"Server replies".
+
 ### Empty-bucket semantics
 
 If no upstream values arrived during a period, no emit fires for that

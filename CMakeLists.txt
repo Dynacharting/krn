@@ -216,6 +216,7 @@ set(KRN_ENGINE_SOURCES
   src/core/Expr.cpp
   src/core/FunctionMap.cpp
   src/core/JsonValidator.cpp
+  src/core/OutputKey.cpp
   src/core/RequestRegistry.cpp
   src/core/TreeBuilder.cpp
   src/data/SymbolTable.cpp
@@ -534,6 +535,7 @@ if (KRN_BUILD_TESTS)
     tests/treebuilder/CorpusTest.cpp
     tests/treebuilder/FanInArityTest.cpp
     tests/treebuilder/FanInJoinKeyTest.cpp
+    tests/treebuilder/OutputKeysTest.cpp
     tests/treebuilder/RecordTerminalTest.cpp
     tests/treebuilder/TreeBuilderTest.cpp
     tests/validation/ValidationTest.cpp
