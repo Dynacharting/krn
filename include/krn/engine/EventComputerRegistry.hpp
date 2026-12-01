@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -7,6 +8,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "krn/engine/FillDeclaration.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/util/Config.hpp"
 
@@ -37,7 +39,51 @@ public:
   static void registerFactory(std::string eventType, Factory factory) {
     if (!factory) return;
     std::lock_guard lk(mx());
-    map()[std::move(eventType)].push_back(std::move(factory));
+    map()[std::move(eventType)].push_back(Entry{std::move(factory), {}, {}});
+  }
+
+  // ENC-1764 — register a factory together with its fill declaration
+  // (`krn/engine/FillDeclaration.hpp`) and a name the fill walk reports it by.
+  // A factory registered through either overload above is UNDECLARED, and an
+  // undeclared computer makes every tree unfillable: a computer may write any
+  // field of any stream, so the walk cannot rule one out of a tree.
+  static void registerFactory(std::string eventType, std::string name,
+                              Factory factory, ComponentFillFn fill) {
+    if (!factory) return;
+    std::lock_guard lk(mx());
+    map()[std::move(eventType)].push_back(
+        Entry{std::move(factory), std::move(name), std::move(fill)});
+  }
+  static void registerFactory(std::string eventType, std::string name,
+                              Factory factory, FillDeclaration decl) {
+    registerFactory(std::move(eventType), std::move(name), std::move(factory),
+                    ComponentFillFn{[d = std::move(decl)](const util::Config&) {
+                      return d;
+                    }});
+  }
+
+  // One row per registered factory, for the fill walk. Sorted by event type,
+  // then registration order, so a report is deterministic. `fill` is empty
+  // for an undeclared factory; `name` is empty when none was given.
+  struct FillInfo {
+    std::string     eventType;
+    std::size_t     index { 0 };   // registration order within eventType
+    std::string     name;
+    ComponentFillFn fill;
+  };
+  static std::vector<FillInfo> fillDeclarations() {
+    std::vector<FillInfo> out;
+    {
+      std::lock_guard lk(mx());
+      for (auto& [type, entries] : map())
+        for (std::size_t i = 0; i < entries.size(); ++i)
+          out.push_back(FillInfo{type, i, entries[i].name, entries[i].fill});
+    }
+    std::sort(out.begin(), out.end(), [](const FillInfo& a, const FillInfo& b) {
+      return a.eventType != b.eventType ? a.eventType < b.eventType
+                                        : a.index < b.index;
+    });
+    return out;
   }
 
   // Convenience overload: register a no-arg factory. The dispatcher's cfg is
@@ -59,7 +105,8 @@ public:
       std::lock_guard lk(mx());
       auto it = map().find(std::string(eventType));
       if (it == map().end()) return {};
-      factoriesCopy = it->second;
+      factoriesCopy.reserve(it->second.size());
+      for (auto& e : it->second) factoriesCopy.push_back(e.factory);
     }
     std::vector<std::unique_ptr<IEventComputer>> out;
     out.reserve(factoriesCopy.size());
@@ -81,8 +128,13 @@ public:
   }
 
 private:
-  static std::unordered_map<std::string, std::vector<Factory>>& map() {
-    static std::unordered_map<std::string, std::vector<Factory>> m;
+  struct Entry {
+    Factory         factory;
+    std::string     name;   // ENC-1764: for the fill walk's report
+    ComponentFillFn fill;   // ENC-1764: empty = undeclared
+  };
+  static std::unordered_map<std::string, std::vector<Entry>>& map() {
+    static std::unordered_map<std::string, std::vector<Entry>> m;
     return m;
   }
   static std::mutex& mx() {
