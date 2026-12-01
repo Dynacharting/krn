@@ -108,7 +108,9 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   // record belongs to that field's bucket. Slots filled in earlier buckets
   // are last-value-wins already — this does not make them older than they
   // are, it dates the record by its completion.
-  if (ds) ds->onValue(StreamValue{joinKey, ArgType{std::move(rec)}, sv.bucketStartMs});
+  // ENC-1760: dated by its completion too — the arriving field's event time.
+  if (ds) ds->onValue(StreamValue{joinKey, ArgType{std::move(rec)},
+                                  sv.bucketStartMs, sv.eventTimeNs});
 }
 
 void Pack::shutdown() noexcept {

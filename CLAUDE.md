@@ -201,8 +201,13 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   **no-op** — a record names only an interned `symbolId`, and routing under `""` would be a
   silent wrong answer. The `symbolId` → ticker resolution is a deliberate heap copy per
   record (`StreamValue` still carries `std::string symbol`); do not remove it without
-  ENC-1487's numbers, which measure it as a separate step. **(3)** No event time:
-  `header.tsEventNs` is not exposed as a field and the clock nodes are untouched (SPEC D9).
+  ENC-1487's numbers, which measure it as a separate step. **(3)** Event time is an
+  argument, not a field (ENC-1760, chart-fill SPEC D-f): `header.tsEventNs` is still not exposed
+  as a field; the caller passes it as `onRecord(..., eventTimeNs)` (or `Event::eventTimeNs` on
+  `onTick`), and it lands on every `StreamValue::eventTimeNs` the tick produces — raw, builtin,
+  computer-notified, and through every node. The engine reads no timestamp out of a payload. The
+  clock nodes (`BucketTime`, `Interval`, `TumblingWindow`'s close) still run on the wall clock
+  until ENC-1761 and stamp 0 on the pulses they make up.
   Mapping table and the reason for each omission: krn-data's `data/include/krn/data/RecordFieldSource.hpp`.
   Pinned by krn-data's `data/tests/RecordIngressParityTest.cpp` (in `krn_data_tests`; the engine-only
   JSON-free and refusal cases are `tests/dispatch/RecordIngressEngineTest.cpp`), which compares deliveries **in

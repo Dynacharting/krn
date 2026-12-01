@@ -140,10 +140,30 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 // StreamValue stays an **aggregate** — a default member initializer does not
 // change that in C++20 — so every existing `StreamValue{sym, val}` braced-init
 // site compiles unchanged and value-initialises this member to 0.
+//
+// `eventTimeNs` (ENC-1760, SPEC specs/2026-12-01-chart-fill D-f) is the
+// DATA's own time for this value: epoch nanoseconds of the event that produced
+// it, never a reading of any clock. It is set once, at ingress, from the
+// caller-supplied event timestamp (`Event::eventTimeNs` on `onTick`, the
+// `eventTimeNs` argument of `onRecord`) and every node that derives a value
+// carries it forward:
+//
+//   * a value derived from ONE input (Worker, Expr, Field, VectorReducer, a
+//     pass-through) carries that input's event time;
+//   * a value emitted because an input ARRIVED (Aggregate, Pack) carries the
+//     arriving input's event time — the same rule `bucketStartMs` follows;
+//   * a value sampled on a clock (AtomicAccessor) carries the clock's;
+//   * a window (TumblingWindow) carries the latest event time it buffered.
+//
+// **0 means "no event time"** — an ingress that supplied none, or a pulse a
+// source node made up on its own (`BucketTime`, `Interval`; ENC-1761 moves
+// them onto event time). The engine names no timestamp field and reads no
+// payload to find one: the connector that knows its feed hands the time over.
 struct StreamValue {
   std::string symbol;
   ArgType value;
   std::int64_t bucketStartMs{0};
+  std::int64_t eventTimeNs{0};
 };
 
 } // namespace krn

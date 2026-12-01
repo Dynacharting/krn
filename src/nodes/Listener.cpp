@@ -86,13 +86,10 @@ void Listener::onValue(const krn::StreamValue& sv) {
   // pool, one task at a time per DAG. The cost is that one DAG can no longer
   // occupy more than one core, which SPEC §5 Q2 rules acceptable.
   //
-  // The strand path forwards the whole `StreamValue`, so `bucketStartMs`
-  // (ENC-1280) survives; the pool path below rebuilds a two-field value and
-  // drops it. That is not a behaviour change today — `Dispatcher` constructs
-  // every pushed value with `bucketStartMs == 0` (StreamValue.hpp:134-138
-  // calls the raw Listener path "no bucket identity"), so there is nothing to
-  // lose on either path. It is written the correct way here so the difference
-  // does not become one later.
+  // Every path forwards the whole `StreamValue`, so `bucketStartMs`
+  // (ENC-1280) and `eventTimeNs` (ENC-1760) survive. The pool path used to
+  // rebuild a two-field value; that lost nothing while the Dispatcher stamped
+  // no metadata, and would have dropped the event time once it did.
   // ENC-1335 — THE PULL SAMPLE IS TAKEN HERE, NOT ON THE EXECUTOR.
   //
   // This function runs on the ingress thread (ENC-1005 made `Dispatcher`
@@ -126,8 +123,11 @@ void Listener::onValue(const krn::StreamValue& sv) {
       if (auto deliver = down->bindAtClock(sv)) pool_->post(std::move(deliver));
       return;
     }
-    pool_->post([d = std::move(down), sym = sv.symbol, val = sv.value]() mutable {
-      d->onValue(krn::StreamValue{std::move(sym), std::move(val)});
+    // ENC-1760: forward the WHOLE value, as the strand path does. This used
+    // to rebuild a two-field StreamValue, which dropped `bucketStartMs` and
+    // would now drop `eventTimeNs` — the ingress stamps a real one.
+    pool_->post([d = std::move(down), sv]() mutable {
+      d->onValue(sv);
     });
   } else {
     down->onValue(sv);
