@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 #include <rapidjson/document.h>
+#include "krn/KeyFlow.hpp"
 #include "krn/OutputKey.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
@@ -78,6 +79,22 @@ public:
     return it == keyDecls().end() ? NodeOutputKeysFn{} : it->second;
   }
 
+  // ENC-1763 — a combinator declares how keys flow through it (see
+  // krn/KeyFlow.hpp for the rule). First-wins, like the builder. A type with
+  // a key flow is asked for it instead of its plain declaration; a type with
+  // neither passes keys through.
+  static bool declareKeyFlow(std::string name, NodeKeyFlowFn fn) {
+    if (!fn) return false;
+    std::lock_guard lk(mx());
+    return keyFlows().emplace(std::move(name), std::move(fn)).second;
+  }
+
+  static NodeKeyFlowFn keyFlow(std::string_view name) {
+    std::lock_guard lk(mx());
+    auto it = keyFlows().find(std::string(name));
+    return it == keyFlows().end() ? NodeKeyFlowFn{} : it->second;
+  }
+
   static bool contains(std::string_view name) {
     std::lock_guard lk(mx());
     return map().count(std::string(name)) > 0;
@@ -95,9 +112,14 @@ public:
     std::lock_guard lk(mx());
     map().clear();
     keyDecls().clear();
+    keyFlows().clear();
   }
 
 private:
+  static std::unordered_map<std::string, NodeKeyFlowFn>& keyFlows() {
+    static std::unordered_map<std::string, NodeKeyFlowFn> m;
+    return m;
+  }
   static std::unordered_map<std::string, NodeOutputKeysFn>& keyDecls() {
     static std::unordered_map<std::string, NodeOutputKeysFn> m;
     return m;
