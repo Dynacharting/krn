@@ -129,14 +129,12 @@ TEST(LetBorrowedConsumer, OneRefNeverShutsTheCallersDownstream) {
 // Let it had already built. Before the fix that Let shut down the shared
 // Worker, and BTC — whose child is healthy — went silent.
 //
-// ETH reaches the split through a Chain-head Tee of two Listeners, one per
-// symbol, which the Dispatcher drives directly.
+// The request's head Listener is on BTC, so ETH's value is handed to that head
+// the way any multi-symbol upstream would (a Listener forwards a pushed value
+// as its own); the split keys on the value's symbol.
 constexpr const char* kSiblings = R"({
   "key":1,"streamKey":"BTC","field":"px",
   "node":{"type":"Chain","stages":[
-    {"type":"Tee","outputs":[
-      {"type":"Listener","streamKey":"BTC","field":"px"},
-      {"type":"Listener","streamKey":"ETH","field":"px"}]},
     {"type":"GroupSplit","child":{"type":"Tee","outputs":[
       {"type":"Let",
        "bindings":{"x":{"type":"Listener","field":"px"}},
@@ -180,7 +178,11 @@ SiblingRun runSiblings(bool sendEth) {
   r.btcBeforeEth = probe->count("BTC");
 
   if (sendEth) {
-    try { tick(disp, "ETH", i); } catch (const std::exception&) { r.ethThrew = true; }
+    StreamValue eth;
+    eth.symbol      = "ETH";
+    eth.value       = 100.0 + i;
+    eth.eventTimeNs = kT0Ns + i * kStepNs;
+    try { chain.head->onValue(eth); } catch (const std::exception&) { r.ethThrew = true; }
     ++i;
   }
   const std::size_t mark = probe->count("BTC");
