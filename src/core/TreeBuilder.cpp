@@ -1158,18 +1158,17 @@ void addOutputKey(KeyResolution& r, const krn::OutputKey& k,
                   const std::string& path) {
   for (std::size_t i = 0; i < r.keys.size(); ++i) {
     const auto& have = r.keys[i];
-    if (have.name == k.name) {
-      if (have == k) return;   // the same key, declared again
-      throw std::runtime_error(
-        "buildForRequest: output key '" + k.name + "' is declared differently "
-        "at " + r.declaredAt[i] + " and at " + path + " — one output has one "
-        "value per key, so its declarations must agree (chart-fill SPEC D-k)");
-    }
+    if (have == k) return;   // the same key, declared again
     if (have.eventTime && k.eventTime)
       throw std::runtime_error(
         "buildForRequest: two event-time output keys, '" + have.name + "' (at " +
         r.declaredAt[i] + ") and '" + k.name + "' (at " + path + ") — an output "
         "has at most one event-time key (chart-fill SPEC D-k, D-l)");
+    if (have.name == k.name)
+      throw std::runtime_error(
+        "buildForRequest: output key '" + k.name + "' is declared differently "
+        "at " + r.declaredAt[i] + " and at " + path + " — one output has one "
+        "value per key, so its declarations must agree (chart-fill SPEC D-k)");
   }
   r.keys.push_back(k);
   r.declaredAt.push_back(path);
