@@ -1,0 +1,159 @@
+// ENC-1832 — a failed `Tee` or `Switch` branch build leaves nothing subscribed.
+//
+// Both builders build their branches in order into one shared `downstream`. A
+// branch that throws after earlier branches were built used to strand those
+// earlier branches: a `Listener` branch stayed registered with the Dispatcher,
+// walked on every tick, delivering to nothing, and nothing could stop it.
+// JsonValidator does not check `fn` names, so a client could leak one
+// subscription per rejected subscribe. The fan-ins closed this hole in
+// ENC-1291 and `Chain` in ENC-1829; this is the same `SubBuildUnwind`, applied
+// to the two branch builders. Found by ENC-1829's adversarial review.
+//
+// Each refusal is paired with the same shape built successfully, so a
+// subscription count of 0 cannot pass because the branch was never subscribed
+// in the first place.
+
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/TreeBuilder.hpp"
+#include "krn/nodes/INode.hpp"
+
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+
+#include <cstddef>
+#include <memory>
+#include <string>
+
+using namespace krn;
+
+namespace {
+
+class NullSink final : public INode {
+public:
+  void onValue(const StreamValue&) override {}
+  void shutdown() noexcept override {}
+};
+
+struct Outcome {
+  bool        threw{false};
+  std::size_t subsAfterBuild{0};
+};
+
+// Build `json` against a fresh Dispatcher and report whether it threw and how
+// many subscriptions it left behind. A successful build is torn down by the
+// test, not here, so its count is what the build itself subscribed.
+Outcome build(const char* json, Dispatcher& disp, AtomicStore& store,
+              tree::BuiltChain* keep) {
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(json);
+  EXPECT_FALSE(d.HasParseError()) << json;
+  Outcome o;
+  const std::size_t before = disp.subscriptionCount();
+  try {
+    auto chain = tree::buildForRequest(d, deps, std::make_shared<NullSink>());
+    if (keep) *keep = std::move(chain);
+  } catch (const std::exception&) {
+    o.threw = true;
+  }
+  o.subsAfterBuild = disp.subscriptionCount() - before;
+  return o;
+}
+
+void teardown(tree::BuiltChain& c) {
+  for (auto& n : c.keepAlive) if (n) n->shutdown();
+  if (c.head) c.head->shutdown();
+}
+
+// The refused shape and its control differ only in the failing branch's `fn`.
+void expectNoLeak(const char* bad, const char* good, std::size_t goodSubs) {
+  {
+    AtomicStore store;
+    Dispatcher  disp(nullptr, &store);
+    tree::BuiltChain c;
+    const auto o = build(good, disp, store, &c);
+    ASSERT_FALSE(o.threw) << "control did not build: " << good;
+    EXPECT_EQ(o.subsAfterBuild, goodSubs)
+        << "control: the branches did not subscribe, so a 0 below proves nothing";
+    teardown(c);
+    EXPECT_EQ(disp.subscriptionCount(), 0u) << "control teardown";
+  }
+  {
+    AtomicStore store;
+    Dispatcher  disp(nullptr, &store);
+    const auto o = build(bad, disp, store, nullptr);
+    ASSERT_TRUE(o.threw) << "the bad branch did not throw: " << bad;
+    EXPECT_EQ(o.subsAfterBuild, 0u)
+        << "a branch built before the throw stayed subscribed";
+  }
+}
+
+// --- Tee ------------------------------------------------------------------
+
+TEST(BranchBuildUnwind, AFailedTeeOutputLeavesNoSubscription) {
+  expectNoLeak(
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Tee","outputs":[
+          {"type":"Listener","field":"qty"},
+          {"type":"Worker","fn":"no_such_fn"}]}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Tee","outputs":[
+          {"type":"Listener","field":"qty"},
+          {"type":"Worker","fn":"last"}]}})",
+    2u);   // head px Listener + the qty branch
+}
+
+// Several earlier branches, one of them a GroupSplit whose shutdown must run.
+TEST(BranchBuildUnwind, AFailedLaterTeeOutputUnwindsEveryEarlierOne) {
+  expectNoLeak(
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Tee","outputs":[
+          {"type":"Listener","field":"qty"},
+          {"type":"Chain","stages":[
+            {"type":"Listener","field":"px"},
+            {"type":"Worker","fn":"last"}]},
+          {"type":"Worker","fn":"no_such_fn"}]}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Tee","outputs":[
+          {"type":"Listener","field":"qty"},
+          {"type":"Chain","stages":[
+            {"type":"Listener","field":"px"},
+            {"type":"Worker","fn":"last"}]},
+          {"type":"Worker","fn":"last"}]}})",
+    3u);
+}
+
+// --- Switch ---------------------------------------------------------------
+
+// The ticket's shape: the cases build, then the default throws.
+TEST(BranchBuildUnwind, AFailedSwitchDefaultLeavesNoSubscription) {
+  expectNoLeak(
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Switch","select":0,
+          "cases":[{"type":"Listener","field":"qty"}],
+          "default":{"type":"Worker","fn":"no_such_fn"}}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Switch","select":0,
+          "cases":[{"type":"Listener","field":"qty"}],
+          "default":{"type":"Worker","fn":"last"}}})",
+    2u);
+}
+
+// A later case throws after an earlier case was built.
+TEST(BranchBuildUnwind, AFailedSwitchCaseLeavesNoSubscription) {
+  expectNoLeak(
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Switch","select":0,
+          "cases":[{"type":"Listener","field":"qty"},
+                   {"type":"Worker","fn":"no_such_fn"}]}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"Switch","select":0,
+          "cases":[{"type":"Listener","field":"qty"},
+                   {"type":"Worker","fn":"last"}]}})",
+    2u);
+}
+
+} // namespace
