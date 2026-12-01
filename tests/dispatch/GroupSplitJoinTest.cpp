@@ -195,6 +195,64 @@ TEST(GroupSplitJoin, ASplitOverATransformStillReceivesItsUpstream) {
   for (int i = 0; i < kTicks; ++i) EXPECT_DOUBLE_EQ(out[i].value, pxAt(i));
 }
 
+// Review finding 1: a split over a FAN-IN that mixes a pull input with a
+// Listener must still hand the fan-in its value — the fan-in uses it only as
+// the clock for its pull input, never as a member. (An early draft withheld it
+// because a Listener appears in the child, and this shape went from 20 outputs
+// to 0.) The accessor reads qty, the Listener reads px.
+TEST(GroupSplitJoin, ASplitOverAMixedFanInStillClocksItsPullInput) {
+  constexpr const char* kMixed = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"AtomicAccessor","field":"qty"},
+      {"type":"Listener","field":"px"}]}}})";
+  const auto out = run(kMixed, {"BTC"}, nullptr);
+  expectQtyPxTuples(out, "split over a mixed fan-in");
+  EXPECT_GE(out.size(), 2u * (kTicks - 1));
+
+  // And as a join input: the outer join clocks the split, the split clocks the
+  // inner fan-in, and the inner accessor fires.
+  constexpr const char* kNested = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"GroupSplit","child":{"type":"Aggregate","arity":2,"inputs":[
+        {"type":"AtomicAccessor","field":"qty"},
+        {"type":"Listener","field":"px"}]}},
+      {"type":"Listener","streamKey":"BTC","field":"px"}]}})";
+  EXPECT_FALSE(run(kNested, {"BTC"}, nullptr).empty())
+      << "the split's inner fan-in was never clocked";
+}
+
+// Review finding 2: the split's child is built lazily, after an enclosing
+// `Let` builder has returned, so a `Ref` in it used to resolve through a
+// dangling binding scope (ASan: stack-use-after-return). Refused at build
+// time, leaving nothing subscribed.
+TEST(GroupSplitJoin, ARefInASplitChildIsRefused) {
+  constexpr const char* kRef = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{"q":{"type":"AtomicAccessor","field":"qty"}},
+      "body":{"type":"GroupSplit","child":{"type":"Aggregate","arity":2,"inputs":[
+        {"type":"Ref","name":"q"},
+        {"type":"Listener","field":"px"}]}}}})";
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(kRef);
+  ASSERT_FALSE(d.HasParseError());
+  const std::size_t before = disp.subscriptionCount();
+  std::string why;
+  try {
+    tree::buildForRequest(d, deps, std::make_shared<Sink>());
+  } catch (const std::exception& ex) {
+    why = ex.what();
+  }
+  EXPECT_NE(why.find("may not contain a 'Ref'"), std::string::npos) << why;
+  EXPECT_EQ(disp.subscriptionCount(), before);
+}
+
 // A GroupSplit whose child has no clock of its own still receives the clock,
 // as before: the clock is what drives a pull child.
 TEST(GroupSplitJoin, AGroupSplitOverAPullChildIsStillClocked) {
