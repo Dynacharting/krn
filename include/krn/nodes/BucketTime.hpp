@@ -43,6 +43,7 @@ private:
   const bool childSamplesAtClock_;
 
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> warnedUntimed_{false};
   std::mutex mx_;                    // guards clock_
   eventtime::BucketClock clock_;
 };

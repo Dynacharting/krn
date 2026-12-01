@@ -133,20 +133,33 @@ TEST(TumblingWindowTest, MultipleSymbolsShareTheWindowClock) {
   EXPECT_EQ(b, 1u);
 }
 
-TEST(TumblingWindowTest, UntimedAndLateValuesJoinTheOpenBucket) {
+TEST(TumblingWindowTest, LateValuesJoinTheOpenBucketAndUntimedAreDropped) {
   auto rec = std::make_shared<RecorderNode>();
   TumblingWindow tw(100ms, rec);
-  tw.onValue(StreamValue{"X", ArgType{1.0}});    // untimed, before any clock
+  tw.onValue(StreamValue{"X", ArgType{1.0}});    // untimed: dropped
   tw.onValue(v("X", 2.0, kT0Ms + 150));          // opens [T0+100, T0+200)
-  tw.onValue(StreamValue{"X", ArgType{3.0}});    // untimed
+  tw.onValue(StreamValue{"X", ArgType{3.0}});    // untimed: dropped
   tw.onValue(v("X", 4.0, kT0Ms + 20));           // late: clock does not regress
   EXPECT_TRUE(rec->snapshot().empty());
   tw.onValue(v("X", 5.0, kT0Ms + 200));
   auto f = rec->snapshot();
   ASSERT_EQ(f.size(), 1u);
-  EXPECT_EQ(f[0].values, (std::vector<double>{1, 2, 3, 4}));
+  EXPECT_EQ(f[0].values, (std::vector<double>{2, 4}));
   EXPECT_EQ(f[0].bucketStartMs, kT0Ms + 100);
   EXPECT_EQ(f[0].eventTimeNs, ns(kT0Ms + 150)) << "max, not last-arrived";
+}
+
+// A feed that stamps no event time must not grow the buffer: every value is
+// dropped, nothing is retained, nothing is emitted.
+TEST(TumblingWindowTest, AnUntimedFeedBuffersNothing) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec);
+  for (int i = 0; i < 100000; ++i) tw.onValue(StreamValue{"X", ArgType{1.0 * i}});
+  tw.onValue(v("X", 0.0, kT0Ms));
+  tw.onValue(v("X", 0.0, kT0Ms + 100));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_EQ(f[0].values.size(), 1u) << "untimed values were buffered";
 }
 
 // 8 threads x 250 values, all in one bucket, then one closing value: every

@@ -5,6 +5,9 @@ Gate: no node source (src/nodes/, include/krn/nodes/) names a clock or a timed
 wait. Comments and string literals are stripped first, so prose that explains
 the rule ("the wall clock used to ...") does not trip it; code does.
 
+Scope: the node directories only, as the ticket asks. A node that calls a
+helper elsewhere which reads the clock is not caught here; review covers that.
+
 Exit 0 pass, 1 violation, 2 could not run (no node sources found — a gate that
 scans nothing must not pass). `--selftest` runs the matcher against inputs that
 violate it and inputs that must not, and needs no source tree.
@@ -28,15 +31,21 @@ FORBIDDEN = [
     (re.compile(r"\bwait_until\s*\("), "a timed wait (wait_until)"),
     (re.compile(r"\btry_lock_for\s*\(|\btry_lock_until\s*\("), "a timed lock"),
     (re.compile(r"\bsleep_for\s*\(|\bsleep_until\s*\("), "a sleep"),
-    (re.compile(r"\bsteady_timer\b|\bsystem_timer\b|\bdeadline_timer\b"), "an asio timer"),
-    (re.compile(r"\bclock_gettime\s*\(|\bgettimeofday\s*\(|(?<![\w.:>])time\s*\(\s*(nullptr|NULL|0)?\s*\)"), "a C clock call"),
+    (re.compile(r"\b(steady|system|deadline|high_resolution|basic_waitable|basic_deadline)_timer\b"), "an asio timer"),
+    (re.compile(r"\b(microsec|second)_clock\b|\bposix_time\s*::\s*\w*clock"), "a boost clock"),
+    (re.compile(r"\bclock_gettime\s*\(|\bgettimeofday\s*\(|\btimespec_get\s*\("), "a C clock call"),
+    # time(...) / clock() — bare, std:: or :: qualified; not a member (x.time()).
+    (re.compile(r"(?:^|[^\w.>:]|\bstd::|(?:^|[^\w])::)time\s*\(\s*(nullptr|NULL|0|&\w+)?\s*\)"), "a C clock call (time)"),
+    (re.compile(r"(?:^|[^\w.>:]|\bstd::|(?:^|[^\w])::)clock\s*\(\s*\)"), "a C clock call (clock)"),
 ]
 
 _STRIP = re.compile(
     r'//[^\n]*'                      # line comment
     r'|/\*.*?\*/'                    # block comment
     r'|"(?:\\.|[^"\\\n])*"'          # string literal
-    r"|'(?:\\.|[^'\\\n])*'",         # char literal
+    # char literal; not a C++14 digit separator (1'000'000), which follows a
+    # digit or hex letter and would otherwise swallow code up to the next '.
+    r"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\\n])'",
     re.S)
 
 
@@ -64,6 +73,12 @@ def selftest():
         "std::this_thread::sleep_for(1ms);",
         "boost::asio::steady_timer t(ioc);",
         "auto t = time(nullptr);",
+        "auto t = std::time(nullptr);",
+        "auto t = ::time(nullptr);",
+        "auto c = std::clock();",
+        "auto t = boost::posix_time::microsec_clock::universal_time();",
+        "asio::high_resolution_timer t(ioc);",
+        "constexpr long k = 1'000'000'000; sleep_for(d); char c='x';",
     ]
     good = [
         "// the system_clock used to drive this; cv.wait_for(lk) was here",
@@ -71,6 +86,8 @@ def selftest():
         'log("wait_until( is gone");',
         "std::int64_t eventTimeNs = sv.eventTimeNs;",
         "int lifetime(int); x.time(); runtime(0);",
+        "auto c = a.clock(); auto d = p->clock(); auto e = Foo::time();",
+        "char q = '\\''; constexpr long k = 1'000'000;",
     ]
     ok = True
     for s in bad:

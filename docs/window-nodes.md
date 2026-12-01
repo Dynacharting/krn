@@ -38,13 +38,20 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
 `tests/dispatch/EventTimeWindowReplayTest.cpp`:
 
 - **Time advances only on data.** A quiet final bucket stays open until a
-  later value arrives. The data-side answer is to join a time-message or
-  heartbeat source into the window (D-f, P1), never a timer.
+  later value arrives. The data-side answer is a joined time-message or
+  heartbeat source (D-f, P1), never a timer — but no tree shape that routes
+  one into a window exists yet; a heartbeat that reaches the window today is
+  buffered and emitted under its own symbol.
 - **The clock is the window's**, not each symbol's: a value of any symbol
-  (including a joined heartbeat) closes the open bucket for every symbol.
-- **An untimed value (`eventTimeNs == 0`) or one older than the clock** does
-  not move the clock; it is buffered into the open bucket. Re-keying late
-  stragglers is ENC-1762's work.
+  closes the open bucket for every symbol.
+- **A value older than the clock** does not move it; it is buffered into the
+  open bucket. Re-keying late stragglers is ENC-1762's work.
+- **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
+  `WARN` per window: it cannot be placed on the grid, and buffering it on a
+  feed that stamps no time would grow without bound. **So a live source must
+  stamp `Event::eventTimeNs` at ingress** — the reference/synthetic connectors
+  here and krn-common's market connector (ENC-1767) do not yet, and until they
+  do every window, `BucketTime` and `Interval` on them is silent.
 - **It owns no thread and needs no pool.** The close runs inline on the thread
   that delivered the closing value (the request strand live, the ingress
   thread in a pool-less replay), so buckets reach downstream in order.
