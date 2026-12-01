@@ -27,6 +27,14 @@ using NodeBuilderFn = std::function<std::shared_ptr<INode>(
 using NodeOutputKeysFn =
     std::function<std::vector<OutputKey>(const rapidjson::Value& spec)>;
 
+// ENC-1763: how keys pass through a COMBINATOR — a node type with sub-nodes
+// (krn/KeyFlow.hpp). Given the node's spec, the keys arriving at its input
+// and its path, it returns the keys leaving it, flowing and merging its
+// sub-nodes through `ctx`.
+using NodeKeyFlowFn = std::function<KeyFlowState(
+    const rapidjson::Value& spec, const KeyFlowState& in, KeyFlowContext& ctx,
+    const std::string& path)>;
+
 class NodeTypeRegistry {
 public:
   // Tag instance — see EventTypeRegistry::singleton() for rationale.

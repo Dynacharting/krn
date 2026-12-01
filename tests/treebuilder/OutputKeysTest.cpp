@@ -371,3 +371,31 @@ TEST(OutputKeysTest, OverDeepRequestIsRefusedNotTruncated) {
   auto req = parse(R"({"streamKey":"S","field":"px","node":)" + node + "}");
   EXPECT_THROW(krn::tree::resolveOutputKeys(req), std::runtime_error);
 }
+
+// Only the pipeline spelling the builder builds is read: the first of
+// `pipeline` / `stages` that is an array. A `stages` beside a `pipeline` is
+// never built, so it declares nothing.
+TEST(OutputKeysTest, AnUnbuiltStagesSpellingDeclaresNothing) {
+  krn::registerBuiltinNodeTypes();
+  auto empty = parse(R"({"streamKey":"S","field":"px","pipeline":[],
+      "stages":[{"type":"TumblingWindow","periodMs":60000}]})");
+  EXPECT_TRUE(krn::tree::resolveOutputKeys(empty).empty());
+  auto both = parse(R"({"streamKey":"S","field":"px",
+      "pipeline":[{"type":"TumblingWindow","periodMs":60000}],
+      "stages":[{"type":"TumblingWindow","periodMs":300000}]})");
+  const auto keys = krn::tree::resolveOutputKeys(both);
+  ASSERT_EQ(keys.size(), 1u);
+  EXPECT_EQ(keys[0], OutputKey::eventTimeBucket(60000));
+}
+
+// First-wins, like the builder: a later declaration cannot replace the keys
+// of a type, so the engine's BucketTime keeps its own.
+TEST(OutputKeysTest, DeclarationsAreFirstWins) {
+  krn::registerBuiltinNodeTypes();
+  EXPECT_FALSE(NodeTypeRegistry::declareOutputKeys("BucketTime",
+      [](const rapidjson::Value&) { return std::vector<OutputKey>{}; }));
+  auto req = parse(R"({"streamKey":"S","field":"px","pipeline":[{"type":"BucketTime","ms":1000}]})");
+  const auto keys = krn::tree::resolveOutputKeys(req);
+  ASSERT_EQ(keys.size(), 1u);
+  EXPECT_EQ(keys[0], OutputKey::eventTimeBucket(1000));
+}
