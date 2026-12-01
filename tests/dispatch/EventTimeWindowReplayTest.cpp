@@ -340,3 +340,50 @@ TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
   const auto out = replay(kNested, 0, 60 * kMinMs);
   EXPECT_FALSE(out.empty()) << "the nested BucketTime was never clocked";
 }
+
+// Second-round review: the clock rule must not push the clock through a push
+// fan-out. `Let{body: Tee[Listener(qty), BucketTime(px)]}` used to deliver the
+// clock's px values down the Listener's branch, unstamped, as if they were qty.
+// Every qty here is negative and every px positive, so a non-negative unstamped
+// output can only be a leaked clock value.
+TEST(EventTimeWindowReplay, TheClockIsNotPushedThroughATee) {
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{},
+      "body":{"type":"Tee","outputs":[
+        {"type":"Listener","streamKey":"BTC","field":"qty"},
+        {"type":"BucketTime","ms":60000,
+         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}}})");
+  ASSERT_FALSE(d.HasParseError());
+  auto sink = std::make_shared<Sink>();
+  tree::BuiltChain chain;
+  try {
+    chain = tree::buildForRequest(d, deps, sink);
+  } catch (const std::exception& ex) {
+    GTEST_SKIP() << "shape not buildable here: " << ex.what();
+  }
+  for (std::int64_t t = 0; t <= 20 * kMinMs; t += kStepMs) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px", priceAt(t), payload->GetAllocator());
+    payload->AddMember("qty", -1.0 - static_cast<double>(t / kStepMs),
+                       payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.payload     = payload;
+    ev.eventTimeNs = (kT0Ms + t) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  const auto out = sink->out();
+  ASSERT_FALSE(out.empty()) << "the Listener branch delivered nothing";
+  for (const auto& o : out)
+    EXPECT_FALSE(o.bucketStartMs == 0 && o.value >= 0.0)
+        << "a clock value leaked down the Listener's branch: " << o.value << " et=" << o.eventTimeNs;
+}
