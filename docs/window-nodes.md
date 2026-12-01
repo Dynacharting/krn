@@ -89,7 +89,9 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   `Aggregate` forwards a tuple member by member, all under one bucket key
   (join-correctness SPEC Q5), and a multi-output `Tee` sends one input down
   every branch, as does a `Let` binding to its `Ref`s, wherever two of them meet
-  again (a `Tee` or `Switch`; separate `Pack` fields do not). Fed keyed
+  again (a `Tee` or `Switch`; separate `Pack` fields do not), and a `Switch`
+  with two or more keyed cases where one buckets for itself (its own source or
+  its own window). Fed keyed
   input (even through a mid-chain `Listener`), each gives several values under one key,
   which a `Worker` or `TumblingWindow` cannot tell from a re-send. Such a tree
   is refused at build, naming the `Aggregate`/`Tee`. Use `Pack` (one record

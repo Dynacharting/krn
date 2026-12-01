@@ -369,3 +369,46 @@ TEST(ReSentBucketReplay, AMemberWisePackFieldStaysMemberWise) {
     }
   }
 }
+
+// Review finding (ENC-1840, round 3): Switch cases that bucket for themselves
+// each emit per bucket, so two of them put two values under one key.
+TEST(ReSentBucketReplay, SwitchCasesThatBucketOnTheirOwnAreMemberWise) {
+  for (const char* json : {
+         // own sources
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "node":{"type":"Switch","select":0,"cases":[
+               {"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"px"},
+                 {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},
+               {"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},
+                 {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]}]},
+             "pipeline":[{"type":"Worker","fn":"sum"}]})",
+         // one unkeyed binding, windowed separately on each path
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "node":{"type":"Let","bindings":{"x":{"type":"Expr","expr":{"ref":"value"}}},
+               "body":{"type":"Switch","select":0,"cases":[
+                 {"type":"Chain","stages":[{"type":"Ref","name":"x"},
+                   {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},
+                 {"type":"Chain","stages":[{"type":"Ref","name":"x"},
+                   {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"min"}]}]}},
+             "pipeline":[{"type":"Worker","fn":"sum"}]})",
+         // a window per case over the ROUTED values: one minute can close in both
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "pipeline":[{"type":"Switch","select":{"op":"gt","args":[{"ref":"value"},100]},"cases":[
+                 {"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},
+                 {"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]}]},
+               {"type":"Worker","fn":"sum"}]})",
+       }) {
+    const auto err = buildError(json);
+    EXPECT_NE(err.find("Switch at"), std::string::npos) << json << "\n" << err;
+  }
+}
+
+// A Switch that only routes a keyed value to stateless cases stays legal.
+TEST(ReSentBucketReplay, ASwitchThatOnlyRoutesKeyedValuesStillBuilds) {
+  EXPECT_EQ(buildError(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},
+      {"type":"Switch","select":{"op":"gt","args":[{"ref":"value"},100]},"cases":[
+        {"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},2]}},
+        {"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},3]}}]},
+      {"type":"Worker","fn":"sum"}]})"), "");
+}
