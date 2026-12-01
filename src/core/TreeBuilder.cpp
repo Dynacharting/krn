@@ -1751,7 +1751,6 @@ void registerBuiltinNodeTypes() {
         KeyFlowState out;
         out.memberwiseAt = in.memberwiseAt;
         out.mayKeys      = in.mayKeys;
-        out.refTags      = in.refTags;
         return out;
       });
 
@@ -1855,11 +1854,11 @@ void registerBuiltinNodeTypes() {
             const std::string p = path + ".fields." + it->name.GetString();
             b.emplace_back(p, ctx.flow(it->value, in, p));
           }
-        // ENC-1840: a Pack joins its fields into one record, so two fields
-        // reading one Let binding do not meet as separate values (refsMeet =
-        // false). A field that is ITSELF member-wise still is: the Pack emits
-        // one record per member, all under one key, so the mark is kept.
-        return ctx.merge(b, /*refsMeet=*/false);
+        // ENC-1840: a Pack emits one record per completion, not its fields
+        // one by one, so its output is not member-wise.
+        KeyFlowState out = ctx.merge(b);
+        out.memberwiseAt.clear();
+        return out;
       });
 
     // GroupSplit routes each value into a per-group child built from one

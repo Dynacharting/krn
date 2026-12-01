@@ -242,7 +242,8 @@ TEST(ReSentBucketReplay, KeyedTeeOutputIntoAWorkerIsRefused) {
 // What stays legal: an unkeyed Aggregate (raw ticks — Worker appends them as
 // before), a keyed Pack (one record per bucket), a keyed Aggregate into a
 // stateless step, a window fed by an UNKEYED join (it buckets the members as
-// raw values), and a Let binding read by two Refs that a Pack joins.
+// raw values), a Let binding read by two Refs that a Pack joins, and two
+// running indicators over one Let-bound bar series in separate Pack fields.
 TEST(ReSentBucketReplay, TheShapesThatKeepOneValuePerKeyStillBuild) {
   for (const char* json : {
          R"({"key":1,"streamKey":"BTC","field":"px",
@@ -270,6 +271,14 @@ TEST(ReSentBucketReplay, TheShapesThatKeepOneValuePerKeyStillBuild) {
                "body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"x"},
                                                "b":{"type":"Ref","name":"x"}}}},
              "pipeline":[{"type":"Field","name":"a"},{"type":"Worker","fn":"sum"}]})",
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "node":{"type":"Let",
+               "bindings":{"c":{"type":"Chain","stages":[
+                  {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"}]}},
+               "body":{"type":"Pack","fields":{
+                  "sum":{"type":"Chain","stages":[{"type":"Ref","name":"c"},{"type":"Worker","fn":"sum"}]},
+                  "mean":{"type":"Chain","stages":[{"type":"Ref","name":"c"},{"type":"Worker","fn":"mean"}]},
+                  "close":{"type":"Ref","name":"c"}}}}})",
          R"({"key":1,"streamKey":"BTC","field":"px",
              "pipeline":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},
                          {"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"sum"},
@@ -340,4 +349,23 @@ TEST(ReSentBucketReplay, AnAlignedRollupThenARunningSumConvergesWithTheFill) {
   const auto f = runThroughResponder(kJson, inEventTimeOrder(live));
   ASSERT_FALSE(f.merged.empty());
   expectSameMerge(l, f);
+}
+
+// Review finding (ENC-1840, round 2): a Pack whose field is itself member-wise
+// emits one record per member, all under one key — the mark must survive it.
+TEST(ReSentBucketReplay, AMemberWisePackFieldStaysMemberWise) {
+  for (const char* inner : {
+         R"({"type":"Tee","outputs":[{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+                                     {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})",
+         R"({"type":"Aggregate","arity":2,"inputs":[{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+                                                   {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"}) {
+    for (const char* consumer : {R"({"type":"Worker","fn":"sum"})",
+                                 R"({"type":"TumblingWindow","periodMs":300000})"}) {
+      const std::string json = std::string(R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{"a":)") + inner +
+        R"(}}},"pipeline":[{"type":"Field","name":"a"},)" + consumer + "]}";
+      const auto err = buildError(json.c_str());
+      EXPECT_NE(err.find("at node.child.fields.a"), std::string::npos) << json << "\n" << err;
+    }
+  }
 }
