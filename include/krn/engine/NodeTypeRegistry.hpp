@@ -50,14 +50,17 @@ public:
   // ENC-1763 — chart-fill SPEC D-k. A node type that BUCKETS declares the
   // output keys a node of that type puts on its outputs, as a function of the
   // node's own JSON spec (a window's period is its key's grid). Register it
-  // beside `registerNodeType`; either may come first, and a later declaration
-  // REPLACES an earlier one. A type with no declaration declares no keys.
+  // beside `registerNodeType`; either may come first. FIRST-WINS, like
+  // `registerNodeType`: a plugin can no more replace a type's declared keys
+  // than its builder, so the keys reported always belong to the builder that
+  // runs. Returns false when `name` already had a declaration (or `fn` is
+  // empty). A type with no declaration declares no keys.
   // `tree::resolveOutputKeys` reads these while walking a request, so a new
   // type needs this one call and no other change (SPEC P0).
-  static void declareOutputKeys(std::string name, NodeOutputKeysFn fn) {
-    if (!fn) return;
+  static bool declareOutputKeys(std::string name, NodeOutputKeysFn fn) {
+    if (!fn) return false;
     std::lock_guard lk(mx());
-    keyDecls()[std::move(name)] = std::move(fn);
+    return keyDecls().emplace(std::move(name), std::move(fn)).second;
   }
 
   // A copy of the declaration, or an empty function when there is none.

@@ -1213,10 +1213,19 @@ void collectOutputKeys(const rapidjson::Value& v, const std::string& path,
 std::vector<krn::OutputKey> resolveOutputKeys(const rapidjson::Value& request) {
   KeyResolution r;
   if (!request.IsObject()) return {};
-  // `node` first: its subtree is upstream of the pipeline (ENC-1290).
-  for (const char* k : {"node", "pipeline", "stages"}) {
+  // `node` first: its subtree is upstream of the pipeline (ENC-1290). Then
+  // the pipeline exactly as `buildForRequest` picks it — the FIRST of
+  // `pipeline` / `stages` that is an array — so a spelling that is never built
+  // declares nothing.
+  auto node = request.FindMember("node");
+  if (node != request.MemberEnd() && node->value.IsObject())
+    collectOutputKeys(node->value, "node", 1, r);
+  for (const char* k : {"pipeline", "stages"}) {
     auto it = request.FindMember(k);
-    if (it != request.MemberEnd()) collectOutputKeys(it->value, k, 1, r);
+    if (it != request.MemberEnd() && it->value.IsArray()) {
+      collectOutputKeys(it->value, k, 1, r);
+      break;
+    }
   }
   return std::move(r.keys);
 }
