@@ -129,7 +129,10 @@ namespace tree {
     std::shared_ptr<INode>  terminal
   );
 
-  // Build a simple AtomicAccessor, optionally wrapped in an Interval poller
+  // Build a simple AtomicAccessor, optionally wrapped in an Interval poller.
+  // The poll runs every `pollMs` of EVENT time (ENC-1761): the returned head is
+  // the Interval, and the timed values the caller feeds it move its clock. No
+  // pool is needed.
   std::shared_ptr<INode> buildSimple(
     const std::string&      streamKey,
     const std::string&      field,

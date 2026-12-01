@@ -624,6 +624,20 @@ if (KRN_BUILD_TESTS)
   # The ws half of ENC-1006's port-conflict test is krn_port_conflict_ws,
   # below; the feed half left with krn_server for krn-common (ENC-1570).
   find_package(Python3 COMPONENTS Interpreter QUIET)
+
+  # ENC-1761 / chart-fill SPEC D-f: no node reads the wall clock. Source gate
+  # over src/nodes and include/krn/nodes (0 pass, 1 violation, 2 could not
+  # run), plus its selftest, which runs the matcher on inputs that must and
+  # must not trip it.
+  if (Python3_Interpreter_FOUND)
+    add_test(NAME krn_nodes_no_wall_clock
+      COMMAND "${Python3_EXECUTABLE}"
+              "${PROJECT_SOURCE_DIR}/tools/check_no_wall_clock.py"
+              "${PROJECT_SOURCE_DIR}")
+    add_test(NAME krn_nodes_no_wall_clock_selftest
+      COMMAND "${Python3_EXECUTABLE}"
+              "${PROJECT_SOURCE_DIR}/tools/check_no_wall_clock.py" --selftest)
+  endif()
 endif()
 
 # ENC-1559: krn_engine_server serves reference.* values over a real WebSocket
