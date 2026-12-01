@@ -216,6 +216,7 @@ set(KRN_ENGINE_SOURCES
   src/core/Expr.cpp
   src/core/FunctionMap.cpp
   src/core/JsonValidator.cpp
+  src/core/KeyFlow.cpp
   src/core/OutputKey.cpp
   src/core/RequestRegistry.cpp
   src/core/TreeBuilder.cpp

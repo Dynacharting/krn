@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 #include <rapidjson/document.h>
+#include "krn/KeyFlow.hpp"
 #include "krn/OutputKey.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
@@ -26,6 +27,14 @@ using NodeBuilderFn = std::function<std::shared_ptr<INode>(
 // read; the build refuses the request with that message.
 using NodeOutputKeysFn =
     std::function<std::vector<OutputKey>(const rapidjson::Value& spec)>;
+
+// ENC-1763: how keys pass through a COMBINATOR — a node type with sub-nodes
+// (krn/KeyFlow.hpp). Given the node's spec, the keys arriving at its input
+// and its path, it returns the keys leaving it, flowing and merging its
+// sub-nodes through `ctx`.
+using NodeKeyFlowFn = std::function<KeyFlowState(
+    const rapidjson::Value& spec, const KeyFlowState& in, KeyFlowContext& ctx,
+    const std::string& path)>;
 
 class NodeTypeRegistry {
 public:
@@ -70,6 +79,22 @@ public:
     return it == keyDecls().end() ? NodeOutputKeysFn{} : it->second;
   }
 
+  // ENC-1763 — a combinator declares how keys flow through it (see
+  // krn/KeyFlow.hpp for the rule). First-wins, like the builder. A type with
+  // a key flow is asked for it instead of its plain declaration; a type with
+  // neither passes keys through.
+  static bool declareKeyFlow(std::string name, NodeKeyFlowFn fn) {
+    if (!fn) return false;
+    std::lock_guard lk(mx());
+    return keyFlows().emplace(std::move(name), std::move(fn)).second;
+  }
+
+  static NodeKeyFlowFn keyFlow(std::string_view name) {
+    std::lock_guard lk(mx());
+    auto it = keyFlows().find(std::string(name));
+    return it == keyFlows().end() ? NodeKeyFlowFn{} : it->second;
+  }
+
   static bool contains(std::string_view name) {
     std::lock_guard lk(mx());
     return map().count(std::string(name)) > 0;
@@ -87,9 +112,14 @@ public:
     std::lock_guard lk(mx());
     map().clear();
     keyDecls().clear();
+    keyFlows().clear();
   }
 
 private:
+  static std::unordered_map<std::string, NodeKeyFlowFn>& keyFlows() {
+    static std::unordered_map<std::string, NodeKeyFlowFn> m;
+    return m;
+  }
   static std::unordered_map<std::string, NodeOutputKeysFn>& keyDecls() {
     static std::unordered_map<std::string, NodeOutputKeysFn> m;
     return m;

@@ -775,8 +775,9 @@ TEST(ClientSessionTest, BucketedSubscriptionAckReportsItsOneEventTimeKey) {
   stream.close(ws::close_code::normal, ec);
 }
 
-// ENC-1763 — ACCEPTANCE. A tree with two event-time keys (two different
-// grids) is refused at build: an error frame, no ack, nothing subscribed.
+// ENC-1763 — ACCEPTANCE. A tree whose output would carry two event-time keys
+// (branches on different grids merging into one Pack) is refused at build: an
+// error frame naming both branches, no ack, nothing subscribed.
 TEST(ClientSessionTest, TwoEventTimeKeysAreRefusedAtBuild) {
   krn::registerBuiltinFunctions();
   krn::registerBuiltinNodeTypes();
@@ -787,8 +788,9 @@ TEST(ClientSessionTest, TwoEventTimeKeysAreRefusedAtBuild) {
 
   const std::string req =
     R"({"type":"subscribe","requests":[{"id":"r-two","streamKey":"TWOKEY","field":"px",)"
-    R"("pipeline":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},)"
-    R"({"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"max"}]}]})";
+    R"("node":{"type":"Pack","fields":{)"
+    R"("a":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("b":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"max"}]}}}}]})";
   stream.write(asio::buffer(req));
 
   const std::string frame = readFrameBounded(stream, std::chrono::seconds(2));

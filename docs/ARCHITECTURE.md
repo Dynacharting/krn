@@ -382,17 +382,23 @@ Server replies (the id field mirrors the input — `key` for int subs,
 ```
 
 **`keys` on `subscribed` — the output's key dimensions (ENC-1763, chart-fill
-SPEC D-k).** Present only when the tree buckets. Each node type that buckets
-declares its keys beside its builder
-(`engine::NodeTypeRegistry::declareOutputKeys`, a function of the node's JSON
-spec), and `tree::resolveOutputKeys` walks the request generically — `GroupSplit`
-children and `Let` bindings included — so a new type, a plugin's included, adds
-keys with that one registration. The array is treaty's
+SPEC D-k).** Present only when the outputs carry keys. They are the keys the
+outputs **really carry, followed along the data path** (`krn/KeyFlow.hpp`):
+a node that buckets replaces the keys of what it receives with its own
+declaration (`engine::NodeTypeRegistry::declareOutputKeys`, a function of the
+node's JSON spec), so a 1-minute → 5-minute rollup reports the 5-minute key and
+a window followed by an `Interval` reports none; a node that neither buckets
+nor combines passes keys on; where branches merge into one output (`Tee`,
+`Switch`, `Pack`, `Aggregate`) they must agree, a raw branch (a joined
+heartbeat) taking the others' keys. Combinators register how keys pass through
+them (`declareKeyFlow`); a plugin's simple bucketing node needs only its
+declaration. The array is treaty's
 `[]dataplane.v1.StreamKey` in protojson's JSON mapping (enum names, camelCase,
 int64 as a decimal string), so the agent copies it into `StreamSchema.keys` as
-is. Identical declarations are one key; two differing declarations of one key,
-two event-time keys, or a key that breaks treaty's per-key rules refuse the
-request at build (`{"type":"error","where":"build"}`) before any node is built.
+is. Merging branches with different keys — above all two different event-time
+keys — or a key that breaks treaty's per-key rules refuses the request at build
+(`{"type":"error","where":"build"}`, naming both branches and their grids)
+before any node is built.
 `TumblingWindow` and `BucketTime` declare `time`: ORDERED INT64 nanoseconds of
 event time, `eventTime: true`, grid = the period in ns, FULL encoding.
 `Interval` stamps no bucket and declares none. On `update` frames that key's
