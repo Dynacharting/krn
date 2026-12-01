@@ -32,8 +32,6 @@ private:
   Factory makeChild_;
   const bool deliverToChild_;
   std::unordered_map<std::string, std::shared_ptr<INode>> children_;
-  // ENC-1833: set by shutdown(); guarded by mx_. Once set, no child is built.
-  bool stopping_{false};
 };
 
 } // namespace krn

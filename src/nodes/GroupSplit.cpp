@@ -22,12 +22,6 @@ void GroupSplit::onValue(const StreamValue& sv) {
   // Slow path: upgrade to unique_lock for first-time symbol insertion
   if (!child) {
     std::unique_lock lk(mx_);
-    // ENC-1833: a value queued before teardown can arrive after shutdown()
-    // cleared children_. Building a child then would subscribe a Listener
-    // nothing will ever shut down. The flag is read under the same exclusive
-    // lock that builds children and that shutdown() sets it under, so no child
-    // is built once shutdown() has begun.
-    if (stopping_) return;
     // Double-check under exclusive lock
     auto [it, inserted] = children_.emplace(sv.symbol, nullptr);
     if (inserted) {
@@ -60,7 +54,6 @@ void GroupSplit::onValue(const StreamValue& sv) {
 
 void GroupSplit::shutdown() noexcept {
   std::unique_lock lk(mx_);
-  stopping_ = true;
   for (auto& [_, node] : children_) {
     if (node) node->shutdown();
   }
