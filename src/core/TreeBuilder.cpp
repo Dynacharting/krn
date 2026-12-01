@@ -29,6 +29,7 @@
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"
 #include "krn/nodes/Switch.hpp"
+#include "krn/engine/Fillability.hpp"
 
 // Runtime deps
 #include "krn/AtomicStore.hpp"
@@ -1408,6 +1409,10 @@ namespace krn {
 void registerBuiltinNodeTypes() {
   using krn::engine::NodeTypeRegistry;
   using krn::engine::NodeBuilderFn;
+
+  // ENC-1764: each builtin's replayable / history-depth declaration for chart
+  // fill, kept beside these registrations (src/engine/Fillability.cpp).
+  krn::engine::registerBuiltinFillDeclarations();
 
   NodeTypeRegistry::registerNodeType("Listener",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
