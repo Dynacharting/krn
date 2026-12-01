@@ -946,7 +946,21 @@ bool valueReachesAListener(const rapidjson::Value& spec, int depth = 0) {
     return (spec.HasMember("cases") && any(spec["cases"])) ||
            (spec.HasMember("default") &&
             valueReachesAListener(spec["default"], depth + 1));
-  return false;   // fan-ins, timers, splits and leaf transforms
+  // A fan-in routes the value only to its own clock targets; a timer consumes
+  // it as its clock; a nested split decides for itself. None hands it to a
+  // Listener.
+  for (const char* safe : {"Aggregate", "Pack", "Let", "Interval",
+                           "BucketTime", "GroupSplit", "SymbolSplit"})
+    if (std::strcmp(t, safe) == 0) return false;
+  // Every other built-in type has no sub-node, so this is false for them. A
+  // type registered later that wraps a sub-node is not known to stop the
+  // value, so a Listener anywhere inside it keeps the clock out.
+  for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m) {
+    const auto& c = m->value;
+    if (c.IsObject() && valueReachesAListener(c, depth + 1)) return true;
+    if (c.IsArray() && any(c)) return true;
+  }
+  return false;
 }
 
 // ENC-1822 review: does this JSON hold a `Ref` that no `Let` INSIDE it binds?
@@ -971,19 +985,27 @@ bool containsFreeRef(const rapidjson::Value& v,
     for (const auto& b : bound) if (b == name) return false;
     return true;
   }
-  std::size_t pushed = 0;
-  if (std::strcmp(t, "Let") == 0 && v.HasMember("bindings") &&
-      v["bindings"].IsObject()) {
-    for (auto m = v["bindings"].MemberBegin(); m != v["bindings"].MemberEnd(); ++m) {
-      bound.emplace_back(m->name.GetString());
-      ++pushed;
-    }
+  if (std::strcmp(t, "Let") == 0) {
+    // A Let's binding PRODUCERS see only the outer scope; its body sees the
+    // bindings too. Walking the producers with the Let's own names in scope
+    // would pass a Ref that then throws "unknown binding" on the first tick.
+    if (v.HasMember("bindings") && v["bindings"].IsObject())
+      for (auto m = v["bindings"].MemberBegin(); m != v["bindings"].MemberEnd(); ++m)
+        if (containsFreeRef(m->value, bound, depth + 1)) return true;
+    if (!v.HasMember("body")) return false;
+    std::size_t pushed = 0;
+    if (v.HasMember("bindings") && v["bindings"].IsObject())
+      for (auto m = v["bindings"].MemberBegin(); m != v["bindings"].MemberEnd(); ++m) {
+        bound.emplace_back(m->name.GetString());
+        ++pushed;
+      }
+    const bool found = containsFreeRef(v["body"], bound, depth + 1);
+    bound.resize(bound.size() - pushed);
+    return found;
   }
-  bool found = false;
-  for (auto m = v.MemberBegin(); m != v.MemberEnd() && !found; ++m)
-    found = containsFreeRef(m->value, bound, depth + 1);
-  bound.resize(bound.size() - pushed);
-  return found;
+  for (auto m = v.MemberBegin(); m != v.MemberEnd(); ++m)
+    if (containsFreeRef(m->value, bound, depth + 1)) return true;
+  return false;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
