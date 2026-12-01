@@ -64,26 +64,26 @@ void validateOutputKey(const OutputKey& k, const std::string& where) {
   if (k.name == "x")
     throw std::runtime_error(where + ": output key name 'x' is reserved");
 
-  const std::string at = where + ": output key '" + k.name + "'";
+  const std::string label = where + ": output key '" + k.name + "'";
   if (k.eventTime &&
       (k.kind != OutputKey::Kind::Ordered || k.dtype != OutputKey::Dtype::Int64))
-    throw std::runtime_error(at + " is event_time, so it must be ORDERED INT64 "
+    throw std::runtime_error(label + " is event_time, so it must be ORDERED INT64 "
                              "(nanoseconds of event time)");
   if (k.kind == OutputKey::Kind::Categorical) {
     if (k.dtype != OutputKey::Dtype::Int64)
-      throw std::runtime_error(at + " is CATEGORICAL, so it must be INT64 (the member id)");
+      throw std::runtime_error(label + " is CATEGORICAL, so it must be INT64 (the member id)");
     if (k.grid)
-      throw std::runtime_error(at + " is CATEGORICAL and may not declare a grid");
+      throw std::runtime_error(label + " is CATEGORICAL and may not declare a grid");
   } else if (!k.labels.empty()) {
-    throw std::runtime_error(at + " is ORDERED and may not declare labels");
+    throw std::runtime_error(label + " is ORDERED and may not declare labels");
   }
-  if (k.grid) checkScalar(*k.grid, k.dtype, /*mustBePositive=*/true, "grid", at);
+  if (k.grid) checkScalar(*k.grid, k.dtype, /*mustBePositive=*/true, "grid", label);
   if (k.compact) {
-    checkScalar(k.compact->base, k.dtype, /*mustBePositive=*/false, "compact base", at);
-    checkScalar(k.compact->step, k.dtype, /*mustBePositive=*/true, "compact step", at);
+    checkScalar(k.compact->base, k.dtype, /*mustBePositive=*/false, "compact base", label);
+    checkScalar(k.compact->step, k.dtype, /*mustBePositive=*/true, "compact step", label);
   }
   if (k.form == OutputKey::Form::Compact && !k.compact)
-    throw std::runtime_error(at + " carries the COMPACT form but declares no compact base/step");
+    throw std::runtime_error(label + " carries the COMPACT form but declares no compact base/step");
 }
 
 void writeOutputKeysJson(rapidjson::Writer<rapidjson::StringBuffer>& w,
