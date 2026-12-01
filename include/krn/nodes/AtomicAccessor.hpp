@@ -25,6 +25,12 @@ public:
   bool samplesAtClock() const noexcept override { return true; }
   std::function<void()> bindAtClock(const StreamValue& clock) override;
 
+  // ENC-1841: the sample is taken as of the clock's event time, so the store
+  // keeps this key's versions back as far as the clock asks.
+  void declareAsOfLookback(std::int64_t lookbackNs) override {
+    if (store_) store_->declareLookback(symbol_, field_, lookbackNs);
+  }
+
 private:
   std::string symbol_;
   std::string field_;
