@@ -48,17 +48,18 @@ TEST(IntervalTest, FiresOncePerPeriodOfEventTime) {
   // 10.5 s of data, one value every 100 ms, starting on a boundary.
   for (std::int64_t t = 0; t <= 10500; t += 100) iv.onValue(at(kT0Ms + t));
 
-  // The first value only starts the clock; boundaries T0+1s … T0+10s were
-  // crossed by the data, so exactly ten pulses.
+  // One pulse per bucket that had data, delivered once a later value proves
+  // the bucket over: seconds 0 … 9 are closed by the data, the eleventh (10 s)
+  // is still open — exactly ten pulses.
   ASSERT_EQ(rec->got.size(), 10u);
   for (const auto& p : rec->got) {
     EXPECT_EQ(p.bucketStartMs, 0) << "an Interval pulse names no bucket";
     EXPECT_EQ(p.symbol, "");
   }
-  // Each pulse is dated by the value that fired it: the first value at or past
-  // each boundary, i.e. exactly the boundary here.
+  // Each pulse is dated by the bucket's own last value (T0 + i s + 900 ms),
+  // never by the value from the next bucket that closed it: no look-ahead.
   for (std::size_t i = 0; i < rec->got.size(); ++i)
-    EXPECT_EQ(rec->got[i].eventTimeNs, ns(kT0Ms + 1000 * static_cast<std::int64_t>(i + 1)));
+    EXPECT_EQ(rec->got[i].eventTimeNs, ns(kT0Ms + 1000 * static_cast<std::int64_t>(i) + 900));
 }
 
 TEST(IntervalTest, NoDataNoPulse) {
@@ -85,17 +86,31 @@ TEST(IntervalTest, GridIsEpochAlignedNotAnchoredOnTheFirstValue) {
   const auto off = a->got.size() - b->got.size();
   for (std::size_t i = 0; i < b->got.size(); ++i)
     EXPECT_EQ(a->got[off + i].eventTimeNs, b->got[i].eventTimeNs);
-  // and every pulse is fired by the first value past a whole second.
-  for (const auto& p : a->got) EXPECT_EQ((p.eventTimeNs / kMsNs - 130) % 1000, 0);
+  // and every pulse is dated by its second's last value (+880 ms).
+  for (const auto& p : a->got) EXPECT_EQ((p.eventTimeNs / kMsNs - kT0Ms) % 1000, 880);
 }
 
-TEST(IntervalTest, AGapOfKBoundariesFiresKPulses) {
+// Nick's ruling (2026-12-01): a gap fires the bucket that had data, once; the
+// empty buckets fire nothing (flat bars come from a joined heartbeat source).
+TEST(IntervalTest, AGapOfKBoundariesFiresOnePulseForTheBucketThatHadData) {
   auto rec = std::make_shared<Recorder>();
   Interval iv(1000ms, rec);
   iv.onValue(at(kT0Ms + 500));
   iv.onValue(at(kT0Ms + 5500));   // crosses T0+1s … T0+5s
-  ASSERT_EQ(rec->got.size(), 5u);
-  for (const auto& p : rec->got) EXPECT_EQ(p.eventTimeNs, ns(kT0Ms + 5500));
+  ASSERT_EQ(rec->got.size(), 1u);
+  EXPECT_EQ(rec->got[0].eventTimeNs, ns(kT0Ms + 500));
+}
+
+// The old driver fired one pulse per boundary crossed, all allocated inline on
+// the ingress thread: a bad timestamp jump was millions of pulses (bad_alloc).
+// The work per value is now constant, whatever the jump.
+TEST(IntervalTest, AHugeTimestampJumpIsOnePulse) {
+  auto rec = std::make_shared<Recorder>();
+  Interval iv(1ms, rec);
+  iv.onValue(at(kT0Ms));
+  iv.onValue(at(kT0Ms + 10LL * 365 * 24 * 3600 * 1000));   // ten years of 1 ms buckets
+  ASSERT_EQ(rec->got.size(), 1u);
+  EXPECT_EQ(rec->got[0].eventTimeNs, ns(kT0Ms));
 }
 
 TEST(IntervalTest, UntimedAndOlderValuesMoveNothing) {
@@ -104,11 +119,12 @@ TEST(IntervalTest, UntimedAndOlderValuesMoveNothing) {
   iv.onValue(StreamValue{"X", 1.0, 0, 0});   // no time: does not start it
   iv.onValue(at(kT0Ms + 2500));
   iv.onValue(StreamValue{"X", 1.0, 0, 0});
-  iv.onValue(at(kT0Ms + 100));               // out of order: no regression
+  iv.onValue(at(kT0Ms + 100));               // late: joins the open bucket
   iv.onValue(at(kT0Ms + 2900));
   EXPECT_TRUE(rec->got.empty());
   iv.onValue(at(kT0Ms + 3000));
-  EXPECT_EQ(rec->got.size(), 1u);
+  ASSERT_EQ(rec->got.size(), 1u);
+  EXPECT_EQ(rec->got[0].eventTimeNs, ns(kT0Ms + 2900));
 }
 
 TEST(IntervalTest, NonPositivePeriodNeverFires) {

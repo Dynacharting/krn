@@ -132,7 +132,7 @@ constexpr const char* kInterval = R"({
 // ─── One bucket per minute of event time ────────────────────────────────────
 
 TEST(EventTimeWindowReplay, TumblingWindowGivesOneBucketPerMinuteOfADay) {
-  // The day plus the first tick of the next minute, which closes the last one.
+  // The day plus the first tick of the next day, which closes the last minute.
   const auto out = replay(kTumbling, 0, kDayMs);
   ASSERT_EQ(out.size(), 1440u) << "one bucket per minute of event time";
   for (std::size_t i = 0; i < out.size(); ++i) {
@@ -150,10 +150,12 @@ TEST(EventTimeWindowReplay, BucketTimeGivesOnePulsePerMinuteOfADay) {
   for (std::size_t i = 0; i < out.size(); ++i) {
     const std::int64_t start = static_cast<std::int64_t>(i) * kMinMs;
     EXPECT_EQ(out[i].bucketStartMs, kT0Ms + start) << "pulse " << i;
-    // Fired by, and sampled at, the first tick of the next minute (the
-    // store is written before the clock is delivered — `INode::samplesAtClock`).
-    EXPECT_EQ(out[i].eventTimeNs, (kT0Ms + start + kMinMs) * kMsNs);
-    EXPECT_DOUBLE_EQ(out[i].value, priceAt(start + kMinMs));
+    // Sampled as of the minute's own last tick and dated by it — the same
+    // close and time TumblingWindow+max reports above. Not the next minute's
+    // first tick, though that tick is what proves the minute over and is
+    // already in the store when it arrives (no look-ahead; Nick, 2026-12-01).
+    EXPECT_EQ(out[i].eventTimeNs, (kT0Ms + start + kMinMs - kStepMs) * kMsNs);
+    EXPECT_DOUBLE_EQ(out[i].value, priceAt(start + kMinMs - kStepMs));
   }
 }
 
@@ -162,8 +164,9 @@ TEST(EventTimeWindowReplay, IntervalFiresOncePerMinuteOfEventTime) {
   ASSERT_EQ(out.size(), 1440u);
   for (std::size_t i = 0; i < out.size(); ++i) {
     EXPECT_EQ(out[i].bucketStartMs, 0) << "an Interval pulse names no bucket";
-    EXPECT_EQ(out[i].eventTimeNs,
-              (kT0Ms + static_cast<std::int64_t>(i + 1) * kMinMs) * kMsNs);
+    const std::int64_t last = static_cast<std::int64_t>(i + 1) * kMinMs - kStepMs;
+    EXPECT_EQ(out[i].eventTimeNs, (kT0Ms + last) * kMsNs);
+    EXPECT_DOUBLE_EQ(out[i].value, priceAt(last)) << "no look-ahead";
   }
 }
 
@@ -183,8 +186,9 @@ TEST(EventTimeWindowReplay, BuildSimplePollRunsOnEventTime) {
   }
   const auto out = sink->out();
   ASSERT_EQ(out.size(), 1440u) << "one poll per minute of event time";
-  EXPECT_DOUBLE_EQ(out.front().value, priceAt(kMinMs));
-  EXPECT_DOUBLE_EQ(out.back().value, priceAt(kDayMs));
+  // each minute's poll reads the store as of that minute's last tick
+  EXPECT_DOUBLE_EQ(out.front().value, priceAt(kMinMs - kStepMs));
+  EXPECT_DOUBLE_EQ(out.back().value, priceAt(kDayMs - kStepMs));
   head->shutdown();
 }
 

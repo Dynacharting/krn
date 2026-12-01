@@ -204,15 +204,18 @@ TEST(InjectedAtomicTest, IntervalDrivenAccessorSeesInjectedValue) {
                                              accessor);
   constexpr std::int64_t kT0Ns = 1'789'862'400'000'000'000LL;
   constexpr std::int64_t k10ms = 10'000'000LL;
-  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns});           // starts the clock
-  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + k10ms});   // first pulse
+  // One pulse per bucket, sampled as of the bucket's last value and delivered
+  // when the next bucket's first value arrives.
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns});           // bucket 0
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + k10ms});   // closes it
   const std::size_t afterFirst = downstream->size();
 
   // A later injection must be visible to the SAME interval — the value is
   // pulled from the store on every pulse, not latched at construction.
   md.onTick(makeTick("EXT.SYM", {{"my_external_rsi", 66.0}}));
   pool.drain();
-  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + 2 * k10ms});
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + 2 * k10ms});   // bucket 2
+  interval->onValue(StreamValue{"", 0.0, 0, kT0Ns + 3 * k10ms});   // closes it
   bool sawUpdate = false;
   for (const auto& sv : downstream->snapshot())
     if (std::holds_alternative<double>(sv.value) && std::get<double>(sv.value) == 66.0)

@@ -209,8 +209,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   **The window nodes run on that event time, never a clock (ENC-1761, D-f).** `TumblingWindow`,
   `BucketTime` and `Interval` own no thread and need no pool: the event time of each value
   delivered to them moves their clock across an epoch-aligned grid (`krn/nodes/EventTimeGrid.hpp`),
-  a bucket closes only when later data passes it, and a pulse carries the time of the value that
-  fired it. A quiet final bucket stays open — join a heartbeat source, don't add a timer. A tree
+  a bucket closes only when later data passes it, and `BucketTime`/`Interval` fire once per bucket
+  that had data, sampled as of that bucket's last value (no look-ahead; an empty bucket fires
+  nothing — flat bars come from a joined heartbeat source). A quiet final bucket stays open — join a heartbeat source, don't add a timer. A tree
   builds on a pool-less Dispatcher (the fill replay shape); the live session alone refuses one.
   `krn_nodes_no_wall_clock` (`tools/check_no_wall_clock.py`) fails the build's tests on any clock or
   timed wait in `src/nodes/` or `include/krn/nodes/`.
