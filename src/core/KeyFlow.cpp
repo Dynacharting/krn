@@ -2,6 +2,7 @@
 // include/krn/KeyFlow.hpp.
 #include "krn/KeyFlow.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -44,6 +45,45 @@ const OutputKey* eventTimeKey(const KeyFlowState& st) {
   for (const auto& k : st.keys)
     if (k.eventTime) return &k;
   return nullptr;
+}
+
+// ENC-1840: how many Refs in `v` resolve to the binding `name` of the scope
+// `v` is the body of. A nested Let that binds the same name shadows it in its
+// body, but its bindings are built in the enclosing scope, so Refs there count.
+// Over-counting only refuses more; the walk never under-counts.
+int countRefs(const rapidjson::Value& v, const std::string& name, int depth = 0) {
+  if (depth > kMaxKeyFlowDepth) return 2;   // too deep to tell: assume shared
+  int n = 0;
+  if (v.IsArray()) {
+    for (const auto& e : v.GetArray()) n += countRefs(e, name, depth + 1);
+    return n;
+  }
+  if (!v.IsObject()) return 0;
+  auto t = v.FindMember("type");
+  const std::string type = (t != v.MemberEnd() && t->value.IsString()) ? t->value.GetString() : "";
+  if (type == "Ref") {
+    auto nm = v.FindMember("name");
+    return (nm != v.MemberEnd() && nm->value.IsString() && name == nm->value.GetString()) ? 1 : 0;
+  }
+  if (type == "Let") {
+    auto b = v.FindMember("bindings");
+    if (b != v.MemberEnd() && b->value.IsObject() && b->value.HasMember(name.c_str())) {
+      for (auto it = b->value.MemberBegin(); it != b->value.MemberEnd(); ++it)
+        n += countRefs(it->value, name, depth + 1);
+      return n;
+    }
+  }
+  for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it)
+    n += countRefs(it->value, name, depth + 1);
+  return n;
+}
+
+void addUnique(std::vector<OutputKey>& to, const std::vector<OutputKey>& from) {
+  for (const auto& k : from) {
+    bool have = false;
+    for (const auto& h : to) if (h == k) { have = true; break; }
+    if (!have) to.push_back(k);
+  }
 }
 
 struct DepthGuard {
@@ -94,6 +134,7 @@ KeyFlowState KeyFlowContext::declared(const rapidjson::Value& spec,
     if (!dup) out.keys.push_back(k);
   }
   out.declaredAt = path;
+  out.mayKeys    = out.keys;   // a bucketing node re-keys: no tag, no member
   return out;
 }
 
@@ -113,8 +154,22 @@ KeyFlowState KeyFlowContext::flow(const rapidjson::Value& spec,
   return in;                       // neither buckets nor combines
 }
 
+void KeyFlowContext::refuseMemberwise(const KeyFlowState& in, const std::string& type,
+                                      const std::string& path) {
+  if (in.memberwiseAt.empty()) return;
+  throw std::runtime_error(
+    "buildForRequest: " + type + " at " + path + " receives the output of " +
+    in.memberwiseAt + ", which forwards several different values under one bucket "
+    "key, one at a time. " + type + " keeps one value per bucket key and replaces "
+    "it when the bucket is re-sent (chart-fill SPEC D-g), so it cannot tell those "
+    "values from a re-send and would drop all but the last. Refused rather than "
+    "approximated (ENC-1840): join with Pack (one record per bucket) instead, or "
+    "move the bucketing below the join. Liftable once join-correctness SPEC Q5 "
+    "delivers a tuple as one unit");
+}
+
 KeyFlowState KeyFlowContext::merge(
-    const std::vector<std::pair<std::string, KeyFlowState>>& branches) {
+    const std::vector<std::pair<std::string, KeyFlowState>>& branches, bool refsMeet) {
   const std::pair<std::string, KeyFlowState>* first = nullptr;
   bool anyKeyless = false;
   for (const auto& b : branches) {
@@ -145,13 +200,55 @@ KeyFlowState KeyFlowContext::merge(
   // that only sometimes carry the key: not a keyed stream, so no keys are
   // reported. The tree is not refused — it works live as it always has, and
   // with no event-time key it is simply unfillable (SPEC D-l).
-  if (anyKeyless) return KeyFlowState{};
-  return first ? first->second : KeyFlowState{};
+  // ENC-1840: a member-wise branch stays member-wise after the merge, and
+  // whatever key any branch may carry, the merged output may carry.
+  // Two branches carrying one binding's Ref tag are that binding's copies
+  // meeting again (a Tee fed them both): member-wise from here.
+  std::string memberwiseAt;
+  std::vector<OutputKey> mayKeys;
+  std::vector<std::string> refTags;
+  for (const auto& b : branches) {
+    if (memberwiseAt.empty()) memberwiseAt = b.second.memberwiseAt;
+    addUnique(mayKeys, b.second.mayKeys);
+    for (const auto& t : b.second.refTags) {
+      if (std::find(refTags.begin(), refTags.end(), t) == refTags.end()) {
+        refTags.push_back(t);
+      } else if (refsMeet && memberwiseAt.empty()) {
+        memberwiseAt = t + ", whose Refs meet again at " + b.first;
+      }
+    }
+  }
+  KeyFlowState out = (anyKeyless || !first) ? KeyFlowState{} : first->second;
+  out.memberwiseAt = std::move(memberwiseAt);
+  out.mayKeys      = std::move(mayKeys);
+  out.refTags      = std::move(refTags);
+  return out;
 }
 
 void KeyFlowContext::enterScope(const rapidjson::Value& bindings,
-                                const KeyFlowState& in, const std::string& path) {
-  scopes_.push_back(Scope{&bindings, in, path});
+                                const KeyFlowState& in, const std::string& path,
+                                const rapidjson::Value* body) {
+  scopes_.push_back(Scope{&bindings, in, path, body});
+}
+
+void KeyFlowContext::refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
+                                            const std::string& type,
+                                            const std::string& path) {
+  if (periodNs <= 0) return;   // the builder refuses a bad period itself
+  for (const auto& k : in.mayKeys) {
+    if (!k.eventTime || !k.grid || k.grid->arm != OutputKeyScalar::Arm::Int64) continue;
+    const std::int64_t g = k.grid->i64;
+    if (g > 0 && periodNs % g == 0) continue;
+    throw std::runtime_error(
+      "buildForRequest: " + type + " at " + path + " re-buckets values keyed " +
+      describe(k) + (in.declaredAt.empty() ? "" : " (declared at " + in.declaredAt + ")") +
+      " into buckets of " + std::to_string(periodNs) + " ns, which is not a whole "
+      "multiple of that grid. An upstream bucket is placed by the event time of its "
+      "latest value, so a re-sent copy (chart-fill SPEC D-g) could land in a "
+      "different bucket than its first copy and be counted twice. Refused rather "
+      "than approximated (ENC-1840): make the period a whole multiple of the "
+      "upstream one");
+  }
 }
 
 void KeyFlowContext::leaveScope() {
@@ -178,6 +275,14 @@ KeyFlowState KeyFlowContext::ref(const std::string& name, const std::string& pat
       throw;
     }
     scopes_.insert(scopes_.end(), saved.begin(), saved.end());
+    // ENC-1840: the Let builds a binding ONCE and fans it out through a Tee
+    // to every Ref that reads it. Two or more Refs, keyed: member-wise.
+    if (!out.mayKeys.empty() && self.body) {
+      const int refs = countRefs(*self.body, name);
+      if (refs >= 2)
+        out.refTags.push_back("Let binding '" + name + "' at " + self.path +
+                              " (read by " + std::to_string(refs) + " Refs)");
+    }
     return out;
   }
   (void)path;

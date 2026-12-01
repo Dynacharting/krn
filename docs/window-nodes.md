@@ -68,9 +68,36 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
 - **A rollup counts a re-emitted bucket once.** A value that carries an upstream
   bucket key (`bucketStartMs`, e.g. a 1-minute window feeding a 5-minute one)
   is a view of that key: it **replaces** the earlier view of the same key in
-  its bucket rather than joining it (D-g's per-key rule). Other stateful stages
-  downstream of a re-emitting window (a history-keeping `Worker`, say) see the
-  re-emission as one more value.
+  its bucket rather than joining it (D-g's per-key rule).
+- **A `Worker` counts a re-emitted bucket once, too** (ENC-1840). Its
+  accumulator keeps one entry per bucket key: a re-sent key replaces its entry
+  (a new one is placed in key order), and the Worker re-emits that key **and
+  every later key it holds**, since their running result changed with it. The
+  merged output then equals a run that saw only the newer copy. Unkeyed values
+  still append. The re-sends are bounded by the window's `latenessMs`. Every
+  other node either keeps the last value per input (`Pack`, `Aggregate`) or
+  keeps no state. `fn` still sees at most 1000 entries (`MAX_ACC`), the window
+  ending at each output's own entry; the Worker holds 2000 so it can recompute
+  those windows. A re-send more than 1000 entries back is dropped and counted
+  in `worker.late_dropped`, never miscounted.
+- **A rollup's period must be a whole multiple of the upstream grid.** A
+  re-sent upstream bar carries the event time of its newest value, so with a
+  period that does not divide evenly (60 s into 30 s or 90 s) it can land in a
+  different bucket from its first copy and be counted twice. Such a
+  `TumblingWindow` is refused at build.
+- **Refused: several different values under one key into a per-key node.** An
+  `Aggregate` forwards a tuple member by member, all under one bucket key
+  (join-correctness SPEC Q5), and a multi-output `Tee` sends one input down
+  every branch, as does a `Let` binding to its `Ref`s, wherever two of them meet
+  again (a `Tee` or `Switch`; separate `Pack` fields do not), and a `Switch`
+  with two or more keyed cases where one buckets for itself (its own source or
+  its own window). Fed keyed
+  input (even through a mid-chain `Listener`), each gives several values under one key,
+  which a `Worker` or `TumblingWindow` cannot tell from a re-send. Such a tree
+  is refused at build, naming the `Aggregate`/`Tee`. Use `Pack` (one record
+  per bucket) instead, or bucket below the join. The check is structural, so a
+  `Tee` whose branches can never both fire (two exclusive `Filter`s) is refused
+  too. The refusal can be lifted once Q5 delivers a tuple as one unit.
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
   `WARN` per window: it cannot be placed on the grid, and buffering it on a
   feed that stamps no time would grow without bound. **So a live source must

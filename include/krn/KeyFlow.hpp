@@ -35,6 +35,7 @@
 // keys through and its sub-nodes, if any, are not visited.
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +51,33 @@ namespace krn {
 struct KeyFlowState {
   std::vector<OutputKey> keys;
   std::string            declaredAt;
+  // ENC-1840 — non-empty when values here may be SEVERAL DIFFERENT values
+  // under one bucket key: the members of an `Aggregate` tuple (forwarded one
+  // by one, join-correctness SPEC Q5) or the outputs of a multi-output `Tee`,
+  // fed by keyed input. Names that node ("Aggregate at node.child").
+  //
+  // A node that keeps one contribution per bucket key (chart-fill D-g: a
+  // re-sent bucket replaces its earlier view — `Worker`, `TumblingWindow`)
+  // cannot tell those values from a re-send, so it refuses such an input at
+  // build (`refuseMemberwise`). Never approximated. A node that buckets
+  // (`BucketTime`, `TumblingWindow`) clears it; every other node passes it
+  // on — a `Pack` too, since a member-wise field makes it emit one record per
+  // member. Lift it once Q5 delivers a
+  // tuple as one unit. A Let binding read by two or more Refs is fanned out
+  // through a Tee too: where two of its Refs' paths MEET again (a Tee or
+  // Switch merge), the output is member-wise the same way (see `refTags`).
+  std::string            memberwiseAt;
+  // ENC-1840 — keyed Let bindings fanned out to two or more Refs that this
+  // value may have come through, one tag per binding instance. A merge that
+  // receives one tag from two branches is where the copies meet: member-wise.
+  // A Pack field does not meet its sibling (one record per completion).
+  std::vector<std::string> refTags;
+  // ENC-1840 — every key a value here MAY carry at runtime: a superset of
+  // `keys`. `keys` is what every output reliably carries (the schema); a
+  // mid-chain Listener or a keyed branch merged beside a keyless one reports
+  // no keys, yet the keyed values still pass through with their bucket. The
+  // member-wise and rollup checks read this, so they cannot be hidden that way.
+  std::vector<OutputKey> mayKeys;
 };
 
 class KeyFlowContext {
@@ -66,21 +94,43 @@ public:
 
   // Merges branches that feed one output: (branch path, its state). Empty
   // branches defer to the rest; differing non-empty ones are refused.
-  KeyFlowState merge(const std::vector<std::pair<std::string, KeyFlowState>>& branches);
+  // `refsMeet` (ENC-1840): the branches' values reach one output stream, so a
+  // Ref tag arriving on two branches makes the output member-wise. False for
+  // Pack, whose fields are joined into one record.
+  KeyFlowState merge(const std::vector<std::pair<std::string, KeyFlowState>>& branches,
+                     bool refsMeet = true);
 
   // Let / Ref. `enterScope` makes `bindings` (a JSON object) visible to the
   // sub-flows that follow, each binding fed `in`; `leaveScope` pops it. A Ref
   // resolves to what its binding emits, evaluated in the binding's own scope.
+  // `body` (ENC-1840) is the Let's body: a binding that two or more of its
+  // Refs read is fanned out through a Tee, so those Refs are member-wise.
   void enterScope(const rapidjson::Value& bindings, const KeyFlowState& in,
-                  const std::string& path);
+                  const std::string& path, const rapidjson::Value* body = nullptr);
   void leaveScope();
   KeyFlowState ref(const std::string& name, const std::string& path);
+
+  // ENC-1840. Throws if `in` is member-wise (see `KeyFlowState::memberwiseAt`):
+  // `type` at `path` keeps one contribution per bucket key and would take a
+  // member for a re-sent bucket.
+  static void refuseMemberwise(const KeyFlowState& in, const std::string& type,
+                               const std::string& path);
+
+  // ENC-1840. Throws if `in` may carry an event-time key whose grid the
+  // window period `periodNs` of the rollup `type` at `path` is not a whole
+  // multiple of. Only then does an upstream bucket — whose emissions carry the
+  // event time of its latest value — always fall in ONE downstream bucket, so
+  // a re-sent copy replaces its earlier view instead of landing in another
+  // bucket and being counted twice.
+  static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
+                                     const std::string& type, const std::string& path);
 
 private:
   struct Scope {
     const rapidjson::Value* bindings;
     KeyFlowState            in;
     std::string             path;
+    const rapidjson::Value* body;   // for counting Refs (ENC-1840); may be null
   };
   std::vector<Scope> scopes_;
   int                depth_ { 0 };

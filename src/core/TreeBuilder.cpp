@@ -1742,9 +1742,18 @@ void registerBuiltinNodeTypes() {
     // A Listener is a SOURCE: it emits the Dispatcher's raw, unstamped values.
     // Mid-chain it also forwards what reaches it, so its output mixes keyed
     // and keyless values — which, as at any merge, carries no keys.
+    // ENC-1840: a mid-chain Listener forwards what reaches it, so member-wise
+    // and keyed values (KeyFlowState::memberwiseAt, mayKeys) still pass
+    // through it, though its output reliably carries no key.
     NodeTypeRegistry::declareKeyFlow("Listener",
-      [](const rapidjson::Value&, const KeyFlowState&, KeyFlowContext&,
-         const std::string&) { return KeyFlowState{}; });
+      [](const rapidjson::Value&, const KeyFlowState& in, KeyFlowContext&,
+         const std::string&) {
+        KeyFlowState out;
+        out.memberwiseAt = in.memberwiseAt;
+        out.mayKeys      = in.mayKeys;
+        out.refTags      = in.refTags;
+        return out;
+      });
 
     // The timers' upstream only moves their clock; the child receives the
     // PULSES. A BucketTime pulse carries its bucket, an Interval pulse none.
@@ -1777,9 +1786,19 @@ void registerBuiltinNodeTypes() {
       });
 
     // Branches that all receive the input and all feed one output.
-    auto arrayBranches = [](const char* member) {
-      return [member](const rapidjson::Value& v, const KeyFlowState& in,
-                      KeyFlowContext& ctx, const std::string& path) {
+    //
+    // ENC-1840: `memberwiseType` names a node whose branches each deliver their
+    // OWN value for one input — an Aggregate's members, forwarded one by one
+    // under the bucket of the value that released the tuple (join-correctness
+    // SPEC Q5), or a Tee's outputs. With two or more branches and any of them
+    // keyed, that is several different values under one bucket key, so the
+    // output is marked member-wise (KeyFlowState::memberwiseAt) and a node
+    // keeping one value per key refuses it. A keyed branch beside a keyless
+    // one is SOMETIMES keyed, which is enough. A Switch routes each value to
+    // one case, so it passes null.
+    auto arrayBranches = [](const char* member, const char* memberwiseType) {
+      return [member, memberwiseType](const rapidjson::Value& v, const KeyFlowState& in,
+                                      KeyFlowContext& ctx, const std::string& path) {
         Branches b;
         auto m = v.FindMember(member);
         if (m != v.MemberEnd() && m->value.IsArray()) {
@@ -1794,12 +1813,56 @@ void registerBuiltinNodeTypes() {
           if (d != v.MemberEnd())
             b.emplace_back(path + ".default", ctx.flow(d->value, in, path + ".default"));
         }
-        return ctx.merge(b);
+        KeyFlowState out = ctx.merge(b);
+        if (memberwiseType && b.size() >= 2) {
+          bool keyed = false;
+          for (const auto& br : b) keyed = keyed || !br.second.mayKeys.empty();
+          if (keyed) out.memberwiseAt = std::string(memberwiseType) + " at " + path;
+        } else if (!memberwiseType && out.memberwiseAt.empty()) {
+          // Switch (ENC-1840 review): it routes each input value to ONE case,
+          // so cases that only pass the routed value's keys on are fine. But a
+          // case that buckets for itself — its own source (a Listener head, a
+          // Ref) or its own window over the values routed to it — emits per
+          // bucket on its own, and beside any other keyed case two different
+          // values reach the output under one key.
+          int keyedCases = 0;
+          bool ownBuckets = false;
+          for (const auto& br : b) {
+            if (br.second.mayKeys.empty()) continue;
+            ++keyedCases;
+            const bool passThrough = br.second.declaredAt == in.declaredAt &&
+                                     br.second.mayKeys == in.mayKeys;
+            ownBuckets = ownBuckets || !passThrough;
+          }
+          if (keyedCases >= 2 && ownBuckets)
+            out.memberwiseAt = "Switch at " + path +
+                               " (two or more cases emit keyed values of their own)";
+        }
+        return out;
       };
     };
-    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs"));
-    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases"));
-    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs"));
+    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs", "Tee"));
+    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases", nullptr));
+    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs", "Aggregate"));
+
+    // ENC-1840 — the nodes that keep ONE contribution per bucket key (chart-
+    // fill D-g: a re-sent bucket replaces its earlier view) refuse member-wise
+    // input. TumblingWindow then buckets (its declaration replaces the keys);
+    // Worker passes its input's keys on.
+    NodeTypeRegistry::declareKeyFlow("TumblingWindow",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowContext::refuseMemberwise(in, "TumblingWindow", path);
+        const std::int64_t ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        KeyFlowContext::refuseMisalignedRollup(in, ms * 1'000'000, "TumblingWindow", path);
+        return ctx.declared(v, path);
+      });
+    NodeTypeRegistry::declareKeyFlow("Worker",
+      [](const rapidjson::Value&, const KeyFlowState& in, KeyFlowContext&,
+         const std::string& path) {
+        KeyFlowContext::refuseMemberwise(in, "Worker", path);
+        return in;
+      });
 
     NodeTypeRegistry::declareKeyFlow("Pack",
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
@@ -1811,7 +1874,11 @@ void registerBuiltinNodeTypes() {
             const std::string p = path + ".fields." + it->name.GetString();
             b.emplace_back(p, ctx.flow(it->value, in, p));
           }
-        return ctx.merge(b);
+        // ENC-1840: a Pack joins its fields into one record, so two fields
+        // reading one Let binding do not meet as separate values (refsMeet =
+        // false). A field that is ITSELF member-wise still is: the Pack emits
+        // one record per member, all under one key, so the mark is kept.
+        return ctx.merge(b, /*refsMeet=*/false);
       });
 
     // GroupSplit routes each value into a per-group child built from one
@@ -1834,7 +1901,7 @@ void registerBuiltinNodeTypes() {
         auto bnd  = v.FindMember("bindings");
         auto body = v.FindMember("body");
         if (bnd == v.MemberEnd() || body == v.MemberEnd()) return in;
-        ctx.enterScope(bnd->value, in, path);
+        ctx.enterScope(bnd->value, in, path, &body->value);
         KeyFlowState out;
         try {
           out = ctx.flow(body->value, in, path + ".body");
