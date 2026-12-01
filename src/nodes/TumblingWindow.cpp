@@ -68,8 +68,10 @@ void TumblingWindow::onValue(const StreamValue& sv) {
   state_->acc[sv.symbol].push_back(toDouble(sv.value));
   // ENC-1760: the window is as late as its latest event. `max`, not "last
   // arrived", so an out-of-order value cannot date the window backwards.
-  auto [et, fresh] = state_->accEventNs.try_emplace(sv.symbol, sv.eventTimeNs);
-  if (!fresh && sv.eventTimeNs > et->second) et->second = sv.eventTimeNs;
+  // The entry outlives the window (reset to 0 on flush, like `acc`'s vector
+  // keeps its capacity), so the steady state allocates nothing here.
+  auto& et = state_->accEventNs[sv.symbol];
+  if (sv.eventTimeNs > et) et = sv.eventTimeNs;
 }
 
 void TumblingWindow::timerLoop(const std::shared_ptr<State>& st) {
@@ -124,7 +126,7 @@ void TumblingWindow::timerLoop(const std::shared_ptr<State>& st) {
         std::int64_t et = 0;
         if (auto it = st->accEventNs.find(kv.first); it != st->accEventNs.end()) {
           et = it->second;
-          st->accEventNs.erase(it);      // the next window starts undated
+          it->second = 0;                // the next window starts undated
         }
         emits.push_back(Emit{kv.first, std::move(out), et});
       }

@@ -157,4 +157,10 @@ void Dispatcher::onRecord(data::SymbolId symbolId,
   onRecord(symbolId, recordEventType(), fields);
 }
 
+void Dispatcher::onRecord(data::SymbolId symbolId,
+                          const engine::FieldSource& fields,
+                          std::int64_t eventTimeNs) {
+  onRecord(symbolId, recordEventType(), fields, eventTimeNs);
+}
+
 } // namespace krn

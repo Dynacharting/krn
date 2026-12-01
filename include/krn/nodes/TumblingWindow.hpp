@@ -98,8 +98,9 @@ private:
     std::shared_ptr<INode> downstream;
     std::unordered_map<std::string, std::vector<double>> acc;
     // ENC-1760: per symbol, the latest event time among the values buffered
-    // in the current window — the event time the window's emit carries. Taken
-    // out with the buffer on flush; absent for a symbol with nothing buffered.
+    // in the current window — the event time the window's emit carries. Reset
+    // to 0 on flush; kept (like `acc`'s entry) so the next window allocates
+    // nothing.
     std::unordered_map<std::string, std::int64_t> accEventNs;
   };
 

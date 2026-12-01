@@ -212,6 +212,12 @@ public:
   // overload below.
   void onRecord(data::SymbolId symbolId, const engine::FieldSource& fields);
 
+  // ENC-1760. The untyped form WITH an event time — a `TickRecord`'s
+  // `header.tsEventNs` — so a caller need not spell `recordEventType()` to
+  // date its values. Same as `onRecord(id, recordEventType(), fields, t)`.
+  void onRecord(data::SymbolId symbolId, const engine::FieldSource& fields,
+                std::int64_t eventTimeNs);
+
   // ENC-1605. The same path for a record of an explicit event type: it reaches
   // exactly the computers an `Event` with `type == eventType` reaches, through
   // the same `ingest` body, so a connector with its own record type (one whose

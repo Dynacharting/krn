@@ -147,7 +147,7 @@ struct Rig {
   void feed(bool withTime) {
     for (std::size_t n = 0; n < kTicks; ++n) {
       const TickFields f(n);
-      if (withTime) disp.onRecord(id, Dispatcher::recordEventType(), f, timeOf(n));
+      if (withTime) disp.onRecord(id, f, timeOf(n));
       else          disp.onRecord(id, f);
     }
     pool.drain();
