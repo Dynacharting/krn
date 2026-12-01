@@ -15,6 +15,7 @@
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
+#include "krn/nodes/INode.hpp"
 #include "krn/nodes/Worker.hpp"
 #include "krn/util/Config.hpp"
 
@@ -82,12 +83,9 @@ struct Walk {
   const util::Config& cfg;
   FillAnalysis        out;
 
-  // Node depths are tallied apart from component depths, because a node's
-  // `count` is values at ITS input, not records of the stream (see
-  // `finish()`).
-  HistoryDepth nodeDepth;
-  HistoryDepth componentDepth;
-  std::int64_t maxNodeSpanNs { 0 };
+  // The planned warm-up: every span, and component (record) counts. A node's
+  // count is values at its own input and is not planned (`reportsWarmup`).
+  HistoryDepth planned;
 
   std::set<std::string> streams;
   std::set<std::string> refusedComponents;   // one refusal per component
@@ -156,7 +154,7 @@ struct Walk {
           (d.reason.empty() ? std::string() : ": " + d.reason));
       return;
     }
-    componentDepth += d.depth;
+    planned += d.depth;
   }
 
   void node(const rapidjson::Value& spec, const std::string& type,
@@ -181,8 +179,10 @@ struct Walk {
              (d.reason.empty() ? std::string() : ": " + d.reason));
       return;
     }
-    nodeDepth += d.depth;
-    maxNodeSpanNs = std::max(maxNodeSpanNs, d.depth.spanNs);
+    HistoryDepth span;
+    span.spanNs = d.depth.spanNs;
+    planned += span;
+    if (d.reportsWarmup) out.nodesReportWarmup = true;
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) readKey(k, path);
   }
@@ -231,7 +231,7 @@ struct Walk {
                (d.reason.empty() ? std::string() : ": " + d.reason));
         continue;
       }
-      componentDepth += d.depth;
+      planned += d.depth;
     }
   }
 
@@ -245,25 +245,7 @@ struct Walk {
              "multi-symbol interleaving is refused (chart-fill SPEC D-o)");
     }
 
-    // A node's `count` is values at its input. Upstream of it a window node
-    // may re-rate the stream to one value per bucket, so N such values can
-    // span N buckets of event time, not N records. Without knowing each node
-    // type's shape the walk cannot tell which counts sit below which window,
-    // so it bounds every node count by the widest window in the tree as well
-    // as by records. Over-warm, never short.
-    HistoryDepth w = componentDepth;
-    w += nodeDepth;
-    if (maxNodeSpanNs > 0 && nodeDepth.count > 0) {
-      HistoryDepth rerated;
-      const auto kMax = std::numeric_limits<std::int64_t>::max();
-      const auto c = nodeDepth.count;
-      rerated.spanNs =
-          (c > static_cast<std::uint64_t>(kMax / maxNodeSpanNs))
-            ? kMax
-            : static_cast<std::int64_t>(c) * maxNodeSpanNs;
-      w += rerated;
-    }
-    out.warmup = w;
+    out.warmup = planned;
   }
 };
 
@@ -316,22 +298,28 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 // a clock (`krn_nodes_no_wall_clock` gates that) and the window nodes run on
 // event time (ENC-1761). Depths:
 //
-//   Listener, AtomicAccessor   0 — plus, through `reads`, any provider the
+//   Listener                   0 — plus, through `reads`, any provider the
 //                              key's namespace names. A Dispatcher builtin key
 //                              is refused (see `readKey`).
+//   AtomicAccessor             as Listener, and REPORTS: the store's last value
+//                              of a field may be any age.
 //   Interval, BucketTime,      one period of event time: the bucket straddling
 //   TumblingWindow             the region's lower edge needs data from its own
 //                              start (D-p, I2).
-//   Worker                     `Worker::kMaxAccumulated` values: its function
-//                              runs over every value it has retained.
-//   Aggregate, Pack            1 value: each emit combines the latest value of
-//                              every input.
+//   Worker                     REPORTS, count `Worker::kMaxAccumulated`: its
+//                              function runs over every value it retained.
+//   Aggregate, Pack            REPORT: a partial tuple, or a field's latest
+//                              value, may be any age.
 //   everything else            0: stateless, or pure wiring.
 void registerBuiltinFillDeclarations() {
   NodeTypeRegistry::declareFill("Listener",
       [](const rapidjson::Value& v, const util::Config&) { return readsFieldOfStream(v); });
   NodeTypeRegistry::declareFill("AtomicAccessor",
-      [](const rapidjson::Value& v, const util::Config&) { return readsFieldOfStream(v); });
+      [](const rapidjson::Value& v, const util::Config&) {
+        auto d = readsFieldOfStream(v);
+        d.reportsWarmup = true;
+        return d;
+      });
 
   for (const char* t : {"Interval", "BucketTime", "TumblingWindow"})
     NodeTypeRegistry::declareFill(t,
@@ -344,18 +332,61 @@ void registerBuiltinFillDeclarations() {
   {
     HistoryDepth h;
     h.count = Worker::kMaxAccumulated;
-    NodeTypeRegistry::declareFill("Worker", FillDeclaration::replayableWith(h));
+    NodeTypeRegistry::declareFill("Worker", FillDeclaration::replayableReportingWarmup(h));
   }
-  {
-    HistoryDepth h;
-    h.count = 1;
-    NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::replayableWith(h));
-    NodeTypeRegistry::declareFill("Pack",      FillDeclaration::replayableWith(h));
-  }
+  NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::replayableReportingWarmup());
+  NodeTypeRegistry::declareFill("Pack",      FillDeclaration::replayableReportingWarmup());
 
   for (const char* t : {"VectorReducer", "Field", "Expr", "Filter", "Switch", "Tee",
                         "Chain", "GroupSplit", "SymbolSplit", "Ref", "Let"})
     NodeTypeRegistry::declareFill(t, FillDeclaration::replayableWith());
+}
+
+// ---------- WarmupLedger ----------
+
+WarmupLedger::WarmupLedger(const util::Config& cfg)
+  : cfg_(std::make_unique<util::Config>(cfg)) {}
+
+WarmupLedger::~WarmupLedger() = default;
+
+void WarmupLedger::record(const std::string& type, const rapidjson::Value& spec,
+                          const std::shared_ptr<INode>& node) {
+  if (!node) return;
+  auto fn = NodeTypeRegistry::fillDeclaration(type);
+  bool reports = false;
+  if (fn) {
+    try {
+      reports = fn(spec, *cfg_).reportsWarmup;
+    } catch (...) {
+      reports = true;   // cannot tell: track it, so it surfaces rather than passes
+    }
+  }
+  // An undeclared type is the walk's refusal, not the ledger's to track.
+  if (!reports) return;
+  std::lock_guard<std::mutex> lk(mx_);
+  entries_.push_back(Entry{type + "#" + std::to_string(seen_++), node});
+}
+
+WarmupLedger::Status WarmupLedger::status() const {
+  std::vector<Entry> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    snapshot = entries_;
+  }
+  Status s;
+  for (const auto& e : snapshot) {
+    auto n = e.node.lock();
+    if (!n) continue;
+    const auto r = n->warmupSatisfied();
+    if (!r)       s.unreported.push_back(e.name);
+    else if (!*r) s.pending.push_back(e.name);
+  }
+  return s;
+}
+
+std::size_t WarmupLedger::tracked() const {
+  std::lock_guard<std::mutex> lk(mx_);
+  return entries_.size();
 }
 
 } // namespace krn::engine
