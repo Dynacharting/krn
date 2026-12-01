@@ -20,6 +20,7 @@
 #include "krn/nodes/Interval.hpp"
 #include "krn/nodes/BucketTime.hpp"
 #include "krn/nodes/TumblingWindow.hpp"
+#include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/VectorReducer.hpp"
 #include "krn/nodes/Tee.hpp"
 #include "krn/nodes/InputPort.hpp"
@@ -76,6 +77,21 @@ inline std::size_t sizeOr(const rapidjson::Value& v, const char* k, std::size_t 
 
 inline bool has(const rapidjson::Value& v, const char* k) {
   return v.HasMember(k);
+}
+
+// ENC-1823 (chart-fill D-g): a window's lateness bound, DECLARED on the node.
+// Absent => -1, which the node reads as "one period" (the default Nick chose,
+// 2026-12-01). Present => an integer in [0, kMaxLatenessMs], else the build
+// refuses it: a mistyped bound must not silently become the default.
+inline std::int64_t latenessMsOf(const rapidjson::Value& v, const char* who) {
+  if (!v.HasMember("latenessMs")) return -1;
+  const auto& l = v["latenessMs"];
+  if (!l.IsInt64() || l.GetInt64() < 0)
+    throw std::runtime_error(std::string(who) +
+      ": 'latenessMs' must be a non-negative integer (milliseconds of event time)");
+  if (l.GetInt64() > krn::eventtime::kMaxLatenessMs)
+    throw std::runtime_error(std::string(who) + ": 'latenessMs' is too large");
+  return l.GetInt64();
 }
 
 // ENC-1292 / SPEC specs/2026-09-20-krn-join-correctness D1 + section 5 Q3
@@ -1612,6 +1628,11 @@ void registerBuiltinNodeTypes() {
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
         throw std::runtime_error("Interval: positive 'ms' required");
+      // ENC-1823: an Interval stamps no bucket, so it has no key to re-emit a
+      // late bucket under. A declared bound would do nothing — refuse it.
+      if (v.HasMember("latenessMs"))
+        throw std::runtime_error("Interval: 'latenessMs' is not supported (an Interval "
+          "stamps no bucket to re-emit under; use BucketTime)");
       static constexpr int MAX_INTERVAL_MS = 3600000;
       if (ms > MAX_INTERVAL_MS)
         throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
@@ -1648,6 +1669,9 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_BUCKET_MS)
         throw std::runtime_error("BucketTime: 'ms' exceeds maximum (3600000)");
 
+      // Read before the child is built, so a bad bound leaks no Listener.
+      const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
+
       auto child = downstream;
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
@@ -1657,7 +1681,8 @@ void registerBuiltinNodeTypes() {
       // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
       try {
         return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
-            /*ownsChild=*/child != downstream);
+            /*ownsChild=*/child != downstream,
+            std::chrono::milliseconds(latenessMs));
       } catch (...) {
         if (child && child != downstream) child->shutdown();
         throw;
@@ -1682,7 +1707,8 @@ void registerBuiltinNodeTypes() {
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
 
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
-                                              downstream);
+          downstream,
+          std::chrono::milliseconds(latenessMsOf(v, "TumblingWindow")));
     });
 
   // ENC-1763 / chart-fill SPEC D-k — the nodes that BUCKET declare their key.

@@ -23,11 +23,14 @@
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/nodes/Responder.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -386,4 +389,224 @@ TEST(EventTimeWindowReplay, TheClockIsNotPushedThroughATee) {
   for (const auto& o : out)
     EXPECT_FALSE(o.bucketStartMs == 0 && o.value >= 0.0)
         << "a clock value leaked down the Listener's branch: " << o.value << " et=" << o.eventTimeNs;
+}
+
+// ---------------------------------------------------------------------------
+// ENC-1823 / chart-fill D-g — A LATE VALUE UPDATES ITS OWN BUCKET.
+//
+// Live and a fill must converge on the same bucket for a straggler: live sees
+// it after its bucket closed, a fill replaying L1 in event-time order sees it
+// in place. Each run goes through a real Dispatcher and ends in a Responder,
+// and the consumer side is DynaCharting's per-key merge (ENC-1784): per
+// bucket key, the record with the HIGHER watermark wins. The live run's final
+// view must equal the fill's, key for key — values included, in order.
+namespace {
+
+struct Tick { std::int64_t ms; double px; };
+
+struct Merged {
+  std::int64_t watermarkNs;
+  ArgType      value;
+};
+
+// Every emission the Responder sent, and the per-key merge of them.
+struct WireLog {
+  std::vector<std::pair<std::int64_t, std::int64_t>> sent;   // (bucket, wm)
+  std::map<std::int64_t, Merged> merged;
+};
+
+WireLog runThroughResponder(const char* json, const std::vector<Tick>& ticks) {
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  WireLog log;
+  auto responder = std::make_shared<nodes::Responder>(
+      [&log](const server::RequestKey&, const StreamValue& sv) {
+        log.sent.emplace_back(sv.bucketStartMs, sv.watermarkNs);
+        auto it = log.merged.find(sv.bucketStartMs);
+        if (it == log.merged.end() || sv.watermarkNs > it->second.watermarkNs)
+          log.merged[sv.bucketStartMs] = Merged{sv.watermarkNs, sv.value};
+      },
+      server::RequestKey{1});
+  rapidjson::Document d;
+  d.Parse(json);
+  EXPECT_FALSE(d.HasParseError()) << json;
+  auto chain = tree::buildForRequest(d, deps, responder);
+  for (const auto& t : ticks) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px", t.px, payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.payload     = payload;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  return log;
+}
+
+// Minute 0: 7 @5s, 10 @10s, 11 @20s, 12 @40s. Minute 1: 20 @60s, 21 @62s.
+// Minute 2: 30 @120s (closes minute 1). The 5s tick is minute 0's EARLIEST,
+// so it changes the minute's open. Live delivers it after 60s closed minute
+// 0, when the data is at 62s: 57s late, inside the default one-minute bound.
+const std::vector<Tick> kLive = {
+  {10'000, 10}, {20'000, 11}, {40'000, 12},
+  {60'000, 20}, {62'000, 21}, {5'000, 7},   // straggler: minute 0 has closed
+  {120'000, 30}};
+
+// The fill sees the same ticks in event-time order (L1 replay).
+std::vector<Tick> inEventTimeOrder(std::vector<Tick> ticks) {
+  std::stable_sort(ticks.begin(), ticks.end(),
+                   [](const Tick& a, const Tick& b) { return a.ms < b.ms; });
+  return ticks;
+}
+
+} // namespace
+
+TEST(EventTimeWindowReplay, ALateValueThroughTumblingWindowConvergesWithTheFill) {
+  const auto fill = inEventTimeOrder(kLive);
+
+  constexpr const char* kRaw = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000}]})";
+  const auto live   = runThroughResponder(kRaw, kLive);
+  const auto replay = runThroughResponder(kRaw, fill);
+
+  ASSERT_EQ(live.merged.size(), 2u) << "minutes 0 and 1 closed; minute 2 is open";
+  ASSERT_EQ(replay.merged.size(), live.merged.size());
+  for (const auto& [bucket, m] : replay.merged) {
+    auto it = live.merged.find(bucket);
+    ASSERT_NE(it, live.merged.end()) << "bucket " << bucket;
+    EXPECT_EQ(std::get<std::vector<double>>(it->second.value),
+              std::get<std::vector<double>>(m.value))
+        << "live and fill disagree on bucket " << bucket;
+  }
+  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms).value),
+            (std::vector<double>{7, 10, 11, 12}))
+      << "the straggler sits in event-time order, in ITS minute";
+  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms + kMinMs).value),
+            (std::vector<double>{20, 21}))
+      << "the straggler was NOT counted in the open minute";
+
+  // Live sent minute 0 twice; the second carries a strictly higher watermark,
+  // so the per-key merge took it.
+  std::vector<std::int64_t> wm0;
+  for (const auto& [b, wm] : live.sent) if (b == kT0Ms) wm0.push_back(wm);
+  ASSERT_EQ(wm0.size(), 2u);
+  EXPECT_GT(wm0[1], wm0[0]);
+}
+
+// The same through a reducer that sees order (`first` is a candle's open):
+// live's merged open equals the fill's, the straggler's own price.
+TEST(EventTimeWindowReplay, ALateValueFixesTheOpenOfItsOwnCandle) {
+  const auto fill = inEventTimeOrder(kLive);
+  constexpr const char* kOpen = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000},
+                {"type":"VectorReducer","fn":"first"}]})";
+  const auto live   = runThroughResponder(kOpen, kLive);
+  const auto replay = runThroughResponder(kOpen, fill);
+  ASSERT_EQ(live.merged.size(), replay.merged.size());
+  for (const auto& [bucket, m] : replay.merged)
+    EXPECT_EQ(std::get<double>(live.merged.at(bucket).value), std::get<double>(m.value))
+        << "bucket " << bucket;
+  EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms).value), 7.0)
+      << "the straggler is minute 0's open";
+  EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms + kMinMs).value), 20.0)
+      << "minute 1's open is its own first tick, not the straggler";
+}
+
+// BucketTime: a late value that is its bucket's latest event re-fires that
+// bucket under its own key; the open bucket's sample is untouched.
+TEST(EventTimeWindowReplay, ALateValueThroughBucketTimeConvergesWithTheFill) {
+  // Minute 0's LAST tick arrives late (55s, after 60s and 65s).
+  const std::vector<Tick> live = {
+    {0, 10}, {20'000, 11}, {60'000, 20}, {65'000, 21}, {55'000, 15},
+    {120'000, 30}};
+  const auto fill = inEventTimeOrder(live);
+  const auto l = runThroughResponder(kBucketTime, live);
+  const auto r = runThroughResponder(kBucketTime, fill);
+  ASSERT_EQ(r.merged.size(), 2u);
+  ASSERT_EQ(l.merged.size(), r.merged.size());
+  for (const auto& [bucket, m] : r.merged)
+    EXPECT_EQ(std::get<double>(l.merged.at(bucket).value), std::get<double>(m.value))
+        << "bucket " << bucket;
+  EXPECT_EQ(std::get<double>(l.merged.at(kT0Ms).value), 15.0);
+  EXPECT_EQ(std::get<double>(l.merged.at(kT0Ms + kMinMs).value), 21.0)
+      << "the straggler leaked into the open minute's sample";
+}
+
+// Older than the declared lateness: dropped, and counted in no bucket.
+TEST(EventTimeWindowReplay, AValuePastTheDeclaredLatenessIsDroppedNotMiscounted) {
+  constexpr const char* kTight = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":2000}]})";
+  // The straggler @5s arrives once the data is at 62s: 57s late, bound 2s.
+  const auto live = runThroughResponder(kTight, kLive);
+  ASSERT_EQ(live.merged.size(), 2u);
+  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms).value),
+            (std::vector<double>{10, 11, 12}));
+  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms + kMinMs).value),
+            (std::vector<double>{20, 21}));
+}
+
+// A bad bound is refused at build, never silently defaulted.
+TEST(EventTimeWindowReplay, AMalformedLatenessIsRefusedAtBuild) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  for (const char* json : {
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "pipeline":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":-1}]})",
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "pipeline":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":"5s"}]})",
+         R"({"key":1,"streamKey":"BTC","field":"px",
+             "node":{"type":"BucketTime","ms":60000,"latenessMs":1.5,
+                     "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})"}) {
+    rapidjson::Document d;
+    d.Parse(json);
+    ASSERT_FALSE(d.HasParseError()) << json;
+    EXPECT_ANY_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>())) << json;
+  }
+}
+
+// A rollup (1m window -> max -> 5m window) counts a re-emitted minute ONCE:
+// the minute's re-emission replaces its earlier view in the 5m bucket.
+TEST(EventTimeWindowReplay, ARollupCountsAReEmittedBucketOnce) {
+  constexpr const char* kRollup = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000},
+                {"type":"VectorReducer","fn":"max"},
+                {"type":"TumblingWindow","periodMs":300000}]})";
+  std::vector<Tick> live = kLive;
+  live.push_back({300'000, 40});   // closes minute 2, then the 5m bucket
+  live.push_back({360'000, 41});
+  const auto l = runThroughResponder(kRollup, live);
+  const auto r = runThroughResponder(kRollup, inEventTimeOrder(live));
+  ASSERT_EQ(r.merged.size(), 1u);
+  ASSERT_EQ(l.merged.size(), 1u);
+  EXPECT_EQ(std::get<std::vector<double>>(l.merged.at(kT0Ms).value),
+            std::get<std::vector<double>>(r.merged.at(kT0Ms).value));
+  EXPECT_EQ(std::get<std::vector<double>>(l.merged.at(kT0Ms).value),
+            (std::vector<double>{12, 21, 30}));
+}
+
+TEST(EventTimeWindowReplay, LatenessOnAnIntervalIsRefused) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
+              "node":{"type":"Interval","ms":60000,"latenessMs":1000,
+                      "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})");
+  ASSERT_FALSE(d.HasParseError());
+  EXPECT_ANY_THROW(tree::buildForRequest(d, deps, std::make_shared<Sink>()));
 }
