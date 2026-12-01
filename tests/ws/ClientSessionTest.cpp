@@ -659,10 +659,22 @@ TEST(ClientSessionTest, CancelByIdsRemovesStringKeyedSub) {
 
 namespace {
 
-std::int64_t nowEpochMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
+// ENC-1761 (chart-fill D-f): the windows run on EVENT time, so a test puts a
+// tick in a known bucket by the time it stamps on it — no wall clock is read
+// and nothing waits for a boundary. kGridT0Ms is on every grid used here.
+constexpr std::int64_t kGridT0Ms = 1'789'862'400'000LL;
+constexpr std::int64_t kMsNs     = 1'000'000LL;
+
+void sendTick(krn::Dispatcher& d, const char* sym, double px, std::int64_t atMs) {
+  auto ev = std::make_shared<rapidjson::Document>();
+  ev->SetObject();
+  ev->AddMember("px", px, ev->GetAllocator());
+  krn::Event tick;
+  tick.type        = "tick";
+  tick.symbol      = sym;
+  tick.payload     = std::move(ev);
+  tick.eventTimeNs = atMs * kMsNs;
+  d.onTick(tick);
 }
 
 } // namespace
@@ -690,19 +702,11 @@ TEST(ClientSessionTest, BucketedPipelineStampsBucketStartMsOnTheWire) {
   std::string ackPayload = readUntilType(stream, "subscribed", std::chrono::seconds(2));
   ASSERT_FALSE(ackPayload.empty()) << "no 'subscribed' ack received";
 
-  const std::int64_t t0 = nowEpochMs();
-
-  auto ev = std::make_shared<rapidjson::Document>();
-  ev->SetObject();
-  ev->AddMember("px", 7.5, ev->GetAllocator());
-  krn::Event tick;
-  tick.type   = "tick";
-  tick.symbol = "TWLIVE";
-  tick.payload = std::move(ev);
-  srv.dispatcher->onTick(tick);
+  // One tick in the bucket at kGridT0Ms + 300, one in the next to close it.
+  sendTick(*srv.dispatcher, "TWLIVE", 7.5, kGridT0Ms + 300 + 42);
+  sendTick(*srv.dispatcher, "TWLIVE", 1.0, kGridT0Ms + 400 + 1);
 
   std::string updatePayload = readUntilType(stream, "update", std::chrono::seconds(3));
-  const std::int64_t t1 = nowEpochMs();
   ASSERT_FALSE(updatePayload.empty()) << "no 'update' frame received";
 
   rapidjson::Document upd;
@@ -719,10 +723,9 @@ TEST(ClientSessionTest, BucketedPipelineStampsBucketStartMsOnTheWire) {
   const std::int64_t stamp = upd["bucketStartMs"].GetInt64();
   EXPECT_NE(stamp, 0) << "boundary discarded before the wire: " << updatePayload;
   EXPECT_EQ(stamp % kPeriodMs, 0)
-      << "stamp is off the wall-clock grid TumblingWindow aligns to: " << updatePayload;
-  // The bar must be one that closed while this test was running.
-  EXPECT_GE(stamp, (t0 / kPeriodMs) * kPeriodMs - kPeriodMs) << updatePayload;
-  EXPECT_LE(stamp, (t1 / kPeriodMs) * kPeriodMs) << updatePayload;
+      << "stamp is off the grid TumblingWindow aligns to: " << updatePayload;
+  EXPECT_EQ(stamp, kGridT0Ms + 300)
+      << "the bar must be the event-time bucket the tick landed in: " << updatePayload;
 
   // The rest of the frame is unchanged.
   EXPECT_STREQ(upd["type"].GetString(), "update");
@@ -804,31 +807,13 @@ TEST(ClientSessionTest, OhlcPackTerminalPutsTheBarAndItsEpochOnTheWire) {
   ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
       << "the OHLC Pack request must subscribe (ENC-1700)";
 
-  // Land all four prices early in ONE bucket of the wall-clock grid — but not
-  // in its first 10 ms: the previous bucket's timer flush must fire first, or
-  // ticks sent 1 ms past the boundary are counted in that previous bucket
-  // (seen once on a loaded box, ENC-1720).
-  std::int64_t bucket = 0;
-  for (;;) {
-    const std::int64_t now  = nowEpochMs();
-    const std::int64_t into = now % kPeriodMs;
-    if (into >= 10 && into < kPeriodMs / 4) { bucket = now - into; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-        into < 10 ? 10 - into : kPeriodMs - into + 10));
-  }
-  for (double px : {5.0, 9.0, 2.0, 7.0}) {
-    auto ev = std::make_shared<rapidjson::Document>();
-    ev->SetObject();
-    ev->AddMember("px", px, ev->GetAllocator());
-    krn::Event tick;
-    tick.type    = "tick";
-    tick.symbol  = "OHLC";
-    tick.payload = std::move(ev);
-    srv.dispatcher->onTick(tick);
-  }
-  ASSERT_LT(nowEpochMs(), bucket + kPeriodMs)
-      << "the ticks straddled a bucket boundary — the box is too loaded for a "
-         "200 ms grid; nothing here measured the bar";
+  // All four prices in ONE event-time bucket, then one tick in the next
+  // bucket to close it. Only that one bucket closes, so the Pack completes
+  // exactly once.
+  const std::int64_t bucket = kGridT0Ms;
+  std::int64_t off = 10;
+  for (double px : {5.0, 9.0, 2.0, 7.0}) sendTick(*srv.dispatcher, "OHLC", px, bucket + (off += 10));
+  sendTick(*srv.dispatcher, "OHLC", 99.0, bucket + kPeriodMs + 10);
 
   const std::string payload = readUntilType(stream, "update", std::chrono::seconds(3));
   ASSERT_FALSE(payload.empty()) << "no 'update' frame carried the bar";
@@ -890,38 +875,14 @@ TEST(ClientSessionTest, OnBucketCloseOhlcPutsExactlyOneBarPerBucketOnTheWire) {
   ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty())
       << "the onBucketClose OHLC request must subscribe";
 
-  // Land a burst early in a bucket starting at or after `notBefore` — but not
-  // in its first 10 ms, so the previous bucket's timer flush has fired before
-  // these ticks reach the window (else they would be counted in that bucket).
-  auto landBurst = [&](std::int64_t notBefore,
-                       std::initializer_list<double> pxs) -> std::int64_t {
-    std::int64_t bucket = 0;
-    for (;;) {
-      const std::int64_t now = nowEpochMs();
-      const std::int64_t into = now % kPeriodMs;
-      const std::int64_t start = now - into;
-      if (into >= 10 && into < kPeriodMs / 4 && start >= notBefore) { bucket = start; break; }
-      const std::int64_t wait = into < 10 ? 10 - into : kPeriodMs - into + 10;
-      std::this_thread::sleep_for(std::chrono::milliseconds(wait));
-    }
-    for (double px : pxs) {
-      auto ev = std::make_shared<rapidjson::Document>();
-      ev->SetObject();
-      ev->AddMember("px", px, ev->GetAllocator());
-      krn::Event tick;
-      tick.type    = "tick";
-      tick.symbol  = "OHLC2";
-      tick.payload = std::move(ev);
-      srv.dispatcher->onTick(tick);
-    }
-    return bucket;
-  };
-
-  const std::int64_t bucketA = landBurst(0, {5.0, 9.0, 2.0, 7.0});
-  ASSERT_LT(nowEpochMs(), bucketA + kPeriodMs) << "bucket A straddled a boundary";
-  const std::int64_t bucketB = landBurst(bucketA + kPeriodMs, {10.0, 12.0, 8.0, 11.0});
-  ASSERT_EQ(bucketB, bucketA + kPeriodMs) << "skipped a bucket";
-  ASSERT_LT(nowEpochMs(), bucketB + kPeriodMs) << "bucket B straddled a boundary";
+  // Two bursts in consecutive event-time buckets, then one tick to close B.
+  const std::int64_t bucketA = kGridT0Ms;
+  const std::int64_t bucketB = bucketA + kPeriodMs;
+  std::int64_t off = 10;
+  for (double px : {5.0, 9.0, 2.0, 7.0}) sendTick(*srv.dispatcher, "OHLC2", px, bucketA + (off += 10));
+  off = 10;
+  for (double px : {10.0, 12.0, 8.0, 11.0}) sendTick(*srv.dispatcher, "OHLC2", px, bucketB + (off += 10));
+  sendTick(*srv.dispatcher, "OHLC2", 99.0, bucketB + kPeriodMs + 10);
 
   // Read every update until bucket B's bar is in, then one more bounded read
   // that must come back empty: nothing further was driven, so any extra frame
