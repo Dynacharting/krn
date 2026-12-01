@@ -908,6 +908,66 @@ bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   return false;
 }
 
+// ENC-1822: would a value handed to this subtree's head reach a `Listener`'s
+// `onValue`? A Listener forwards whatever it is handed as its own data, so a
+// GroupSplit must not hand its upstream value to such a child — inside a join
+// that value is the join's clock, and it would land on a member's port.
+//
+// Narrower than `declaredInputIsSelfClocked` on purpose. A FAN-IN head routes
+// an arriving value only to its own clock targets, never to a Listener, so a
+// split over `Aggregate(AtomicAccessor, Listener)` must keep delivering: that
+// value is what clocks the accessor (adversarial review, ENC-1822). A timer
+// consumes the value as its clock. Only `Chain` (its head is stages[0]'s) and
+// the push fan-outs `Tee`/`Switch` pass the value on unchanged, and for those
+// the walk continues. A Tee holding a Listener branch beside a branch that
+// needs the value is the known ENC-1761 limit: neither answer is right, and
+// this one keeps the clock out of the Listener's data.
+bool valueReachesAListener(const rapidjson::Value& spec, int depth = 0) {
+  if (depth > kMaxShapeDepth) return true;   // cannot tell: keep the clock out
+  if (!spec.IsObject() || !spec.HasMember("type") || !spec["type"].IsString())
+    return false;
+  const char* t = spec["type"].GetString();
+  if (std::strcmp(t, "Listener") == 0) return true;
+  const auto any = [&](const rapidjson::Value& arr) {
+    if (!arr.IsArray()) return false;
+    for (const auto& e : arr.GetArray())
+      if (valueReachesAListener(e, depth + 1)) return true;
+    return false;
+  };
+  if (std::strcmp(t, "Chain") == 0) {
+    if (!spec.HasMember("stages") || !spec["stages"].IsArray() ||
+        spec["stages"].Empty())
+      return false;
+    return valueReachesAListener(spec["stages"][0], depth + 1);
+  }
+  if (std::strcmp(t, "Tee") == 0)
+    return spec.HasMember("outputs") && any(spec["outputs"]);
+  if (std::strcmp(t, "Switch") == 0)
+    return (spec.HasMember("cases") && any(spec["cases"])) ||
+           (spec.HasMember("default") &&
+            valueReachesAListener(spec["default"], depth + 1));
+  return false;   // fan-ins, timers, splits and leaf transforms
+}
+
+// ENC-1822 review: does this JSON name a `Ref` anywhere? A GroupSplit builds
+// its child lazily, after the enclosing `Let` builder has returned, so a `Ref`
+// in the child would resolve through a dangling `BindingScope*` (ASan:
+// stack-use-after-return in the Ref builder).
+bool containsRef(const rapidjson::Value& v, int depth = 0) {
+  if (depth > kMaxShapeDepth) return true;   // cannot tell: refuse
+  if (v.IsObject()) {
+    if (v.HasMember("type") && v["type"].IsString() &&
+        std::strcmp(v["type"].GetString(), "Ref") == 0)
+      return true;
+    for (auto m = v.MemberBegin(); m != v.MemberEnd(); ++m)
+      if (containsRef(m->value, depth + 1)) return true;
+  } else if (v.IsArray()) {
+    for (const auto& e : v.GetArray())
+      if (containsRef(e, depth + 1)) return true;
+  }
+  return false;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SUB-BUILD UNWIND (ENC-1291)
 //
@@ -1693,21 +1753,37 @@ void registerBuiltinNodeTypes() {
       if (!v.HasMember("child"))
         throw std::runtime_error("GroupSplit: missing 'child'");
 
+      // ENC-1822 review: the child is built LAZILY, after every enclosing
+      // builder has returned — including a `Let`'s, whose binding scope lives
+      // on that builder's stack. A `Ref` in the child would resolve through a
+      // dangling pointer. Refuse it at build time rather than crash later.
+      if (containsRef(v["child"]))
+        throw std::runtime_error(
+          "GroupSplit: 'child' may not contain a 'Ref'. The child is built per "
+          "key, when the first value for that key arrives, which is after the "
+          "enclosing 'Let' has finished building, so its bindings cannot be "
+          "resolved there. Put the split inside the binding instead "
+          "(ENC-1822).");
+
       // Deep-copy so the factory lambda owns the JSON independently of the
       // caller's stack-local Document.
       auto childDoc = std::make_shared<rapidjson::Document>();
       childDoc->CopyFrom(v["child"], childDoc->GetAllocator());
 
+      // No binding scope outlives this builder (see the refusal above).
+      tree::Deps lazyDeps = deps;
+      lazyDeps.bindingScope = nullptr;
+
       GroupSplit::Factory f =
-        [childDoc, defaultStreamKey, deps, downstream](const std::string& sym) {
+        [childDoc, defaultStreamKey, lazyDeps, downstream](const std::string& sym) {
           return tree::buildOne(*childDoc,
                                 sym.empty() ? defaultStreamKey : sym,
-                                deps, downstream);
+                                lazyDeps, downstream);
         };
-      // ENC-1822: a child that carries its own clock (a Listener) is only
-      // materialized per key; the incoming value is not handed to it, or its
-      // head would forward that value on as the child's own data.
-      const bool deliverToChild = !declaredInputIsSelfClocked(v["child"]);
+      // ENC-1822: a child whose head would forward an arriving value as a
+      // Listener's own data is only materialized per key; the incoming value
+      // is not handed to it. Inside a join that value is the join's clock.
+      const bool deliverToChild = !valueReachesAListener(v["child"]);
       return std::make_shared<GroupSplit>(std::move(f), deliverToChild);
     };
   NodeTypeRegistry::registerNodeType("GroupSplit", groupSplitBuilder);
