@@ -270,35 +270,65 @@ TEST(FillabilityTest, UnknownTypeAndMalformedRequestAreRefusedNotThrown) {
   EXPECT_FALSE(analyzeFill(arr, krn::util::Config{}).fillable());
 }
 
-// The builtin declarations, one depth rule each.
-TEST(FillabilityTest, BuiltinDepths) {
+// A Dispatcher builtin (`mean`, …) is computed only over raw fields some
+// Listener in the PROCESS subscribes, so its value depends on other requests:
+// refused, under its bare name in both key modes (namespacing moves only the
+// store key; the bare name is still pushed) and as `<field>.<fn>` when on.
+TEST(FillabilityTest, DispatcherBuiltinReadsAreRefused) {
   ScopedComputers computers;
   krn::util::Config cfg;
-  cfg.taHistoryMax = 50;
+  auto mean   = parse(R"({"streamKey":"S","field":"mean"})");
+  auto nsMean = parse(R"({"streamKey":"S","field":"price",
+                          "node":{"type":"AtomicAccessor","field":"price.mean"}})");
+  auto raw    = parse(R"({"streamKey":"S","field":"price"})");
 
-  // A Dispatcher builtin read by the head Listener costs taHistoryMax records.
-  auto mean = parse(R"({"streamKey":"S","field":"mean"})");
   auto a = analyzeFill(mean, cfg);
-  ASSERT_TRUE(a.fillable()) << describe(a);
-  EXPECT_EQ(a.warmup, depth(0, 50));
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "Dispatcher builtin 'mean'");
+  EXPECT_EQ(a.refusals[0].path, "(head)");
+  EXPECT_TRUE(analyzeFill(nsMean, cfg).fillable());   // flat mode: a plain store key
+  EXPECT_TRUE(analyzeFill(raw, cfg).fillable());
 
-  // ... but not a raw field, and under namespaced keys only `<field>.<fn>`.
-  auto raw = parse(R"({"streamKey":"S","field":"price"})");
-  EXPECT_EQ(analyzeFill(raw, cfg).warmup, depth(0, 0));
   cfg.atomicKeyNamespaceByField = true;
-  EXPECT_EQ(analyzeFill(mean, cfg).warmup, depth(0, 0));
-  auto nsMean = parse(R"({"streamKey":"S","field":"price.mean"})");
-  EXPECT_EQ(analyzeFill(nsMean, cfg).warmup, depth(0, 50));
-  cfg.atomicKeyNamespaceByField = false;
+  EXPECT_FALSE(analyzeFill(mean, cfg).fillable());
+  a = analyzeFill(nsMean, cfg);
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "Dispatcher builtin 'price.mean'");
+  EXPECT_TRUE(analyzeFill(raw, cfg).fillable());
+}
 
-  // Each window costs one period; `periodMs` is read when `ms` is absent.
+// Each window costs one period; `periodMs` is read when `ms` is absent; only
+// the first of pipeline/stages is built, so only it is walked.
+TEST(FillabilityTest, WindowDepthsAndTheFirstPipelineArray) {
+  ScopedComputers computers;
   auto windows = parse(R"({"streamKey":"S","field":"price",
       "node":{"type":"Interval","ms":1000,"child":{"type":"Expr","expr":{"ref":"value"}}},
       "pipeline":[{"type":"TumblingWindow","periodMs":3000},
-                  {"type":"VectorReducer","fn":"mean"}]})");
-  a = analyzeFill(windows, cfg);
+                  {"type":"VectorReducer","fn":"mean"}],
+      "stages":[{"type":"NoSuchNodeTypeEver"}]})");
+  auto a = analyzeFill(windows, krn::util::Config{});
   ASSERT_TRUE(a.fillable()) << describe(a);
   EXPECT_EQ(a.warmup, depth(4 * kSec, 0));
+
+  auto stagesOnly = parse(R"({"streamKey":"S","field":"price",
+      "stages":[{"type":"BucketTime","ms":2000}]})");
+  a = analyzeFill(stagesOnly, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.warmup, depth(2 * kSec, 0));
+}
+
+// Replacing a provider replaces a component: its old declaration does not
+// carry over to the new function.
+TEST(FillabilityTest, ReplacingAProviderDropsItsDeclaration) {
+  ScopedComputers computers;
+  ScopedProvider  provider(uniqueName("fillns"));
+  AtomicProviderRegistry::declareFill(provider.ns(), FillDeclaration::replayableWith());
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+                      "node":{"type":"AtomicAccessor","field":")" + provider.ns() + R"(.x"}})");
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+  AtomicProviderRegistry::registerNamespace(
+      provider.ns(), [](const std::string&, const std::string&) { return 2.0; });
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
 }
 
 // A node's count is values at ITS input. Below a window that is one value per
