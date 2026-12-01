@@ -1029,7 +1029,9 @@ bool containsFreeRef(const rapidjson::Value& v,
 // builds of a nested `Aggregate`, on the committed tree.
 //
 // Used by all three fan-in builders, because the shape and the hole are the
-// same in each. Gated by `NestedFanInThrowLeavesNothingSubscribed`.
+// same in each. Gated by `NestedFanInThrowLeavesNothingSubscribed`. Chain
+// (ENC-1829) and the Tee and Switch branch builders (ENC-1832, gated by
+// tests/treebuilder/BranchBuildUnwindTest.cpp) use it for the same reason.
 struct SubBuildUnwind {
   std::vector<std::shared_ptr<krn::INode>> built;
   bool                                     armed{true};
@@ -2080,12 +2082,19 @@ void registerBuiltinNodeTypes() {
       if (arr.Size() == 0)
         throw std::runtime_error("Tee: 'outputs' must not be empty");
 
+      // ENC-1832: a throw on output N must not strand outputs 0..N-1 (the
+      // hole ENC-1291 closed for the fan-ins and ENC-1829 for Chain).
+      SubBuildUnwind unwind;
       std::vector<std::shared_ptr<INode>> outs;
       outs.reserve(arr.Size());
-      for (auto& it : arr.GetArray())
+      for (auto& it : arr.GetArray()) {
         outs.push_back(tree::buildOne(it, defaultStreamKey, deps, downstream));
+        unwind.keep(outs.back());
+      }
 
-      return std::make_shared<Tee>(std::move(outs));
+      auto tee = std::make_shared<Tee>(std::move(outs));
+      unwind.disarm();
+      return tee;
     });
 
   // Pack assembles N named input subtrees into a keyed Record per symbol
@@ -2198,16 +2207,25 @@ void registerBuiltinNodeTypes() {
 
       auto sel = krn::expr::compile(v["select"]);
 
+      // ENC-1832: a throw on a later case, or on the default, must not strand
+      // the cases already built (same hole as Tee's, above).
+      SubBuildUnwind unwind;
       std::vector<std::shared_ptr<INode>> cases;
       cases.reserve(arr.Size());
-      for (auto& it : arr.GetArray())
+      for (auto& it : arr.GetArray()) {
         cases.push_back(tree::buildOne(it, defaultStreamKey, deps, downstream));
+        unwind.keep(cases.back());
+      }
 
       std::shared_ptr<INode> def;
-      if (v.HasMember("default"))
+      if (v.HasMember("default")) {
         def = tree::buildOne(v["default"], defaultStreamKey, deps, downstream);
+        unwind.keep(def);
+      }
 
-      return std::make_shared<Switch>(std::move(sel), std::move(cases), std::move(def));
+      auto sw = std::make_shared<Switch>(std::move(sel), std::move(cases), std::move(def));
+      unwind.disarm();
+      return sw;
     });
 
   // Ref taps a named let-binding (ENC-647). It registers its downstream as a
