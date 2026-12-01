@@ -111,8 +111,11 @@ and the wire key is then **omitted**, not sent as zero. See
 
 Both nodes also **declare** that key (ENC-1763, chart-fill SPEC D-k): `time`,
 ORDERED INT64 nanoseconds of event time, `eventTime`, grid = the period in ns.
-The `subscribed` ack reports it, and a tree whose windows declare two different
-grids is refused at build, because an output has at most one event-time key.
+The `subscribed` ack reports the key the outputs carry, followed along the
+data path: a later window replaces an earlier one's key (a rollup reports the
+outer grid), an `Interval` after a window drops it, and branches on different
+grids merging into one output are refused at build, because an output has at
+most one event-time key.
 See `docs/ARCHITECTURE.md` §"Server replies".
 
 ### Empty-bucket semantics
