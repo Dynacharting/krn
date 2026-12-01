@@ -145,7 +145,7 @@ TEST(GroupSplitJoin, AGroupSplitInputOfAJoinFires_PoolLess) {
   expectQtyPxTuples(out, "pool-less");
   // The group is discovered by the first tick, so its Listener hears from the
   // second tick on; every later tick completes one tuple.
-  EXPECT_EQ(out.size(), 2u * (kTicks - 1));
+  ASSERT_EQ(out.size(), 2u * (kTicks - 1));
   EXPECT_DOUBLE_EQ(out.front().value, qtyAt(1));
   EXPECT_EQ(during, 3u) << "head Listener, px Listener, and the group's qty Listener";
   EXPECT_EQ(after, 0u) << "teardown left a Listener subscribed";
@@ -174,8 +174,9 @@ TEST(GroupSplitJoin, AWildcardSplitJoinsEachSymbolWithItself) {
   std::size_t btc = 0, eth = 0;
   for (std::size_t i = 0; i < out.size(); i += 2) {
     EXPECT_EQ(out[i].symbol, out[i + 1].symbol);
-    EXPECT_DOUBLE_EQ(out[i + 1].value - 101.0, -out[i].value - 2.0 + 1.0 - 1.0 + 1.0 - 1.0)
-        << "qty and px of one tuple come from the same tick";
+    // px(i) + qty(i) == 99 for every tick i: both members are from one tick.
+    EXPECT_DOUBLE_EQ(out[i].value + out[i + 1].value, 99.0)
+        << "qty and px of one tuple come from different ticks";
     (out[i].symbol == "BTC" ? btc : eth)++;
   }
   EXPECT_EQ(btc, static_cast<std::size_t>(kTicks - 1));
