@@ -179,9 +179,10 @@ TEST(OutputKeysTest, KeyListJsonMatchesTreatyStreamKeyShape) {
             R"("encoding":{"form":"STREAM_KEY_ENCODING_FORM_FULL"},"labels":["bid","ask"]}])");
 }
 
-// ACCEPTANCE (refusal half): two event-time keys are refused at build, before
-// a single node is constructed.
-TEST(OutputKeysTest, TwoEventTimeKeysAreRefusedAtBuildBeforeAnythingIsBuilt) {
+// ACCEPTANCE (refusal half): an output that would carry two event-time keys —
+// branches with different time grids merging into one output — is refused at
+// build, before a single node is constructed, naming both branches and grids.
+TEST(OutputKeysTest, ConflictingMergeIsRefusedAtBuildBeforeAnythingIsBuilt) {
   PoolLess p;
   const std::string probe = uniqueType("Probe");
   static std::atomic<int> built{0};
@@ -193,31 +194,92 @@ TEST(OutputKeysTest, TwoEventTimeKeysAreRefusedAtBuildBeforeAnythingIsBuilt) {
       return downstream;
     });
 
-  const std::string twoGrids =
+  const std::string merge =
     R"({"key":1,"streamKey":"TT","field":"px",)"
-    R"("pipeline":[{"type":")" + probe + R"("},{"type":"TumblingWindow","periodMs":60000},)"
-    R"({"type":"VectorReducer","fn":"max"},{"type":"TumblingWindow","periodMs":300000},)"
-    R"({"type":"VectorReducer","fn":"max"}]})";
+    R"("node":{"type":"Pack","fields":{)"
+    R"("a":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("b":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"max"}]}}},)"
+    R"("pipeline":[{"type":")" + probe + R"("}]})";
   try {
-    (void)p.build(twoGrids);
-    FAIL() << "two event-time keys built";
+    (void)p.build(merge);
+    FAIL() << "two event-time keys merged into one output and built";
   } catch (const std::runtime_error& ex) {
-    EXPECT_NE(std::string(ex.what()).find("two event-time output keys"), std::string::npos)
-        << ex.what();
-    EXPECT_NE(std::string(ex.what()).find("pipeline[3]"), std::string::npos) << ex.what();
+    const std::string m = ex.what();
+    EXPECT_NE(m.find("two event-time output keys"), std::string::npos) << m;
+    EXPECT_NE(m.find("node.fields.a"), std::string::npos) << m;
+    EXPECT_NE(m.find("node.fields.b"), std::string::npos) << m;
+    EXPECT_NE(m.find("grid 60000000000 ns"), std::string::npos) << m;
+    EXPECT_NE(m.find("grid 300000000000 ns"), std::string::npos) << m;
   }
   EXPECT_EQ(built.load(), 0) << "the refusal must come before any builder runs";
 
-  // Two distinct NAMES, both event time: refused too.
+  // Two distinct NAMES, both event time, merging: refused too.
   const std::string other = uniqueType("Seq");
   NodeTypeRegistry::declareOutputKeys(other, [](const rapidjson::Value&) {
     OutputKey k = OutputKey::eventTimeBucket(1000);
     k.name = "t2";
     return std::vector<OutputKey>{k};
   });
-  auto req = parse(R"({"streamKey":"TT","field":"px","pipeline":[{"type":")" + other +
-                   R"("},{"type":"BucketTime","ms":1000}]})");
+  auto req = parse(R"({"streamKey":"TT","field":"px","node":{"type":"Tee","outputs":[)"
+                   R"({"type":")" + other + R"("},{"type":"BucketTime","ms":1000}]}})");
   EXPECT_THROW(krn::tree::resolveOutputKeys(req), std::runtime_error);
+}
+
+// A ROLLUP is accepted: 1-minute buckets re-bucketed into 5-minute ones carry
+// the 5-minute key, and that is the key every output really carries.
+TEST(OutputKeysTest, RollupIsAcceptedAndReportsTheOuterKey) {
+  PoolLess p;
+  auto chain = p.build(R"({"key":1,"streamKey":"RU","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"},
+      {"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"max"}]})");
+  ASSERT_EQ(chain.keys.size(), 1u);
+  EXPECT_EQ(chain.keys[0], OutputKey::eventTimeBucket(300000));
+
+  const std::int64_t t0 = 1'764'460'800'000'000'000LL;   // a 5-minute boundary
+  for (int s = 0; s < 21 * 60; ++s) p.tick("RU", 1.0 + s, t0 + s * 1'000'000'000LL);
+  ASSERT_GE(p.out.size(), 3u);
+  const std::int64_t gridNs = chain.keys[0].grid->i64;
+  for (const auto& sv : p.out) {
+    ASSERT_NE(sv.bucketStartMs, 0);
+    EXPECT_EQ((sv.bucketStartMs * 1'000'000LL) % gridNs, 0) << sv.bucketStartMs;
+  }
+  shutdownAll(chain);
+}
+
+// A window followed by a SAMPLER reports the sampler's key: BucketTime's own
+// grid, and for Interval — which stamps no bucket — no key, because its
+// outputs carry none.
+TEST(OutputKeysTest, WindowThenSamplerReportsTheSamplersKey) {
+  PoolLess p;
+  auto bt = p.build(R"({"key":1,"streamKey":"WS","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+      {"type":"BucketTime","ms":300000,"child":{"type":"AtomicAccessor","field":"px"}}]})");
+  ASSERT_EQ(bt.keys.size(), 1u);
+  EXPECT_EQ(bt.keys[0], OutputKey::eventTimeBucket(300000));
+  shutdownAll(bt);
+
+  PoolLess q;
+  auto iv = q.build(R"({"key":2,"streamKey":"WI","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+      {"type":"Interval","ms":60000,"child":{"type":"AtomicAccessor","field":"px"}}]})");
+  EXPECT_TRUE(iv.keys.empty()) << keysJson(iv.keys);
+  const std::int64_t t0 = 1'764'460'800'000'000'000LL;
+  for (int s = 0; s < 20 * 60; s += 10) q.tick("WI", 2.0, t0 + s * 1'000'000'000LL);
+  ASSERT_FALSE(q.out.empty());
+  for (const auto& sv : q.out) EXPECT_EQ(sv.bucketStartMs, 0);
+  shutdownAll(iv);
+}
+
+// A raw branch (a joined heartbeat, P1) merges with a keyed one without
+// conflict: the output carries the keyed branch's key.
+TEST(OutputKeysTest, RawBranchTakesTheKeyedBranchesKey) {
+  krn::registerBuiltinNodeTypes();
+  auto req = parse(R"({"streamKey":"S","field":"px","node":{"type":"Aggregate","inputs":[
+      {"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},
+      {"type":"Listener","streamKey":"HB","field":"beat"}]}})");
+  const auto keys = krn::tree::resolveOutputKeys(req);
+  ASSERT_EQ(keys.size(), 1u);
+  EXPECT_EQ(keys[0], OutputKey::eventTimeBucket(60000));
 }
 
 // Identical declarations are one key: the same period in two branches.
@@ -340,7 +402,7 @@ TEST(OutputKeysTest, InvalidDeclarationsAreRefused) {
   }
 }
 
-// Two different declarations of one non-event-time key are refused.
+// Branches carrying different non-event-time keys into one output are refused.
 TEST(OutputKeysTest, DifferingDeclarationsOfOneKeyAreRefused) {
   const std::string a = uniqueType("PxA");
   const std::string b = uniqueType("PxB");
@@ -353,13 +415,13 @@ TEST(OutputKeysTest, DifferingDeclarationsOfOneKeyAreRefused) {
       return std::vector<OutputKey>{price};
     });
   }
-  auto req = parse(R"({"streamKey":"S","field":"px","pipeline":[{"type":")" + a +
-                   R"("},{"type":")" + b + R"("}]})");
+  auto req = parse(R"({"streamKey":"S","field":"px","node":{"type":"Tee","outputs":[{"type":")" + a +
+                   R"("},{"type":")" + b + R"("}]}})");
   try {
     (void)krn::tree::resolveOutputKeys(req);
     ADD_FAILURE() << "two differing 'price' keys were accepted";
   } catch (const std::runtime_error& ex) {
-    EXPECT_NE(std::string(ex.what()).find("declared differently"), std::string::npos) << ex.what();
+    EXPECT_NE(std::string(ex.what()).find("carry different keys"), std::string::npos) << ex.what();
   }
 }
 
@@ -367,7 +429,7 @@ TEST(OutputKeysTest, DifferingDeclarationsOfOneKeyAreRefused) {
 TEST(OutputKeysTest, OverDeepRequestIsRefusedNotTruncated) {
   krn::registerBuiltinNodeTypes();
   std::string node = R"({"type":"TumblingWindow","periodMs":1000})";
-  for (int i = 0; i < 70; ++i) node = R"({"type":"Chain","stages":[)" + node + "]}";
+  for (int i = 0; i < 140; ++i) node = R"({"type":"Chain","stages":[)" + node + "]}";
   auto req = parse(R"({"streamKey":"S","field":"px","node":)" + node + "}");
   EXPECT_THROW(krn::tree::resolveOutputKeys(req), std::runtime_error);
 }
