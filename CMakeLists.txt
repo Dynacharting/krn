@@ -652,6 +652,14 @@ if (KRN_BUILD_TESTS AND TARGET krn_engine_server AND Python3_Interpreter_FOUND)
             "$<TARGET_FILE:krn_engine_server>")
   set_tests_properties(krn_engine_server_reference PROPERTIES TIMEOUT 120)
 
+  # ENC-1803: windows over the reference plugin's streams fire on the
+  # connectors' logical clock, identically across two server runs.
+  add_test(NAME krn_engine_server_window
+    COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/scripts/engine_server_window_test.py"
+            "$<TARGET_FILE:krn_engine_server>")
+  set_tests_properties(krn_engine_server_window PROPERTIES TIMEOUT 120)
+
   add_test(NAME krn_port_conflict_ws
     COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/scripts/port_conflict_test.py"
