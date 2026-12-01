@@ -833,8 +833,36 @@ private:
 // harmful direction: it injects the clock where something else already drives
 // the input. (Since ENC-1761 a timer is the exception in the other
 // direction: `true` leaves it dead, so a timer node answers `false` outright.)
+// Does `spec` hold an event-time timer that is not under a Listener? Such a
+// timer has no clock but the one its enclosing join hands down (ENC-1761).
+bool declaresUnclockedTimer(const rapidjson::Value& spec, int depth = 0) {
+  if (depth > kMaxShapeDepth) return false;   // cannot tell: the old answer
+  if (spec.IsArray()) {
+    for (const auto& v : spec.GetArray())
+      if (declaresUnclockedTimer(v, depth + 1)) return true;
+    return false;
+  }
+  if (!spec.IsObject()) return false;
+  if (spec.HasMember("type") && spec["type"].IsString()) {
+    const char* t = spec["type"].GetString();
+    if (std::strcmp(t, "Listener")   == 0) return false;
+    if (std::strcmp(t, "Interval")   == 0) return true;
+    if (std::strcmp(t, "BucketTime") == 0) return true;
+  }
+  for (auto m = spec.MemberBegin(); m != spec.MemberEnd(); ++m)
+    if (declaresUnclockedTimer(m->value, depth + 1)) return true;
+  return false;
+}
+
 bool declaredInputIsSelfClocked(const rapidjson::Value& spec, int depth = 0) {
   if (depth > kMaxShapeDepth) return true;
+  // ENC-1761 review finding: an input that holds a timer — even inside a
+  // nested join beside a Listener, `AGG(AGG(BucketTime, Listener), Listener)`
+  // — must be clocked, or the timer never fires (measured: 0 outputs). A
+  // nested join's own clock reaches only ITS clock targets, so clocking it
+  // never pushes the clock into the Listener sitting beside the timer.
+  // (A Listener-headed input answers false here and stays self-clocked.)
+  if (declaresUnclockedTimer(spec, depth)) return false;
   if (spec.IsArray()) {
     for (const auto& v : spec.GetArray())
       if (declaredInputIsSelfClocked(v, depth + 1)) return true;
