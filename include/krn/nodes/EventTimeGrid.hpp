@@ -23,7 +23,9 @@ namespace krn::eventtime {
 
 // floor(eventTimeNs / period), with floor (not truncating) division so a
 // pre-epoch instant falls in the bucket that contains it. `periodMs` must be
-// positive; the nodes refuse a non-positive period before they get here.
+// positive: TreeBuilder refuses a non-positive period (and caps it at an
+// hour), and a directly-constructed node with one never fires. A period past
+// ~9.2e12 ms would overflow `periodNs`; nothing builds one.
 inline std::int64_t bucketIndex(std::int64_t eventTimeNs,
                                 std::int64_t periodMs) noexcept {
   const std::int64_t periodNs = periodMs * 1'000'000;

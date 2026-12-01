@@ -47,7 +47,13 @@ namespace krn {
 // `samplesAtClock()` with its child's answer, and `bindAtClock` binds the
 // child's sample for EVERY value right there, keeping the latest as the open
 // bucket's pending pulse (`eventtime::BucketSampler`). That is one store read
-// per value rather than per period — the price of no look-ahead.
+// per value rather than per period — the price of no look-ahead. That holds
+// on the clock's thread; a timer fed by a push node in a pooled session is
+// clocked on the executor and samples whatever the store holds then.
+//
+// ONE TIMER PER BIND PATH. A child that is itself a timer, or a join that binds
+// one, would be re-bound on every value with only the latest bind kept, losing
+// its pulses; the constructor refuses it (`INode::bindAdvancesClock`).
 class Interval final : public INode {
 public:
   Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child);
@@ -57,6 +63,7 @@ public:
 
   bool samplesAtClock() const noexcept override { return childSamplesAtClock_; }
   std::function<void()> bindAtClock(const StreamValue& clock) override;
+  bool bindAdvancesClock() const noexcept override { return true; }
 
 private:
   const std::int64_t periodMs_;
