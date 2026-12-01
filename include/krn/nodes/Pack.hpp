@@ -79,6 +79,11 @@ public:
   // upstream Listener's weak_ptr to it.
   void addPort(std::shared_ptr<INode> port);
 
+  // ENC-1764: warmed up once every field has a latest value for every key it
+  // holds. A field's latest value may be arbitrarily old, so no span or count
+  // can plan it.
+  std::optional<bool> warmupSatisfied() const noexcept override;
+
 private:
   struct SymState {
     std::vector<std::optional<ArgValue>> latest;

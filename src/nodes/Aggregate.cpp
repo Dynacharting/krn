@@ -120,6 +120,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       batch.push_back(std::move(*sb.slots[i]));
     for (auto& s : sb.slots) s.reset();
     sb.filled = 0;
+    completedTuple_.store(true, std::memory_order_release);   // ENC-1764
 
     p = parent_;
   }

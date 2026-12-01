@@ -140,6 +140,14 @@ public:
   // so a before/after delta is well defined. Nothing in src/ reads it.
   static std::size_t pipelineEdgeValues() noexcept;
 
+  // ENC-1764: warmed up once it has completed one tuple. The barrier resets on
+  // every completion, so after one its phase depends only on values since,
+  // which replay reproduces; before one, a partial tuple may hold a value of
+  // any age.
+  std::optional<bool> warmupSatisfied() const noexcept override {
+    return completedTuple_.load(std::memory_order_acquire);
+  }
+
 private:
   struct SymBuf {
     // Exactly `arity_` slots, one per declared input. Never grows.
@@ -160,6 +168,7 @@ private:
 
   std::atomic<bool> stopping_{false};
   std::atomic<bool> warnedOnPipelineValue_{false};
+  std::atomic<bool> completedTuple_{false};   // ENC-1764
   static std::atomic<std::size_t> pipelineEdgeValues_;
   mutable std::mutex mx_;
   std::unordered_map<std::string, SymBuf> buf_;

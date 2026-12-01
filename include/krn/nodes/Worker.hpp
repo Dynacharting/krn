@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include "krn/nodes/INode.hpp"
@@ -48,6 +49,10 @@ public:
   // How many input values `fn_` can see per symbol — the Worker's history
   // depth for chart fill (ENC-1764, SPEC D-p).
   static constexpr std::size_t kMaxAccumulated = 1000;
+
+  // ENC-1764: warmed up once every symbol's accumulator is full — only then
+  // does `fn_` see the same window live would.
+  std::optional<bool> warmupSatisfied() const noexcept override;
 
 private:
   Fn fn_;
