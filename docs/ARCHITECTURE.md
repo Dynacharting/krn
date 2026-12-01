@@ -376,9 +376,38 @@ Server replies (the id field mirrors the input — `key` for int subs,
 `requestId` for string subs):
 ```json
 {"type": "subscribed", "key": 1}
+{"type": "subscribed", "key": 2, "keys": [{"name": "time", "dtype": "STREAM_KEY_DTYPE_INT64", "kind": "STREAM_KEY_KIND_ORDERED", "grid": {"int64Value": "60000000000"}, "eventTime": true, "encoding": {"form": "STREAM_KEY_ENCODING_FORM_FULL"}}]}
 {"type": "update",     "key": 1, "streamKey": "AAPL", "value": 187.34}
 {"type": "update",     "key": 2, "streamKey": "AAPL", "value": 187.34, "bucketStartMs": 1789879372000, "watermarkNs": 1789879372999000000}
 ```
+
+**`keys` on `subscribed` — the output's key dimensions (ENC-1763, chart-fill
+SPEC D-k).** Present only when the outputs carry keys. They are the keys the
+outputs **really carry, followed along the data path** (`krn/KeyFlow.hpp`):
+a node that buckets replaces the keys of what it receives with its own
+declaration (`engine::NodeTypeRegistry::declareOutputKeys`, a function of the
+node's JSON spec), so a 1-minute → 5-minute rollup reports the 5-minute key and
+a window followed by an `Interval` reports none; a node that neither buckets
+nor combines passes keys on; where branches merge into one output (`Tee`,
+`Switch`, `Pack`, `Aggregate`) they must agree. A keyed branch beside a
+keyless one (a raw `Listener`, a mid-chain `Listener`, an unbucketed field)
+yields outputs only some of which carry the key, because every merge stamps
+the arriving value's bucket; such an output reports no keys (it still builds
+and runs live, and is unfillable) — join a heartbeat upstream of the window to
+keep the key. Combinators register how keys pass through
+them (`declareKeyFlow`); a plugin's simple bucketing node needs only its
+declaration. The array is treaty's
+`[]dataplane.v1.StreamKey` in protojson's JSON mapping (enum names, camelCase,
+int64 as a decimal string), so the agent copies it into `StreamSchema.keys` as
+is. Merging branches with different keys — above all two different event-time
+keys — or a key that breaks treaty's per-key rules refuses the request at build
+(`{"type":"error","where":"build"}`, naming both branches and their grids)
+before any node is built.
+`TumblingWindow` and `BucketTime` declare `time`: ORDERED INT64 nanoseconds of
+event time, `eventTime: true`, grid = the period in ns, FULL encoding.
+`Interval` stamps no bucket and declares none. On `update` frames that key's
+value is `bucketStartMs × 1 000 000`, exact because every such grid is whole
+milliseconds.
 
 **`bucketStartMs` — the bar this value belongs to (ENC-1280).** Present only
 when the subscription's pipeline is bucketed by `TumblingWindow` or

@@ -1,0 +1,89 @@
+#pragma once
+// ENC-1763 — how output keys flow through a request tree. Chart-fill SPEC
+// specs/2026-12-01-chart-fill/SPEC.md D-k; the rule below was ruled for this
+// ticket (data-flow rule, option A) and is recorded on ENC-1763.
+//
+// THE RULE: the keys reported for a subscription are the keys its outputs
+// really carry, followed along the data path.
+//   * A node that BUCKETS replaces the keys of what it receives with its own
+//     declared keys (`NodeTypeRegistry::declareOutputKeys`). So a rollup —
+//     1-minute buckets re-bucketed into 5-minute ones — carries the 5-minute
+//     key, and a window followed by a sampler carries the sampler's key
+//     (`BucketTime`'s grid; none for `Interval`, which stamps no bucket).
+//   * A node that neither buckets nor combines passes its input's keys on.
+//   * Where branches MERGE into one output (`Tee`, `Switch`, `Pack`,
+//     `Aggregate`), the branches must agree. Branches carrying different keys
+//     are refused at build — above all two different event-time keys, since an
+//     output has at most one (SPEC D-k, D-l) — and the error names both
+//     branches and their grids. A keyed branch beside a KEYLESS one (a raw
+//     source) gives outputs that only sometimes carry the key, because every
+//     merge stamps its output with the arriving value's bucket; that output
+//     is reported with no keys (not refused: it works live, and is unfillable).
+//     Join a heartbeat UPSTREAM of the window, not beside it, to keep the key.
+//   * A `Listener` is a source: whatever is upstream of it, its own raw ticks
+//     reach the output unstamped, so it carries no keys.
+//
+// KNOWN LIMIT. A fan-in input that clocks itself (contains a `Listener`) is
+// not fed the fan-in's clock, so a branch inside it that hangs off nothing
+// never runs; the flow does not model a branch that never runs, and would
+// report that branch's key.
+//
+// OPEN-CLOSED. A plugin's simple bucketing node needs only its key
+// declaration. A COMBINATOR (a node type with sub-nodes) registers how keys
+// pass through it with `NodeTypeRegistry::declareKeyFlow`, using this context
+// to flow its sub-nodes and merge its branches. A type with neither passes
+// keys through and its sub-nodes, if any, are not visited.
+
+#include <cstddef>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <rapidjson/document.h>
+
+#include "krn/OutputKey.hpp"
+
+namespace krn {
+
+// The keys values carry at one point of the tree, and the path of the node
+// that declared them (empty when there are none), for error messages.
+struct KeyFlowState {
+  std::vector<OutputKey> keys;
+  std::string            declaredAt;
+};
+
+class KeyFlowContext {
+public:
+  // Flows `in` through the node `spec` found at `path` and returns what leaves
+  // it. Throws std::runtime_error on an invalid key, a merge conflict, or a
+  // request nested deeper than the bound.
+  KeyFlowState flow(const rapidjson::Value& spec, const KeyFlowState& in,
+                    const std::string& path);
+
+  // The keys `spec`'s own type declares, validated, as a state declared at
+  // `path`. For a combinator that also buckets (`BucketTime`).
+  KeyFlowState declared(const rapidjson::Value& spec, const std::string& path);
+
+  // Merges branches that feed one output: (branch path, its state). Empty
+  // branches defer to the rest; differing non-empty ones are refused.
+  KeyFlowState merge(const std::vector<std::pair<std::string, KeyFlowState>>& branches);
+
+  // Let / Ref. `enterScope` makes `bindings` (a JSON object) visible to the
+  // sub-flows that follow, each binding fed `in`; `leaveScope` pops it. A Ref
+  // resolves to what its binding emits, evaluated in the binding's own scope.
+  void enterScope(const rapidjson::Value& bindings, const KeyFlowState& in,
+                  const std::string& path);
+  void leaveScope();
+  KeyFlowState ref(const std::string& name, const std::string& path);
+
+private:
+  struct Scope {
+    const rapidjson::Value* bindings;
+    KeyFlowState            in;
+    std::string             path;
+  };
+  std::vector<Scope> scopes_;
+  int                depth_ { 0 };
+};
+
+} // namespace krn

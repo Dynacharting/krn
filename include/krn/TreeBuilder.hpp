@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "krn/OutputKey.hpp"
 #include "krn/Span.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/nodes/EmitPolicy.hpp"
@@ -96,7 +97,19 @@ namespace tree {
   struct BuiltChain {
     std::shared_ptr<INode> head;
     std::vector<std::shared_ptr<INode>> keepAlive;
+    // ENC-1763 / chart-fill SPEC D-k: the output keys the tree's bucketing
+    // nodes declare, resolved by `resolveOutputKeys`. Empty for a tree that
+    // buckets nothing. The session reports them in its `subscribed` ack.
+    std::vector<OutputKey> keys;
   };
+
+  // ENC-1763 — the resolved output keys of a subscribe request: every key a
+  // node in `node` / `pipeline` / `stages` declares
+  // (`engine::NodeTypeRegistry::declareOutputKeys`), each validated, identical
+  // declarations merged, in first-declared order. Throws std::runtime_error on
+  // an invalid key, on two differing declarations of one key, and on two
+  // event-time keys. Builds nothing; `buildForRequest` calls it first.
+  std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request);
 
   // Convenience alias for Worker functions
   using Fn = std::function<ArgType(Span<const ArgType>)>;

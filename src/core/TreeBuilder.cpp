@@ -1300,6 +1300,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       "Record (Pack) producer, but this request declares no 'Pack' node "
       "(SPEC specs/2026-11-30-manifest-view-plan D13)");
 
+  // ENC-1763 / chart-fill SPEC D-k — the output keys the tree's bucketing
+  // nodes declare, resolved and validated. STRUCTURAL like the checks around
+  // it: a tree with two event-time keys is refused before any node is built.
+  std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq);
+
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
   // ENC-1336 / SPEC §5 Q7, D5 as amended — A FAN-IN IS NOT A PIPELINE STAGE
@@ -1501,6 +1506,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   BuiltChain out;
   out.head      = head;
   out.keepAlive = std::move(keepAlive);
+  out.keys      = std::move(outputKeys);
   return out;
 }
 
@@ -1624,6 +1630,150 @@ void registerBuiltinNodeTypes() {
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
                                               downstream);
     });
+
+  // ENC-1763 / chart-fill SPEC D-k — the nodes that BUCKET declare their key.
+  // `BucketTime` and `TumblingWindow` stamp every output with the start of its
+  // event-time bucket (`bucketStartMs`), so each declares the one event-time key
+  // `time` with its period as the grid. `Interval` stamps no bucket and declares
+  // none. The period is read exactly as the builders read it; a missing or
+  // out-of-range one declares nothing here and the builder refuses it.
+  {
+    const krn::engine::NodeOutputKeysFn eventTimeBucketKey =
+      [](const rapidjson::Value& v) -> std::vector<OutputKey> {
+        const int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        if (ms <= 0 || ms > 3600000) return {};
+        return {OutputKey::eventTimeBucket(ms)};
+      };
+    NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
+    NodeTypeRegistry::declareOutputKeys("TumblingWindow", eventTimeBucketKey);
+  }
+
+  // ENC-1763 — how keys flow through the engine's COMBINATORS (the rule is in
+  // krn/KeyFlow.hpp). Each mirrors where its builder sends values; the leaf
+  // types (`Worker`, `Expr`, `Field`, `Filter`, `VectorReducer`,
+  // `AtomicAccessor`) need nothing, because a node that neither buckets nor
+  // combines passes its input's keys on, and `TumblingWindow` needs only its
+  // declaration above.
+  {
+    using krn::KeyFlowContext;
+    using krn::KeyFlowState;
+    using Branches = std::vector<std::pair<std::string, KeyFlowState>>;
+
+    // A Listener is a SOURCE: it emits the Dispatcher's raw, unstamped values.
+    // Mid-chain it also forwards what reaches it, so its output mixes keyed
+    // and keyless values — which, as at any merge, carries no keys.
+    NodeTypeRegistry::declareKeyFlow("Listener",
+      [](const rapidjson::Value&, const KeyFlowState&, KeyFlowContext&,
+         const std::string&) { return KeyFlowState{}; });
+
+    // The timers' upstream only moves their clock; the child receives the
+    // PULSES. A BucketTime pulse carries its bucket, an Interval pulse none.
+    NodeTypeRegistry::declareKeyFlow("BucketTime",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowState pulse = ctx.declared(v, path);
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? pulse : ctx.flow(c->value, pulse, path + ".child");
+      });
+    NodeTypeRegistry::declareKeyFlow("Interval",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? KeyFlowState{}
+                                  : ctx.flow(c->value, KeyFlowState{}, path + ".child");
+      });
+
+    // Chain: stages[0] receives the input, each later stage the one before.
+    NodeTypeRegistry::declareKeyFlow("Chain",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        KeyFlowState st = in;
+        auto s = v.FindMember("stages");
+        if (s == v.MemberEnd() || !s->value.IsArray()) return st;
+        const auto arr = s->value.GetArray();
+        for (rapidjson::SizeType i = 0; i < arr.Size(); ++i)
+          st = ctx.flow(arr[i], st, path + ".stages[" + std::to_string(i) + "]");
+        return st;
+      });
+
+    // Branches that all receive the input and all feed one output.
+    auto arrayBranches = [](const char* member) {
+      return [member](const rapidjson::Value& v, const KeyFlowState& in,
+                      KeyFlowContext& ctx, const std::string& path) {
+        Branches b;
+        auto m = v.FindMember(member);
+        if (m != v.MemberEnd() && m->value.IsArray()) {
+          const auto arr = m->value.GetArray();
+          for (rapidjson::SizeType i = 0; i < arr.Size(); ++i) {
+            const std::string p = path + "." + member + "[" + std::to_string(i) + "]";
+            b.emplace_back(p, ctx.flow(arr[i], in, p));
+          }
+        }
+        if (std::strcmp(member, "cases") == 0) {   // Switch's fallback branch
+          auto d = v.FindMember("default");
+          if (d != v.MemberEnd())
+            b.emplace_back(path + ".default", ctx.flow(d->value, in, path + ".default"));
+        }
+        return ctx.merge(b);
+      };
+    };
+    NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs"));
+    NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases"));
+    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs"));
+
+    NodeTypeRegistry::declareKeyFlow("Pack",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        Branches b;
+        auto f = v.FindMember("fields");
+        if (f != v.MemberEnd() && f->value.IsObject())
+          for (auto it = f->value.MemberBegin(); it != f->value.MemberEnd(); ++it) {
+            const std::string p = path + ".fields." + it->name.GetString();
+            b.emplace_back(p, ctx.flow(it->value, in, p));
+          }
+        return ctx.merge(b);
+      });
+
+    // GroupSplit routes each value into a per-group child built from one
+    // JSON, so the child's flow is every group's flow (and is reported at
+    // subscribe, though the child is built lazily).
+    const krn::engine::NodeKeyFlowFn splitFlow =
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto c = v.FindMember("child");
+        return c == v.MemberEnd() ? in : ctx.flow(c->value, in, path + ".child");
+      };
+    NodeTypeRegistry::declareKeyFlow("GroupSplit", splitFlow);
+    NodeTypeRegistry::declareKeyFlow("SymbolSplit", splitFlow);
+
+    // Let: the body receives the input; each binding, built only when a Ref
+    // names it, is fed the same input in the Let's enclosing scope.
+    NodeTypeRegistry::declareKeyFlow("Let",
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto bnd  = v.FindMember("bindings");
+        auto body = v.FindMember("body");
+        if (bnd == v.MemberEnd() || body == v.MemberEnd()) return in;
+        ctx.enterScope(bnd->value, in, path);
+        KeyFlowState out;
+        try {
+          out = ctx.flow(body->value, in, path + ".body");
+        } catch (...) {
+          ctx.leaveScope();
+          throw;
+        }
+        ctx.leaveScope();
+        return out;
+      });
+    NodeTypeRegistry::declareKeyFlow("Ref",
+      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+         const std::string& path) {
+        auto n = v.FindMember("name");
+        return (n == v.MemberEnd() || !n->value.IsString())
+                 ? KeyFlowState{}
+                 : ctx.ref(n->value.GetString(), path);
+      });
+  }
 
   // VectorReducer consumes one StreamValue{vector<double>} per upstream
   // emit (typically from TumblingWindow), applies `fn` from the shared
