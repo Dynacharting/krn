@@ -182,3 +182,52 @@ TEST(AsOfEventTime, ALateButNewerFieldIsWhatTheFillShowsToo) {
   expectLiveEqualsFill(l, f);
 }
 
+// A key no clock declared a lookback on keeps the single latest-ARRIVAL slot,
+// exactly as before ENC-1841, and reports no versions.
+TEST(AsOfEventTime, AnUndeclaredKeyKeepsItsLatestArrivalSlot) {
+  AtomicStore store;
+  store.setAt("BTC", "vol", 1.0, 30 * kMsNs);
+  store.setAt("BTC", "vol", 99.0, 10 * kMsNs);    // older, arrives later
+  EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 99.0);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 20 * kMsNs)), 99.0);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 1u);
+}
+
+// A declared key answers as of a time, keeps arrival order among equal times
+// (the fill's tie-break), says "no value yet" before its first version, and
+// retains only the lookback span plus the newest version older than it.
+TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
+  AtomicStore store;
+  store.declareLookback("BTC", "vol", 10 * kMsNs);
+  store.setAt("BTC", "vol", 1.0, 100 * kMsNs);
+  store.setAt("BTC", "vol", 3.0, 300 * kMsNs);
+  store.setAt("BTC", "vol", 2.0, 200 * kMsNs);    // late
+  store.setAt("BTC", "vol", 2.5, 200 * kMsNs);    // same time, arrives later
+  bool known = false;
+  EXPECT_FALSE(store.getAsOf("BTC", "vol", 50 * kMsNs, &known).has_value());
+  EXPECT_TRUE(known) << "the key exists; it just had no value yet";
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 250 * kMsNs)), 2.5);
+  EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 3.0)
+      << "the latest by event time, not by arrival";
+
+  // Far ahead: everything older than 1000ms - 10ms goes but the newest base.
+  store.setAt("BTC", "vol", 4.0, 1000 * kMsNs);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 2u);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 995 * kMsNs)), 3.0);
+
+  // An untimed write collapses the key to one version: today's behaviour.
+  store.set("BTC", "vol", 8.0);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 1u);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 1 * kMsNs)), 8.0);
+}
+
+// BucketTime declares its lateness span to its pull child, through a clock
+// hop, with no builder plumbing.
+TEST(AsOfEventTime, BucketTimeDeclaresItsLookbackToItsPullChild) {
+  AtomicStore store;
+  auto acc = std::make_shared<AtomicAccessor>("BTC", "vol", &store, nullptr);
+  BucketTime bt(std::chrono::milliseconds(60'000), acc, false,
+                std::chrono::milliseconds(5'000));
+  EXPECT_EQ(store.lookbackNs("BTC", "vol"), 5'000 * kMsNs);
+  EXPECT_EQ(store.lookbackNs("BTC", "px"), -1) << "nobody declared px";
+}
