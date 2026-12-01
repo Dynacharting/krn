@@ -86,10 +86,9 @@ private:
   struct SymState {
     std::vector<std::optional<ArgValue>> latest;
     std::size_t filled = 0;
-    // OnBucketClose only (ENC-1720): each field's latest `bucketStartMs`, and
-    // the bucket of the last record emitted for this key.
+    // OnBucketClose only (ENC-1720): each field's latest `bucketStartMs`.
+    // There is deliberately no "last emitted bucket" (ENC-1762, D-g).
     std::vector<std::int64_t> stamp;
-    std::optional<std::int64_t> lastEmittedBucket;
   };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
