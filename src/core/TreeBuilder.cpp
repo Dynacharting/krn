@@ -701,9 +701,18 @@ public:
     // answer cannot go stale.
     for (const auto& w : clockTargets_) {
       if (auto t = w.lock()) {
-        if (t->samplesAtClock()) { anyTargetSamplesAtClock_ = true; break; }
+        if (t->samplesAtClock()) {
+          anyTargetSamplesAtClock_ = true;
+          // ENC-1761: a bound target that is itself a timer makes this hop
+          // advance a clock on bind — an enclosing timer must refuse it.
+          if (t->bindAdvancesClock()) anyBoundTargetAdvancesClock_ = true;
+        }
       }
     }
+  }
+
+  bool bindAdvancesClock() const noexcept override {
+    return anyBoundTargetAdvancesClock_;
   }
 
   void onValue(const krn::StreamValue& sv) override {
@@ -777,6 +786,7 @@ private:
   std::vector<std::shared_ptr<krn::INode>>       roots_;         // lifecycle only
   const std::vector<std::weak_ptr<krn::INode>>   clockTargets_;  // the clock's fan-out
   bool                                           anyTargetSamplesAtClock_{false};
+  bool                                           anyBoundTargetAdvancesClock_{false};
   std::atomic<bool>                              stopping_{false};
 };
 
@@ -1401,7 +1411,15 @@ void registerBuiltinNodeTypes() {
 
       // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
       // values carry the event time that moves this Interval's clock.
-      return std::make_shared<Interval>(std::chrono::milliseconds(ms), child);
+      // The constructor refuses a timer on its bind path (ENC-1761). The child
+      // is already built — and may hold Listeners subscribed to the
+      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      try {
+        return std::make_shared<Interval>(std::chrono::milliseconds(ms), child);
+      } catch (...) {
+        if (child && child != downstream) child->shutdown();
+        throw;
+      }
     });
 
   // BucketTime pulses once per period bucket of EVENT time that had data
@@ -1422,7 +1440,15 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("child"))
         child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child);
+      // The constructor refuses a timer on its bind path (ENC-1761). The child
+      // is already built — and may hold Listeners subscribed to the
+      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      try {
+        return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child);
+      } catch (...) {
+        if (child && child != downstream) child->shutdown();
+        throw;
+      }
     });
 
   // TumblingWindow taps an upstream scalar stream, buffers per (streamKey)

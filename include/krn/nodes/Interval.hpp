@@ -57,6 +57,7 @@ public:
 
   bool samplesAtClock() const noexcept override { return childSamplesAtClock_; }
   std::function<void()> bindAtClock(const StreamValue& clock) override;
+  bool bindAdvancesClock() const noexcept override { return true; }
 
 private:
   const std::int64_t periodMs_;

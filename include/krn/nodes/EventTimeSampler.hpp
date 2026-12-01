@@ -51,8 +51,9 @@ public:
                                 bool childSamplesAtClock,
                                 std::int64_t eventTimeNs,
                                 std::string& bindError) {
-    if (!child || eventTimeNs == 0) return {};
+    if (!child || eventTimeNs == 0 || periodMs_ <= 0) return {};
     std::lock_guard<std::mutex> lk(mx_);
+    if (stopped_) return {};   // nothing binds or fires after reset()
     std::int64_t firstClosed = 0;
     std::function<void()> closed;
     if (clock_.advance(eventTimeNs, periodMs_, firstClosed) > 0) {
@@ -81,9 +82,12 @@ public:
     return closed;
   }
 
-  // Drop the open bucket's sample: a quiet final bucket never fires.
+  // Shut down: drop the open bucket's sample (a quiet final bucket never
+  // fires) and refuse every later clock, including one already past its
+  // owner's stopping check.
   void reset() noexcept {
     std::lock_guard<std::mutex> lk(mx_);
+    stopped_ = true;
     pending_ = nullptr;
   }
 
@@ -94,6 +98,7 @@ private:
   BucketClock clock_;
   std::function<void()> pending_;   // the open bucket's latest sample
   std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
+  bool stopped_{false};
 };
 
 } // namespace krn::eventtime

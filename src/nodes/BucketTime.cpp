@@ -2,6 +2,8 @@
 #include "krn/nodes/EventTimeSampler.hpp"
 #include "krn/util/Logger.hpp"
 
+#include <stdexcept>
+
 namespace krn {
 
 BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child)
@@ -10,6 +12,13 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
     childSamplesAtClock_(child_ && child_->samplesAtClock()),
     sampler_(periodMs_, /*stampBucket=*/true)
 {
+  // A timer (or a clock hop binding one) on the bind path would be re-bound
+  // on every value with only the latest bind kept: its pulses would be lost
+  // and the tree would emit nothing. Refuse it at build time instead.
+  if (childSamplesAtClock_ && child_->bindAdvancesClock())
+    throw std::invalid_argument("BucketTime: its child is sampled at the clock but is "
+      "itself an event-time timer (Interval/BucketTime, directly or through a "
+      "join's input) — nest one timer only; bucket once");
 }
 
 // Same driver as `Interval::bindAtClock`; the one difference is the bucket
