@@ -289,7 +289,9 @@ void Dispatcher::ingest(const std::string& symbol,
       }
     }
     if (!raw.empty()) {
-      _store->setBatch(symbol, raw);
+      // ENC-1841: timed, so a key a bucketing clock declared keeps each
+      // value at its own event time (an undeclared key is unaffected).
+      _store->setBatchAt(symbol, raw, eventTimeNs);
     }
   }
 
