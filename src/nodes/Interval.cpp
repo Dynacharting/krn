@@ -1,5 +1,5 @@
 #include "krn/nodes/Interval.hpp"
-#include "EventTimePulse.hpp"
+#include "krn/nodes/EventTimeSampler.hpp"
 #include "krn/util/Logger.hpp"
 
 namespace krn {
@@ -7,7 +7,8 @@ namespace krn {
 Interval::Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child)
   : periodMs_(period.count()),
     child_(std::move(child)),
-    childSamplesAtClock_(child_ && child_->samplesAtClock())
+    childSamplesAtClock_(child_ && child_->samplesAtClock()),
+    sampler_(periodMs_, /*stampBucket=*/false)
 {
 }
 
@@ -28,22 +29,15 @@ std::function<void()> Interval::bindAtClock(const StreamValue& clock) {
         {{"symbol", clock.symbol}});
     return {};
   }
-  std::int64_t first = 0, count = 0;
-  {
-    std::lock_guard<std::mutex> lk(mx_);
-    count = clock_.advance(clock.eventTimeNs, periodMs_, first);
-  }
   // Called inline on the ingress thread by a Listener / CompositeRoot, which
-  // has no handler of its own: a child's bind must not throw into onTick.
-  try {
-    return eventtime::bindPulses(child_, childSamplesAtClock_, first, count,
-                                 periodMs_, /*stampBucket=*/false,
-                                 clock.eventTimeNs);
-  } catch (const std::exception& ex) {
+  // has no handler of its own: the sampler never lets a child's bind throw
+  // into onTick.
+  std::string err;
+  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, err);
+  if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
-      "Interval::bindAtClock: child exception", {{"err", ex.what()}});
-    return {};
-  }
+      "Interval::bindAtClock: child exception", {{"err", err}});
+  return closed;
 }
 
 void Interval::onValue(const StreamValue& sv) {
@@ -57,6 +51,7 @@ void Interval::onValue(const StreamValue& sv) {
 
 void Interval::shutdown() noexcept {
   stopping_.store(true, std::memory_order_release);
+  sampler_.reset();
 }
 
 } // namespace krn

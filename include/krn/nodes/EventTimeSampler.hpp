@@ -1,5 +1,5 @@
 #pragma once
-// Private to src/nodes: the shared body of the two event-time pulse sources,
+// The shared body of the two event-time pulse sources,
 // `Interval` and `BucketTime` (ENC-1761). One copy, so the two cannot drift on
 // when a bucket fires, what its pulse samples, or how it reaches the child.
 

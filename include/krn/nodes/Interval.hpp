@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include "krn/nodes/EventTimeGrid.hpp"
+#include "krn/nodes/EventTimeSampler.hpp"
 #include "krn/nodes/INode.hpp"
 
 namespace krn {
@@ -16,13 +17,15 @@ namespace krn {
 //
 // It reads no clock and owns no thread. Its upstream — the head `Listener`, or
 // a fan-in's clock — is what moves time forward: every value that arrives
-// carries the data's own `eventTimeNs`, and each epoch-aligned multiple of
-// `period` that the data's time reaches fires one pulse into `child`. A gap in
-// the data that spans k boundaries fires k pulses when the next value proves
-// the time has passed — the pulses the wall clock would have fired over the
-// gap, now fired by the data. Nothing fires before the first timed value, and
-// nothing fires during a quiet stretch: closing quiet time is a data question
-// (join a time-message or heartbeat source), not a timer's (D-f, P1).
+// carries the data's own `eventTimeNs`, which places it in an epoch-aligned
+// `period` bucket. ONE PULSE PER BUCKET THAT HAD DATA, sampled as of that
+// bucket's last value and delivered when a later value proves the bucket is
+// over (Nick's ruling, 2026-12-01). So a bar never shows a value from after its
+// own bucket, and a gap of k boundaries fires one pulse, not k: the empty
+// buckets fire nothing, exactly as `TumblingWindow` emits nothing for them.
+// Flat bars across a quiet stretch, and closing a quiet final bucket, are a
+// data question (join a time-message or heartbeat source), not a timer's
+// (D-f, P1). Nothing fires before the second bucket's first value.
 //
 // THE GRID IS EPOCH-ALIGNED, not "period after the first value". A grid
 // anchored on the first value would move with wherever a replay began, so a
@@ -32,18 +35,19 @@ namespace krn {
 // carries the identity of the bucket it closed, and an `Interval` pulse does
 // not (`bucketStartMs` 0, as before).
 //
-// Every pulse carries the event time of the value that fired it (ENC-1760's
-// rule for a step triggered by an input). A value with no event time (0)
-// carries no time and moves nothing; a value older than the clock does not
-// move it backwards.
+// Every pulse carries the latest event time of the bucket it reports (the
+// data it sampled; ENC-1760's rule). A value with no event time (0) is
+// dropped with one warning; a value older than the clock joins the open bucket
+// and does not move the clock backwards.
 //
 // SAMPLING AT THE CLOCK (ENC-1335). The canonical child is an
 // `AtomicAccessor`, which reads the store; it must read it on the clock's
-// thread, where the store is coherent with the value that fired the pulse. So
-// this node is a clock hop like `TreeBuilder`'s `CompositeRoot`: it answers
-// `samplesAtClock()` with its child's answer, and `bindAtClock` advances the
-// clock and binds the child's sample for each pulse right there. The only work
-// it adds on the clock's thread is the boundary arithmetic.
+// thread, where the store is coherent with the value being sampled. So this
+// node is a clock hop like `TreeBuilder`'s `CompositeRoot`: it answers
+// `samplesAtClock()` with its child's answer, and `bindAtClock` binds the
+// child's sample for EVERY value right there, keeping the latest as the open
+// bucket's pending pulse (`eventtime::BucketSampler`). That is one store read
+// per value rather than per period — the price of no look-ahead.
 class Interval final : public INode {
 public:
   Interval(std::chrono::milliseconds period, std::shared_ptr<INode> child);
@@ -61,8 +65,7 @@ private:
 
   std::atomic<bool> stopping_{false};
   std::atomic<bool> warnedUntimed_{false};
-  std::mutex mx_;                    // guards clock_
-  eventtime::BucketClock clock_;
+  eventtime::BucketSampler sampler_;   // the clock and the open bucket's sample
 };
 
 } // namespace krn
