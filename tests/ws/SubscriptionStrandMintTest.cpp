@@ -333,7 +333,8 @@ TEST(SubscriptionStrandMint, AReSubscribeGetsAFreshSessionMintedStrand) {
 //    whole DAG compute would run on the WebSocket read thread.
 //
 //    This is asserted on the helper rather than end to end BECAUSE IT CANNOT BE
-//    ASSERTED END TO END: `buildForRequest` throws "missing dispatcher/pool"
+//    ASSERTED END TO END: the session throws "missing dispatcher/pool" (since
+//    ENC-1761 in `ClientSession::handleSubscribe`, before `buildForRequest`)
 //    before building anything, so a pool-less subscription is rejected with or
 //    without the guard and the two are indistinguishable from the wire. Test 4
 //    pins that rejection so this limitation is recorded in the suite and not
@@ -421,8 +422,8 @@ TEST(SubscriptionStrandMint, APoollessExecutorRejectsTheSubscriptionAndBuildsNoD
   EXPECT_STREQ(d["where"].GetString(), "build");
   // The MESSAGE matters, not just that something rejected it: this test's job
   // is to pin WHY test 3 has to live at the mint, and that reason is
-  // `buildForRequest`'s pool check (TreeBuilder.cpp) firing before anything is
-  // constructed. Any other build rejection would leave the claim unproven.
+  // the session's pool check (ClientSession.cpp; `buildForRequest`'s until
+  // ENC-1761) firing before anything is constructed. Any other build rejection would leave the claim unproven.
   ASSERT_TRUE(d.HasMember("message") && d["message"].IsString());
   EXPECT_NE(std::string(d["message"].GetString()).find("missing dispatcher/pool"),
             std::string::npos)

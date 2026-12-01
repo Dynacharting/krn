@@ -97,8 +97,8 @@ public:
   // Same nodes, same order, same arithmetic: bit-identical to OFF under ONE
   // ingress thread (join-correctness D3's own precondition, its §5 Q8). The
   // cost is that ingress blocks for the DAG's compute, so this is for replay
-  // and benchmarks, not a live feed. Timer nodes (Interval, BucketTime,
-  // TumblingWindow) still post from their own threads, as they do when OFF.
+  // and benchmarks, not a live feed. The window nodes (Interval, BucketTime,
+  // TumblingWindow) own no thread since ENC-1761, so they run inline too.
   bool inlineDagDrive = false;
 
   // ENC-1627 — STORE-WRITE ELISION (B2 step 5, SPEC

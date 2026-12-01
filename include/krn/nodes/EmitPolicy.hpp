@@ -39,17 +39,21 @@ namespace krn {
 // into each one. So:
 //   * Feed every field from ONE shared window (a `Let`-bound TumblingWindow
 //     behind `Ref`s, as in the OHLC example). Each window divides ticks by its
-//     own timer, so a Pack whose fields each own a TumblingWindow can get the
+//     own clock, so a Pack whose fields each own a TumblingWindow can get the
 //     same stamp on two different tick sets — a tick near a boundary lands in
 //     bucket N for one field and N+1 for another — and emit a torn record
-//     (measured on ENC-1720's review: 71 of 201 at a 20 ms period).
+//     (measured on ENC-1720's review: 71 of 201 at a 20 ms period, when the
+//     clock was the wall clock; since ENC-1761 it is each window's own view of
+//     event time, which still differs when the windows see different values).
 //   * Fields from windows of different periods rarely share a stamp; such a
 //     Pack emits almost nothing. A field with no stamp at all (0) never
 //     completes a bucket; that case is logged once per Pack.
-//   * Timer output is posted to the pool, not the request strand. If bucket
-//     N+1's flush overtakes N's (very short periods on a loaded pool), N+1 is
-//     emitted and N's late fields are then dropped as stale: never torn, but
-//     that bucket is missing.
+//   * Until ENC-1761, window output was posted to the pool from a timer
+//     thread, so bucket N+1's flush could overtake N's. Windows now close
+//     inline, on the thread delivering the closing value (the request strand),
+//     so a window's buckets reach the Pack in order. If N+1 still arrives
+//     first (two windows fed out of order), N's late fields are dropped as
+//     stale: never torn, but that bucket is missing.
 enum class EmitPolicy {
   OnUpdate,
   OnBucketClose,

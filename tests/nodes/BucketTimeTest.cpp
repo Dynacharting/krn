@@ -1,316 +1,139 @@
-// Tests for krn::BucketTime — wall-clock-aligned periodic tick source.
+// Tests for krn::BucketTime on EVENT time (ENC-1761, chart-fill SPEC D-f:
+// "Time buckets use the event timestamp").
 //
-// The alignment guarantee is the load-bearing property: every consumer
-// of a BucketTime(60000) ticks at the same wall-clock minute boundary,
-// so a "1m bar" means the same window across the whole data plane.
-// These tests use shorter periods (10–100 ms) to keep runtime tight
-// while still exercising the alignment math.
+// No test reads a clock or sleeps; every expectation is exact. The shared
+// clock rules (first value starts the clock, k pulses for k boundaries,
+// untimed / older values move nothing) are pinned in IntervalTest — this file
+// pins what BucketTime adds: each pulse names the bucket it closed, and the
+// child is sampled at the clock.
 
 #include "krn/nodes/BucketTime.hpp"
-#include "krn/rt/ThreadPool.hpp"
+#include "krn/nodes/AtomicAccessor.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/AtomicStore.hpp"
+#include "krn/StreamValue.hpp"
 #include <gtest/gtest.h>
-#include <algorithm>
-#include <atomic>
-#include <cstdint>
-#include <mutex>
 #include <chrono>
+#include <cstdint>
 #include <memory>
-#include <thread>
+#include <mutex>
+#include <variant>
 #include <vector>
 
 using namespace krn;
-using namespace std::chrono;
 using namespace std::chrono_literals;
 
 namespace {
 
-// Captures (count, timestamps) per onValue. Timestamps let us verify
-// alignment to wall-clock period boundaries.
-class TimestampingStub : public INode {
+constexpr std::int64_t kMsNs = 1'000'000;
+constexpr std::int64_t kT0Ms = 1789862400000LL;   // minute-aligned
+std::int64_t ns(std::int64_t ms) { return ms * kMsNs; }
+
+class Recorder : public INode {
 public:
-    std::atomic<int> count{0};
-    std::vector<system_clock::time_point> ticks;
-    std::mutex mx;
-    void onValue(const StreamValue&) override {
-        std::lock_guard<std::mutex> lk(mx);
-        ++count;
-        ticks.push_back(system_clock::now());
-    }
-    void shutdown() noexcept override {}
+  void onValue(const StreamValue& sv) override {
+    std::lock_guard<std::mutex> lk(mx);
+    got.push_back(sv);
+  }
+  void shutdown() noexcept override {}
+  std::vector<StreamValue> got;
+  std::mutex mx;
 };
+
+StreamValue at(std::int64_t ms) { return StreamValue{"AAPL", 1.0, 0, ns(ms)}; }
 
 } // namespace
 
-TEST(BucketTimeTest, EmitsAtLeastOnceWithinTwoPeriods) {
-    rt::ThreadPool pool(1);
-    auto stub = std::make_shared<TimestampingStub>();
-    auto bt = std::make_shared<BucketTime>(20ms, stub, &pool);
-    bt->start();
-    std::this_thread::sleep_for(50ms);
-    int cnt = stub->count.load();
-    EXPECT_GE(cnt, 1) << "Expected at least 1 tick within 2 periods, got " << cnt;
-    bt->shutdown();
-    pool.shutdown();
+TEST(BucketTimeTest, EachPulseNamesTheBucketItClosed) {
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(60000ms, rec);
+  // Data from 00:00:30 to 00:05:30, one value every 10 s.
+  for (std::int64_t t = 30000; t <= 330000; t += 10000) bt.onValue(at(kT0Ms + t));
+  ASSERT_EQ(rec->got.size(), 5u);
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(rec->got[i].bucketStartMs, kT0Ms + 60000 * static_cast<std::int64_t>(i));
+    // dated by the first value past the boundary — the boundary itself here
+    EXPECT_EQ(rec->got[i].eventTimeNs, ns(kT0Ms + 60000 * static_cast<std::int64_t>(i + 1)));
+  }
 }
 
-// ENC-1340: this test used to flake red under CPU contention, and the reason
-// was a race in the TEST, not in BucketTime.
-//
-// The timer thread does not call the child directly — it POSTS to the
-// ThreadPool. `shutdown()` joins the timer thread, so no further post is
-// possible once it returns, but a tick the timer had ALREADY posted is at that
-// moment sitting in the pool queue, not yet executed. Sampling `before`
-// straight after `shutdown()` therefore misses it; the pool's single worker
-// runs it during the 45 ms observation window; `after` is one greater and the
-// test goes red with the shutdown having worked perfectly.
-//
-// It is load-sensitive because the only thing deciding the outcome is whether
-// the pool worker gets scheduled before the main thread resumes. Measured on a
-// 16-core box with ONE core oversubscribed 9x (loadavg 3.7-5.4 machine-wide):
-// 8 reds in 200 runs (4.0%), every one of them `after=N+1, before=N`. Two
-// independent observers reported the same shape at loadavg 35-47 (ENC-1338 saw
-// 1 in 5 shuffled iterations; ENC-1291's refuter lost a CONTROL run to it,
-// which is what makes this worth fixing rather than retrying — a mutation
-// sweep is only as trustworthy as its control).
-//
-// The fix is `pool.drain()`, not a longer sleep: it waits for the queue to
-// empty AND for in-flight tasks to finish, so `before` is taken once every
-// already-posted tick has landed. That is deterministic — there is no timing
-// assumption left to lose. The leading sleep is likewise replaced by a bounded
-// poll for the first tick, so a slow box delays the test instead of making it
-// assert `0 == 0` and prove nothing.
-TEST(BucketTimeTest, ShutdownStopsTicks) {
-    rt::ThreadPool pool(1);
-    auto stub = std::make_shared<TimestampingStub>();
-    auto bt = std::make_shared<BucketTime>(15ms, stub, &pool);
-    bt->start();
-
-    // Wait (bounded) until the timer is demonstrably running, so "the count
-    // did not increase" is a statement about a timer that was ticking. Same
-    // anti-vacuity shape as DestructionWithoutShutdownStopsTheTimerThread.
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (stub->count.load() < 2 && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(1ms);
-    ASSERT_GE(stub->count.load(), 2)
-        << "timer never started; a post-shutdown comparison would prove nothing";
-
-    bt->shutdown();   // joins the timer thread => no further post() is possible
-    pool.drain();     // ...but let the ticks ALREADY posted land before sampling
-
-    int before = stub->count.load();
-    std::this_thread::sleep_for(45ms);
-    int after = stub->count.load();
-    EXPECT_EQ(after, before) << "Count should not increase after shutdown";
-    pool.shutdown();
+TEST(BucketTimeTest, AGapStillClosesEveryBucketInOrder) {
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(60000ms, rec);
+  bt.onValue(at(kT0Ms + 5000));
+  bt.onValue(at(kT0Ms + 4 * 60000 + 1));   // jumps over three boundaries... and a fourth
+  ASSERT_EQ(rec->got.size(), 4u);
+  for (std::size_t i = 0; i < 4; ++i)
+    EXPECT_EQ(rec->got[i].bucketStartMs, kT0Ms + 60000 * static_cast<std::int64_t>(i));
 }
 
-// The alignment property: ticks land at wall-clock multiples of the
-// period (within a small tolerance for kernel scheduling jitter). With
-// period=100ms we expect every tick's epoch_ms % 100 to be near zero.
-TEST(BucketTimeTest, TicksAlignToWallClockPeriod) {
-    rt::ThreadPool pool(1);
-    auto stub = std::make_shared<TimestampingStub>();
-    constexpr auto period = 100ms;
-    auto bt = std::make_shared<BucketTime>(period, stub, &pool);
-    bt->start();
-    std::this_thread::sleep_for(550ms); // ~5 ticks expected
-    bt->shutdown();
-
-    std::vector<system_clock::time_point> snapshot;
-    {
-        std::lock_guard<std::mutex> lk(stub->mx);
-        snapshot = stub->ticks;
-    }
-    ASSERT_GE(snapshot.size(), 3u) << "Need at least 3 ticks to verify alignment";
-
-    constexpr long tolerance_ms = 25; // generous for slow CI / loaded box
-    for (size_t i = 0; i < snapshot.size(); ++i) {
-        const auto epoch_ms = duration_cast<milliseconds>(
-            snapshot[i].time_since_epoch()).count();
-        const auto offset = epoch_ms % period.count();
-        // Distance from the boundary (it's never negative; offset is in
-        // [0, period_ms)).
-        const auto delta = std::min(offset, period.count() - offset);
-        EXPECT_LE(delta, tolerance_ms)
-            << "tick[" << i << "] offset=" << offset << "ms from boundary";
-    }
-    pool.shutdown();
+TEST(BucketTimeTest, AQuietFinalBucketStaysOpen) {
+  // D-f / SPEC §5 "consequences": nothing closes a bucket but later data.
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(60000ms, rec);
+  for (std::int64_t t = 0; t < 60000; t += 1000) bt.onValue(at(kT0Ms + t));
+  EXPECT_TRUE(rec->got.empty());
 }
 
-// Two BucketTime nodes constructed at slightly different moments still
-// fire on the SAME wall-clock boundaries (the property Interval cannot
-// provide). Confirms alignment is a function of the wall clock, not
-// the node's start time.
-//
-// ENC-1639: this used to compare wall-clock ARRIVAL times — for every bt2
-// tick, the nearest bt1 tick had to be within 25 ms — and it flaked under load:
-// 8 reds in 200 runs at loadavg ~28, every one 47-52 ms, i.e. one period. That
-// is not misalignment. Logging the bucket index of every arrival in the failing
-// runs showed the same shape each time — `b1: 110 111 112 113` against
-// `b2: 110 111 112 113 114` — with no tick landing after the snapshot and no
-// arrival more than 25 ms past its boundary. bt1 is shut down first, and on a
-// loaded box bt2 passes one more boundary before its own shutdown() runs, so
-// bt2 has a final bucket that bt1 never reached. Both nodes were on the same
-// grid all along; the test was measuring its own shutdown order.
-//
-// So the shared boundary is asserted from what each tick SAYS it is — the
-// `bucketStartMs` stamped from the very `target` the timer waited on — not from
-// when the tick happened to be delivered:
-//   1. every stamp from either node lies on the wall-clock period grid
-//      (an Interval-style, start-time-relative node lands 13 ms off it);
-//   2. the two nodes emitted at least one IDENTICAL bucket, so "shared" is
-//      observed rather than inferred from both being on the grid;
-//   3. no tick arrived before the boundary its stamp names — ties the stamp
-//      to the real firing time. This bound is one-sided (late is permitted),
-//      which is what makes it immune to scheduler delay.
-// The upper bound on lateness, i.e. "ticks land promptly at the boundary", is
-// TicksAlignToWallClockPeriod's job, not this test's.
-TEST(BucketTimeTest, TwoBucketTimesShareBoundary) {
-    struct StampingStub : INode {
-        std::mutex mx;
-        std::vector<std::int64_t> stamps;              // StreamValue::bucketStartMs
-        std::vector<system_clock::time_point> arrivals;
-        std::atomic<int> count{0};
-        void onValue(const StreamValue& v) override {
-            const auto now = system_clock::now();
-            std::lock_guard<std::mutex> lk(mx);
-            stamps.push_back(v.bucketStartMs);
-            arrivals.push_back(now);
-            ++count;
-        }
-        void shutdown() noexcept override {}
-    };
-
-    rt::ThreadPool pool(2);
-    auto stub1 = std::make_shared<StampingStub>();
-    auto stub2 = std::make_shared<StampingStub>();
-    constexpr auto period = 50ms;
-    constexpr std::int64_t period_ms = period.count();
-    auto bt1 = std::make_shared<BucketTime>(period, stub1, &pool);
-    bt1->start();
-    std::this_thread::sleep_for(13ms); // off-period
-    auto bt2 = std::make_shared<BucketTime>(period, stub2, &pool);
-    bt2->start();
-
-    // Bounded poll instead of a fixed sleep: a slow box delays the test rather
-    // than leaving it with too few ticks to say anything.
-    const auto deadline = steady_clock::now() + 5s;
-    while ((stub1->count.load() < 4 || stub2->count.load() < 4) &&
-           steady_clock::now() < deadline)
-        std::this_thread::sleep_for(1ms);
-    bt1->shutdown();
-    bt2->shutdown();
-    pool.drain(); // every already-posted tick has landed before we read
-
-    std::vector<std::int64_t> s1, s2;
-    std::vector<system_clock::time_point> a1, a2;
-    {
-        std::lock_guard<std::mutex> lk(stub1->mx);
-        s1 = stub1->stamps; a1 = stub1->arrivals;
-    }
-    {
-        std::lock_guard<std::mutex> lk(stub2->mx);
-        s2 = stub2->stamps; a2 = stub2->arrivals;
-    }
-    ASSERT_GE(s1.size(), 4u) << "bt1 barely ticked; nothing to compare";
-    ASSERT_GE(s2.size(), 4u) << "bt2 barely ticked; nothing to compare";
-
-    auto checkNode = [&](const char* name,
-                         const std::vector<std::int64_t>& s,
-                         const std::vector<system_clock::time_point>& a) {
-        for (size_t i = 0; i < s.size(); ++i) {
-            EXPECT_NE(s[i], 0) << name << " tick[" << i << "] carries no bucket identity";
-            EXPECT_EQ(s[i] % period_ms, 0)
-                << name << " tick[" << i << "] bucketStartMs=" << s[i]
-                << " is " << (s[i] % period_ms) << "ms off the " << period_ms
-                << "ms wall-clock grid — alignment broken";
-            const auto boundary_ms = s[i] + period_ms;
-            const auto arrival_ms =
-                duration_cast<milliseconds>(a[i].time_since_epoch()).count();
-            EXPECT_GE(arrival_ms, boundary_ms)
-                << name << " tick[" << i << "] arrived " << (boundary_ms - arrival_ms)
-                << "ms BEFORE the boundary its stamp names";
-        }
-    };
-    checkNode("bt1", s1, a1);
-    checkNode("bt2", s2, a2);
-
-    size_t shared = 0;
-    for (const auto b : s2)
-        if (std::find(s1.begin(), s1.end(), b) != s1.end()) ++shared;
-    EXPECT_GE(shared, 1u)
-        << "bt1 and bt2 never emitted the same bucket (bt1 " << s1.size()
-        << " ticks from " << s1.front() << ", bt2 " << s2.size()
-        << " ticks from " << s2.front() << ") — they are not sharing a boundary";
-    pool.shutdown();
+TEST(BucketTimeTest, TwoBucketTimesOnTheSameDataShareEveryBoundary) {
+  auto a = std::make_shared<Recorder>();
+  auto b = std::make_shared<Recorder>();
+  BucketTime ba(1000ms, a), bb(1000ms, b);
+  for (std::int64_t t = 0; t <= 10000; t += 70) {
+    ba.onValue(at(kT0Ms + 13 + t));
+    if (t >= 4000) bb.onValue(at(kT0Ms + 13 + t));   // b joins late
+  }
+  ASSERT_FALSE(b->got.empty());
+  const auto off = a->got.size() - b->got.size();
+  for (std::size_t i = 0; i < b->got.size(); ++i)
+    EXPECT_EQ(a->got[off + i].bucketStartMs, b->got[i].bucketStartMs);
+  for (const auto& p : a->got) EXPECT_EQ(p.bucketStartMs % 1000, 0);
 }
 
-TEST(BucketTimeTest, NextAlignedAfterReturnsStrictlyGreaterMultiple) {
-    using TP = system_clock::time_point;
-    using MS = milliseconds;
-    constexpr auto period = MS{100};
-
-    // Mid-bucket: now=12345 should yield 12400.
-    {
-        const auto now = TP{MS{12345}};
-        const auto next = BucketTime::nextAlignedAfter(now, period);
-        EXPECT_EQ(duration_cast<MS>(next.time_since_epoch()).count(), 12400);
-    }
-    // On-boundary: now=12300 should yield the *next* boundary, 12400.
-    {
-        const auto now = TP{MS{12300}};
-        const auto next = BucketTime::nextAlignedAfter(now, period);
-        EXPECT_EQ(duration_cast<MS>(next.time_since_epoch()).count(), 12400);
-    }
-    // Just past boundary: now=12301 should yield 12400.
-    {
-        const auto now = TP{MS{12301}};
-        const auto next = BucketTime::nextAlignedAfter(now, period);
-        EXPECT_EQ(duration_cast<MS>(next.time_since_epoch()).count(), 12400);
-    }
+TEST(BucketTimeTest, PreEpochInstantsFloorIntoTheirBucket) {
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(1000ms, rec);
+  bt.onValue(at(-1500));   // bucket [-2000, -1000)
+  bt.onValue(at(-200));    // bucket [-1000, 0)
+  ASSERT_EQ(rec->got.size(), 1u);
+  EXPECT_EQ(rec->got[0].bucketStartMs, -2000);
 }
 
-// ----- ENC-1080 (sibling of ENC-1065, which fixed the same bug on Interval) -----
-//
-// Dropping the last owning reference must actually destroy the BucketTime and
-// stop its timer thread. The timer thread used to hold its own
-// shared_from_this(), so the refcount never reached zero, ~BucketTime never
-// ran, and the thread kept firing into a child, a ThreadPool and a store that
-// the test had already torn down.
-//
-// This is the failure that does not fail where it is caused: in the ENC-1007
-// work the Interval instance of it surfaced as a SIGFPE in an unrelated suite
-// ~40 suites later. A test that passes in isolation proves nothing about it,
-// which is why the primary assertion here is on the lifetime itself, not on a
-// downstream symptom.
-TEST(BucketTimeTest, DestructionWithoutShutdownStopsTheTimerThread) {
-    rt::ThreadPool pool(1);
-    auto stub = std::make_shared<TimestampingStub>();
-    std::weak_ptr<BucketTime> weak;
-    {
-        auto bt = std::make_shared<BucketTime>(10ms, stub, &pool);
-        weak = bt;
-        bt->start();
-        // Wait until the timer thread is demonstrably running, so the test is
-        // about lifetime and not about a thread that never got going.
-        auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (stub->count.load() < 2 && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(1ms);
-        ASSERT_GE(stub->count.load(), 2) << "timer never started; test proves nothing";
-        // Drop the last owning reference WITHOUT calling shutdown().
-    }
+// ENC-1335 carried over: the canonical child is an AtomicAccessor, which must
+// be read at the clock — on the thread that delivered the value, where the
+// store is coherent with it — not when a deferred delivery runs.
+TEST(BucketTimeTest, SamplesAPullChildAtTheClock) {
+  AtomicStore store;
+  auto rec = std::make_shared<Recorder>();
+  auto acc = std::make_shared<AtomicAccessor>("AAPL", "close", &store, rec);
+  BucketTime bt(1000ms, acc);
+  ASSERT_TRUE(bt.samplesAtClock());
 
-    EXPECT_TRUE(weak.expired())
-        << "BucketTime outlived its last owner — the timer thread still holds a "
-           "strong self-reference, so ~BucketTime can never run";
+  store.set("AAPL", "close", 10.0);
+  ASSERT_FALSE(bt.bindAtClock(at(kT0Ms + 100)));   // starts the clock only
+  store.set("AAPL", "close", 11.0);
+  auto deliver = bt.bindAtClock(at(kT0Ms + 1100)); // closes [T0, T0+1s)
+  ASSERT_TRUE(deliver);
+  store.set("AAPL", "close", 99.0);                // a later tick overwrites
+  deliver();
+  ASSERT_EQ(rec->got.size(), 1u);
+  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[0].value), 11.0)
+      << "sampled when the delivery ran, not at the clock";
+  EXPECT_EQ(rec->got[0].bucketStartMs, kT0Ms);
+  EXPECT_EQ(rec->got[0].eventTimeNs, ns(kT0Ms + 1100));
+}
 
-    // Let any tick already posted to the pool land before sampling.
-    std::this_thread::sleep_for(20ms);
-    const int before = stub->count.load();
-    std::this_thread::sleep_for(60ms);
-    EXPECT_EQ(stub->count.load(), before)
-        << "timer kept firing after the BucketTime's last owner was dropped";
+TEST(BucketTimeTest, APushChildIsNotSampledAtTheClock) {
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(1000ms, rec);
+  EXPECT_FALSE(bt.samplesAtClock());
+}
 
-    pool.shutdown();
+TEST(BucketTimeTest, ShutdownStopsPulses) {
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(10ms, rec);
+  bt.onValue(at(kT0Ms));
+  bt.shutdown();
+  bt.onValue(at(kT0Ms + 1000));
+  EXPECT_TRUE(rec->got.empty());
 }
