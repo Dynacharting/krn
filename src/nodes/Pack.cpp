@@ -98,7 +98,8 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
         return;
       }
       for (std::size_t i = 0; i < names_.size(); ++i)
-        if (st.stamp[i] != bucket) return;   // bucket not complete yet    }
+        if (st.stamp[i] != bucket) return;   // bucket not complete yet
+    }
 
     // Assemble the record from the latest per-field values, in declared order.
     rec.fields.reserve(names_.size());
