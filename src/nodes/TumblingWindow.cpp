@@ -66,6 +66,12 @@ void TumblingWindow::onValue(const StreamValue& sv) {
     return;
   }
   state_->acc[sv.symbol].push_back(toDouble(sv.value));
+  // ENC-1760: the window is as late as its latest event. `max`, not "last
+  // arrived", so an out-of-order value cannot date the window backwards.
+  // The entry outlives the window (reset to 0 on flush, like `acc`'s vector
+  // keeps its capacity), so the steady state allocates nothing here.
+  auto& et = state_->accEventNs[sv.symbol];
+  if (sv.eventTimeNs > et) et = sv.eventTimeNs;
 }
 
 void TumblingWindow::timerLoop(const std::shared_ptr<State>& st) {
@@ -102,7 +108,12 @@ void TumblingWindow::timerLoop(const std::shared_ptr<State>& st) {
     // can't deadlock. `downstream` is read here rather than outside the lock
     // because shutdown() may reset it concurrently.
     std::shared_ptr<INode> ds;
-    std::vector<std::pair<std::string, std::vector<double>>> emits;
+    struct Emit {
+      std::string         sym;
+      std::vector<double> vec;
+      std::int64_t        eventTimeNs;
+    };
+    std::vector<Emit> emits;
     {
       std::lock_guard<std::mutex> lk(st->mx);
       ds = st->downstream;
@@ -112,12 +123,17 @@ void TumblingWindow::timerLoop(const std::shared_ptr<State>& st) {
         if (kv.second.empty()) continue; // empty bucket: no emit
         std::vector<double> out;
         out.swap(kv.second);             // move-out, leave kv.second empty + capacity-preserved
-        emits.emplace_back(kv.first, std::move(out));
+        std::int64_t et = 0;
+        if (auto it = st->accEventNs.find(kv.first); it != st->accEventNs.end()) {
+          et = it->second;
+          it->second = 0;                // the next window starts undated
+        }
+        emits.push_back(Emit{kv.first, std::move(out), et});
       }
     }
     if (emits.empty()) continue;
 
-    for (auto& [sym, vec] : emits) {
+    for (auto& [sym, vec, eventTimeNs] : emits) {
       try {
         if (st->pool) {
           // Wrap in a shared_ptr so the captured lambda can hold the vector
@@ -126,11 +142,12 @@ void TumblingWindow::timerLoop(const std::shared_ptr<State>& st) {
           auto sym_cap = sym;
           auto vec_cap = std::make_shared<std::vector<double>>(std::move(vec));
           st->pool->post([ds, s = std::move(sym_cap), v = std::move(vec_cap),
-                          bucketStartMs] {
-            ds->onValue(StreamValue{s, ArgType{*v}, bucketStartMs});
+                          bucketStartMs, et = eventTimeNs] {
+            ds->onValue(StreamValue{s, ArgType{*v}, bucketStartMs, et});
           });
         } else {
-          ds->onValue(StreamValue{sym, ArgType{std::move(vec)}, bucketStartMs});
+          ds->onValue(StreamValue{sym, ArgType{std::move(vec)}, bucketStartMs,
+                                  eventTimeNs});
         }
       } catch (const std::exception& ex) {
         krn::util::logger().log(krn::util::LogLevel::Error,
@@ -161,6 +178,7 @@ void TumblingWindow::shutdown() noexcept {
   std::lock_guard<std::mutex> lk(state_->mx);
   state_->downstream.reset();
   state_->acc.clear();
+  state_->accEventNs.clear();
 }
 
 } // namespace krn
