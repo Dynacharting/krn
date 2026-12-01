@@ -60,8 +60,12 @@ namespace krn {
 //     thread, so bucket N+1's flush could overtake N's. Windows now close
 //     inline, on the thread delivering the closing value (the request strand),
 //     so a window's buckets reach the Pack in order. If N+1 still arrives
-//     first (two windows fed out of order), N's late fields are dropped as
-//     stale: never torn, but that bucket is missing.
+//     first (two windows fed out of order), N's late fields are not refused
+//     (ENC-1762 removed that lock), but a Pack holds only each field's
+//     LATEST value: a field that has already moved on to N+1 no longer holds
+//     N's, so N never completes. Never torn, but that bucket is missing. A
+//     straggler set that does complete an older bucket — every field's latest
+//     value carrying N — is emitted under N's key.
 enum class EmitPolicy {
   OnUpdate,
   OnBucketClose,
