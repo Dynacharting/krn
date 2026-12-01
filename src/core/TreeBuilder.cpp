@@ -2113,8 +2113,8 @@ void registerBuiltinNodeTypes() {
   // Tee fans each incoming value out to every output subtree, unchanged. Each
   // entry of "outputs" is built as an independent subtree terminating in the
   // shared `downstream`, so a Tee taps one upstream value into N parallel
-  // branches. The data-plane multi-downstream primitive underpinning
-  // let-bindings (ENC-647) and Switch (ENC-650).
+  // branches. It owns (and shuts down) every branch it built. A Let's Ref
+  // fan-out is NOT a Tee: it is RefFanOut, which borrows its outputs (ENC-1837).
   NodeTypeRegistry::registerNodeType("Tee",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
@@ -2301,8 +2301,9 @@ void registerBuiltinNodeTypes() {
   // tree into a reuse DAG. Shape: {"type":"Let","bindings":{name:<producer>},
   // "body":<subtree-with-Refs>}. Two passes: (1) build the body under a fresh
   // scope so Refs register their consumers; (2) for each referenced binding,
-  // build its producer ONCE feeding a Tee over its consumers (or the lone
-  // consumer directly). Unreferenced bindings are not built. Producers see the
+  // build its producer ONCE feeding a RefFanOut over its consumers (or the
+  // lone consumer directly). The consumers are borrowed, so the fan-out never
+  // shuts them down (ENC-1837). Unreferenced bindings are not built. Producers see the
   // OUTER scope only, so sibling bindings can't reference each other — no
   // cycles, preserving the bounded/total invariant.
   NodeTypeRegistry::registerNodeType("Let",
