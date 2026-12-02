@@ -74,8 +74,6 @@ public:
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
-  // ENC-1854: bucket N is handed on when a later bucket's value arrives.
-  bool withholdsValue() const noexcept override { return true; }
 
   // Values dropped for being older than the lateness bound.
   std::uint64_t lateDropped() const noexcept {
