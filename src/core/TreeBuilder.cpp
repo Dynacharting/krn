@@ -1911,6 +1911,13 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
   probeDeps.pool         = nullptr;
   probeDeps.strand       = nullptr;
   probeDeps.bindingScope = nullptr;
+  // ENC-1854: the probe stands in for every key's child in the request's join
+  // census and hand-out marks, but only once it has built: a probe that fails
+  // part-way must leave nothing behind (the real per-key build throws there).
+  auto probeMark   = std::make_shared<krn::tree::HandOut>();
+  auto probeCensus = std::make_shared<krn::tree::JoinCensus>();
+  probeDeps.handOut = probeMark;
+  probeDeps.joins   = deps.joins ? probeCensus : nullptr;
 
   krn::GroupSplit::ChildClock out;
   std::shared_ptr<krn::INode> probe;
@@ -1928,7 +1935,14 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.samplesAtClock    = probe->samplesAtClock();
     out.bindAdvancesClock = probe->bindAdvancesClock();
     out.readsBehindClock  = probe->readsBehindClock();
+    out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
+    if (deps.handOut) {
+      if (probeMark->late)    deps.handOut->markLate();
+      if (probeMark->current) deps.handOut->markCurrent();
+    }
+    if (deps.joins)
+      for (auto& j : probeCensus->joins) deps.joins->joins.push_back(std::move(j));
   }
   return out;
 }
