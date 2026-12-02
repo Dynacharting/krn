@@ -185,6 +185,21 @@ std::size_t AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs)
 }
 
 std::size_t AtomicStore::prune(Slot& s) {
+  // ENC-1882: a valueless time is kept no longer than the versions around it
+  // and never more of them than the cap.
+  struct TrimNoValue {
+    Slot& s;
+    std::size_t cap;
+    ~TrimNoValue() {
+      auto& nv = s.noValueAt;
+      if (nv.empty()) return;
+      if (s.lookbackNs < 0) { nv.clear(); return; }
+      if (!s.versions.empty())
+        nv.erase(nv.begin(), std::lower_bound(nv.begin(), nv.end(), s.versions.front().first));
+      if (nv.size() > cap)
+        nv.erase(nv.begin(), nv.begin() + static_cast<std::ptrdiff_t>(nv.size() - cap));
+    }
+  } trimNoValue{s, _maxAsOfVersions};
   if (s.lookbackNs < 0 || s.versions.empty()) return 0;
   // Keep [newest - lookback, newest] and the newest version older than that
   // (the value in force at the cutoff). Pops from the front: O(removed).
@@ -373,6 +388,16 @@ void AtomicStore::setDerivedAt(
                                    [](const auto& x, std::int64_t tt) { return x.first < tt; });
         auto hi = std::upper_bound(lo, s->versions.end(), t,
                                    [](std::int64_t tt, const auto& x) { return tt < x.first; });
+        // ENC-1882: a time a recompute left with no value (every write there
+        // threw) is remembered, valueless, so `asOfChangedUntil(t)` still
+        // sees that the answer as of `t` may have moved. A value at `t` ends it.
+        auto nv = std::lower_bound(s->noValueAt.begin(), s->noValueAt.end(), t);
+        const bool marked = nv != s->noValueAt.end() && *nv == t;
+        if (!v) {
+          if (!marked) s->noValueAt.insert(nv, t);
+        } else if (marked) {
+          s->noValueAt.erase(nv);
+        }
         if (!v) {
           s->versions.erase(lo, hi);
         } else if (lo != hi) {
@@ -494,6 +519,8 @@ void AtomicStore::withdrawLookback(const std::string& streamKey, const std::stri
       // `valueEventNs` already hold the latest arrival.
       s.versions.clear();
       s.versions.shrink_to_fit();
+      s.noValueAt.clear();
+      s.noValueAt.shrink_to_fit();
       s.pruned = false;
       return;
     }
@@ -520,8 +547,11 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   // too (a builtin over the history carries it forward). That includes a
   // change older than its oldest kept version: the recompute then started at
   // the base it keeps below the lookback, with no version at `sinceNs`.
+  // ENC-1882: and a change that left `sinceNs` with no value at all.
+  const auto& nv = it->second.noValueAt;
   if (it->second.derived &&
-      ((lo != v.end() && lo->first == sinceNs) || (!v.empty() && sinceNs < v.front().first)))
+      ((lo != v.end() && lo->first == sinceNs) || (!v.empty() && sinceNs < v.front().first) ||
+       std::binary_search(nv.begin(), nv.end(), sinceNs)))
     return kForever;
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
