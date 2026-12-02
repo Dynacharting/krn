@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 #include "krn/nodes/INode.hpp"
 #include "krn/AtomicStore.hpp"
 
@@ -31,12 +32,10 @@ public:
   // the latest arrival, as before. Called at build, before any value.
   // ENC-1869: and the clock watches the key, so a timed write it never sees
   // as a clock value still re-samples the bars it changes.
-  void declareAsOfLookback(const AsOfDemand& demand) override {
-    if (!store_ || demand.lookbackNs < 0) return;
-    store_->declareLookback(symbol_, field_, demand.lookbackNs);
-    if (demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
-    asOf_.store(true, std::memory_order_release);
-  }
+  // ENC-1870: each declaration is withdrawn again by `shutdown`, so a torn-
+  // down tree's history goes with it. One per call: a node two clocks bind
+  // (a `Let` read through two `Ref`s) holds two.
+  void declareAsOfLookback(const AsOfDemand& demand) override;
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
     if (!store_ || !asOf_.load(std::memory_order_acquire))
       return std::numeric_limits<std::int64_t>::max();
@@ -55,6 +54,7 @@ private:
   std::atomic<bool> asOf_{false};   // ENC-1841
   mutable std::mutex mx_;
   std::shared_ptr<INode> downstream_;
+  std::vector<std::int64_t> lookbacks_;   // ENC-1870: under mx_; withdrawn at shutdown
 };
 
 } // namespace krn
