@@ -85,7 +85,14 @@ struct Replay {
   int              sinkShutdownsAtBuild{0};
 };
 
-Replay replay(const char* json) {
+// One tick of a custom replay: the fields it carries.
+struct Tick {
+  std::int64_t t;
+  bool         px{true};
+  bool         qty{true};
+};
+
+Replay replay(const char* json, const std::vector<Tick>* ticks = nullptr) {
   Replay r;
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
@@ -108,11 +115,17 @@ Replay replay(const char* json) {
   r.sinkShutdownsAtBuild = sink->shutdowns;
 
   // [0, kSpanMs]: the last tick opens minute 10 and so closes minute 9.
-  for (std::int64_t t = 0; t <= kSpanMs; t += kStepMs) {
+  std::vector<Tick> every;
+  if (!ticks) {
+    for (std::int64_t t = 0; t <= kSpanMs; t += kStepMs) every.push_back(Tick{t});
+    ticks = &every;
+  }
+  for (const Tick& tk : *ticks) {
+    const std::int64_t t = tk.t;
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
-    payload->AddMember("px",  pxAt(t),  payload->GetAllocator());
-    payload->AddMember("qty", qtyAt(t), payload->GetAllocator());
+    if (tk.px)  payload->AddMember("px",  pxAt(t),  payload->GetAllocator());
+    if (tk.qty) payload->AddMember("qty", qtyAt(t), payload->GetAllocator());
     Event ev;
     ev.symbol      = "BTC";
     ev.payload     = payload;
@@ -960,6 +973,22 @@ TEST(TimerBesideJoinInput, AListenerBesideATimerIsRefused) {
       "a":{"type":"BucketTime","ms":60000,"child":
         {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
       "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}})").c_str()));
+}
+
+// The window first and the Listener second, and still ahead: qty ticks alone
+// at 60 s, inside minute 1, before px at 75 s closes minute 0. Before ENC-1854
+// bar 0 read 1035004 (qty from 60 s), where it is 1035003.
+TEST(TimerBesideJoinInput, AListenerTickingIntoTheNextBucketIsRefused) {
+  const std::vector<Tick> ticks = {
+    {0}, {15'000}, {30'000}, {45'000},
+    {60'000, /*px=*/false, /*qty=*/true},
+    {75'000}, {90'000}, {105'000}, {120'000}};
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}})").c_str(),
+    &ticks));
 }
 
 // The clock value itself, pushed through a stage, is current.
