@@ -394,15 +394,14 @@ std::string buildError(const std::string& json) {
 
 TEST(JoinReSentBucket, ARollupBelowAJoinOfWindowsIsRefused) {
   const std::string pack = R"({"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}})";
-  const std::string aggregate =
-    R"({"type":"Aggregate","arity":2,"inputs":[)" P_INPUT "," Q_INPUT R"(]})";
-  // The reproduced shape, the ENC-1847 5-minute rollup, and an Aggregate join;
-  // BucketTime is a window too.
+  // The reproduced shape and the ENC-1847 5-minute rollup; BucketTime is a
+  // window too. (An Aggregate or a Tee merge below a window is already refused
+  // as member-wise, ENC-1840, so a Pack is the join this reaches.)
   for (const std::string& rollup : {
          std::string(R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":180000},{"type":"VectorReducer","fn":"last"})"),
          std::string(R"({"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},{"type":"VectorReducer","fn":"sum"})"),
          std::string(R"({"type":"BucketTime","ms":60000,"latenessMs":3600000,"child":{"type":"Worker","fn":"sum"}})")}) {
-    for (const std::string& join : {pack + R"(,{"type":"Field","name":"p"})", aggregate}) {
+    for (const std::string& join : {pack + R"(,{"type":"Field","name":"p"})", pack + R"(,{"type":"Field","name":"q"})"}) {
       const auto err = buildError(
           R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
           join + "," + rollup + "]}}");
