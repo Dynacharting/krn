@@ -38,6 +38,18 @@ AsOfRetention ComputeContext::retention(const std::string& streamKey,
   return store ? store->retention(streamKey, field) : AsOfRetention{};
 }
 
+// ENC-1900. See the header.
+bool ComputeContext::isRead(const std::string& streamKey, const std::string& field) const {
+  return (store && store->isKeyRead(streamKey, field)) ||
+         (dispatcher && dispatcher->hasListener(streamKey, field));
+}
+
+// A sum of monotonic counters: it moves whenever any of them does.
+std::uint64_t ComputeContext::readInterestGeneration() const noexcept {
+  return (store ? store->readInterestGeneration() : 0) +
+         (dispatcher ? dispatcher->listenerGeneration() : 0);
+}
+
 // The JSON DOM adapter. Lives in a .cpp so `IEventComputer.hpp` — which every
 // connector includes — stays free of rapidjson.
 void IEventComputer::computeEvent(const Event& e, ComputeContext& ctx) {
