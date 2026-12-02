@@ -344,10 +344,12 @@ TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
          "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
         {"type":"Chain","stages":[
           {"type":"Listener","streamKey":"BTC","field":"px"},
-          {"type":"BucketTime","ms":60000}]}]},
+          {"type":"BucketTime","ms":60000,
+           "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}]},
       {"type":"Chain","stages":[
         {"type":"Listener","streamKey":"BTC","field":"px"},
-        {"type":"BucketTime","ms":60000}]}]}})";
+        {"type":"BucketTime","ms":60000,
+         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}]}})";
   const auto out = replay(kNested, 0, 60 * kMinMs);
   EXPECT_FALSE(out.empty()) << "the nested BucketTime was never clocked";
 }
