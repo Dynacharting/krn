@@ -10,14 +10,14 @@ Aggregate::Aggregate(std::size_t arity,
                      std::shared_ptr<INode> parent,
                      JoinBy by,
                      std::string outStreamKey,
-                     std::size_t maxKeys)
-  : maxKeys_(maxKeys), arity_(arity), by_(by), outKey_(std::move(outStreamKey)),
+                     std::vector<std::int64_t> inputReachMs)
+  : reachMs_(std::move(inputReachMs)), arity_(arity), by_(by), outKey_(std::move(outStreamKey)),
     parent_(std::move(parent))
 {
   if (arity_ == 0)
     throw std::invalid_argument("Aggregate: arity must be > 0");
-  if (maxKeys_ == 0)
-    throw std::invalid_argument("Aggregate: maxKeys must be positive");
+  if (!reachMs_.empty() && reachMs_.size() != arity_)
+    throw std::invalid_argument("Aggregate: one reach per input required");
 
   // ENC-1292 / SPEC section 5 Q6. A `by:"none"` join has no per-symbol
   // identity to emit under — that is the point of it — so it MUST be given
@@ -37,6 +37,19 @@ std::size_t Aggregate::keptKeys(const std::string& joinKey) const {
   std::lock_guard<std::mutex> lk(mx_);
   auto it = buf_.find(joinKey);
   return it == buf_.end() ? 0 : it->second.byKey.size();
+}
+
+bool Aggregate::everyInputIsPast(
+    const std::vector<std::optional<std::int64_t>>& frontier, std::int64_t k) const {
+  bool anyKeyed = false;
+  for (std::size_t i = 0; i < reachMs_.size(); ++i) {
+    const std::int64_t r = reachMs_[i];
+    if (r == kNeverKeyed) continue;
+    if (r == kReachUnknown) return false;
+    anyKeyed = true;
+    if (!frontier[i] || k > *frontier[i] - r) return false;
+  }
+  return anyKeyed;
 }
 
 void Aggregate::addPort(std::shared_ptr<INode> port) {
@@ -118,6 +131,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       }
       it->second.slots.resize(arity_);
       it->second.unkeyedPort.resize(arity_, false);
+      it->second.frontier.resize(arity_);
     }
 
     auto& sb = it->second;
@@ -132,12 +146,14 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // than every kept key while the keys are full (it would be evicted the
       // moment it was inserted).
       late = (sb.horizon && bucket <= *sb.horizon) ||
-             (sb.byKey.size() >= maxKeys_ && bucket < sb.byKey.begin()->first);
+             (sb.byKey.size() >= kMaxHistoryKeys && bucket < sb.byKey.begin()->first);
       if (!late) {
         // The barrier's slots still follow every value, so a join that turns
         // out to have an unkeyed input (below) starts from where it would.
         if (!sb.slots[portIndex].has_value()) ++sb.filled;
         sb.slots[portIndex] = sv.value;
+        if (!sb.frontier[portIndex] || bucket > *sb.frontier[portIndex])
+          sb.frontier[portIndex] = bucket;                    // ENC-1851
         auto& t = sb.byKey[bucket];
         if (t.slots.empty()) t.slots.resize(arity_);
         if (!t.slots[portIndex].has_value()) ++t.filled;
@@ -152,9 +168,12 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
           for (auto& s : sb.slots) s.reset();
           sb.filled = 0;
         }
-        // Bound the kept keys: the oldest goes, and a value for it or an
+        // Bound the kept keys (ENC-1851): the oldest goes once no input can
+        // still send it, or past the safety cap, and a value for it or an
         // older key is too late from then on.
-        while (sb.byKey.size() > maxKeys_) {
+        while (!sb.byKey.empty() &&
+               (sb.byKey.size() > kMaxHistoryKeys ||
+                everyInputIsPast(sb.frontier, sb.byKey.begin()->first))) {
           sb.horizon = sb.byKey.begin()->first;
           sb.byKey.erase(sb.byKey.begin());
         }
@@ -184,7 +203,8 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
     if (!warnedLate_.exchange(true, std::memory_order_relaxed))
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "Aggregate: dropping a value for a bucket key older than every key it "
-        "keeps (past the declared lateness); counted in aggregate.late_dropped",
+        "keeps (past every input's declared lateness, or past the safety cap of "
+        "kMaxHistoryKeys behind a slow or silent input); counted in aggregate.late_dropped",
         {{"symbol", sv.symbol}});
     return;
   }

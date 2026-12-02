@@ -6,7 +6,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-#include "krn/KeyFlow.hpp"
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/Span.hpp"
 
