@@ -192,7 +192,10 @@ TEST(EventTimeWindowReplay, BuildSimplePollRunsOnEventTime) {
   // each minute's poll reads the store as of that minute's last tick
   EXPECT_DOUBLE_EQ(out.front().value, priceAt(kMinMs - kStepMs));
   EXPECT_DOUBLE_EQ(out.back().value, priceAt(kDayMs - kStepMs));
+  EXPECT_GE(store.lookbackNs("BTC", "px"), 0) << "ENC-1883: the poll reads as of";
   head->shutdown();
+  EXPECT_EQ(store.lookbackNs("BTC", "px"), -1)
+      << "ENC-1883: the head's shutdown withdraws the accessor's declaration";
 }
 
 // ─── Deterministic and fillable ─────────────────────────────────────────────

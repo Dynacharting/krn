@@ -59,7 +59,12 @@ namespace krn {
 // declares it (`AsOfDemand::floor`); the floor is the open bar's last event,
 // since with no lateness nothing older is sampled again. A version the store
 // could not keep answers unknown (counted, `store.asof_unknown_reads`), never
-// a later value (ENC-1871).
+// a later value (ENC-1871). That covers what the store versions by event
+// time: raw fields and builtin atomics. Computer-written keys (untimed) and
+// provider keys (`ob.*`, live state) still read the latest, as for
+// `BucketTime`, until ENC-1843 / ENC-1844. There is no watcher: a timed write
+// at or before the open bar's last event that arrives AFTER that bar's last
+// sample is not re-sampled into it (it reads earlier than a fill, never later).
 //
 // ONE TIMER PER BIND PATH. A child that is itself a timer, or a join that binds
 // one, would be re-bound on every value with only the latest bind kept, losing

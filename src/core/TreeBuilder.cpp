@@ -1402,9 +1402,11 @@ std::shared_ptr<krn::INode> buildSimple(const std::string&      streamKey,
   // ENC-1761 (chart-fill D-f): the poll is every `pollMs` of EVENT time. The
   // returned head is the Interval, and the values the caller feeds it are what
   // move its clock — there is no timer and no pool.
+  // ENC-1883: the Interval owns the accessor, so its shutdown withdraws the
+  // accessor's as-of declaration (otherwise it would outlive the head).
   if (pollMs > 0) {
     return std::make_shared<krn::Interval>(
-        std::chrono::milliseconds(pollMs), accessor);
+        std::chrono::milliseconds(pollMs), accessor, /*ownsChild=*/true);
   }
   return accessor;
 
