@@ -1,9 +1,38 @@
 #include "krn/engine/IEventComputer.hpp"
 
+#include "krn/AtomicStore.hpp"
 #include "krn/Event.hpp"
 #include "krn/engine/JsonFieldSource.hpp"
 
 namespace krn::engine {
+
+void ComputeContext::setAt(const std::string& streamKey, const std::string& field,
+                           ArgType value) const {
+  if (!store) return;
+  store->setBatchAt(streamKey, {{field, std::move(value)}}, eventTimeNs,
+                    deferredWatchers);
+}
+
+void ComputeContext::setVersions(
+    const std::string& streamKey, const std::string& field,
+    const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions) const {
+  if (!store || versions.empty()) return;
+  if (eventTimeNs == 0) {
+    // Untimed, like an untimed raw field: the last value, in force at every
+    // time. A last entry with no value writes nothing (nothing to remove
+    // without a time to remove it at).
+    if (versions.back().second)
+      store->setBatchAt(streamKey, {{field, *versions.back().second}}, 0,
+                        deferredWatchers);
+    return;
+  }
+  store->setDerivedAt(streamKey, field, versions, eventTimeNs, deferredWatchers);
+}
+
+std::int64_t ComputeContext::lookbackNs(const std::string& streamKey,
+                                        const std::string& field) const {
+  return store ? store->lookbackNs(streamKey, field) : -1;
+}
 
 // The JSON DOM adapter. Lives in a .cpp so `IEventComputer.hpp` — which every
 // connector includes — stays free of rapidjson.
