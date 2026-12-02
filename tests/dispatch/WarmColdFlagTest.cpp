@@ -347,3 +347,38 @@ TEST(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
     EXPECT_TRUE(fa.fillable()) << p;
   }
 }
+
+// A replay that starts part-way through a bucket: that bucket holds only part
+// of live's values, so it is cold, and its value differs from live's. The
+// next bucket lies wholly after the start and is warm and exact.
+TEST(WarmColdFlag, AWindowsPartialFirstBucketIsColdAndDiffers) {
+  const auto ts = every(5'000, 200);
+  const std::string tree = req("[" + kWin + "," + kMean + "]");
+  const std::int64_t mid = 2 * kMinMs + 30'000;   // half-way through bucket 2
+  const auto live = replay(tree, ts, 0, 0);
+  const auto fill = replay(tree, ts, mid, 0);
+  ASSERT_GE(fill.outs.size(), 3u);
+  EXPECT_FALSE(fill.outs[0].warm);
+  EXPECT_EQ(fill.outs[0].bucketStartMs, kT0Ms + 2 * kMinMs);
+  const auto liveAll = view(live.outs, 0, false);
+  ASSERT_TRUE(liveAll.count(fill.outs[0].at()));
+  EXPECT_NE(liveAll.at(fill.outs[0].at()).front(),
+            std::to_string(fill.outs[0].eventTimeNs) + ":" + fill.outs[0].value)
+      << "the partial bucket happens to equal live's: this case proves nothing";
+  EXPECT_TRUE(fill.outs[1].warm);
+  EXPECT_EQ(view(fill.outs, 3 * kMinMs, true), view(live.outs, 3 * kMinMs, false));
+}
+
+// A BucketTime clock with a pulled sample: the pulse carries the bucket's bit
+// (its first bucket cold), and the AtomicAccessor carries the pulse's.
+TEST(WarmColdFlag, BucketTimeWithAPulledSampleFillsExactly) {
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"latenessMs":0,
+              "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})";
+  const auto ts = every(7'000, 2'000);
+  const std::int64_t x0 = 100 * kMinMs;
+  const auto v = fillAndLive(tree, ts, x0, 60 * kMinMs);
+  expectExact(v, x0);
+  ASSERT_FALSE(v.first.outs.empty());
+  EXPECT_FALSE(v.first.outs.front().warm);
+}

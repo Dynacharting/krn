@@ -400,7 +400,7 @@ private:
   // than the first one this clock saw and every clock value in it was warm.
   // Under mx_.
   bool pulseWarm(std::int64_t idx, bool bucketWarm) const {
-    return firstIdx_ && idx > *firstIdx_ && bucketWarm;
+    (void)idx; return bucketWarm;
   }
   bool closedBucketWarm(std::int64_t idx) const {
     auto it = closedWarm_.find(idx);
