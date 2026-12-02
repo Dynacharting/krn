@@ -1,5 +1,7 @@
 // src/core/AtomicStore.cpp
 #include "krn/AtomicStore.hpp"
+#include "krn/util/Logger.hpp"
+#include "krn/util/Metrics.hpp"
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -150,24 +152,25 @@ AtomicStore::Slot* AtomicStore::slotForWrite(FieldMap& fm, const std::string& st
   if (_maxFieldsPerStreamKey > 0 && fm.size() >= _maxFieldsPerStreamKey) return nullptr;
   Slot s;
   if (auto lk = _lookbacks.find(streamKey); lk != _lookbacks.end())
-    if (auto f = lk->second.find(field); f != lk->second.end()) s.lookbackNs = f->second;
+    if (auto f = lk->second.find(field); f != lk->second.end() && !f->second.empty())
+      s.lookbackNs = *f->second.rbegin();
   return &fm.emplace(field, std::move(s)).first->second;
 }
 
 // A NEW slot's `value` is default-constructed and `versions` empty; both are
 // overwritten here, so neither is ever read before its first write.
-void AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
+std::size_t AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
   s.valueEventNs = eventTimeNs;
   if (s.lookbackNs < 0) {          // undeclared: the latest arrival, as always
     s.value = std::move(value);
-    return;
+    return 0;
   }
   if (eventTimeNs == 0) {          // untimed: one value, in force at every time
     s.versions.clear();
     s.versions.emplace_back(kUntimed, value);
     s.pruned = false;
     s.value = std::move(value);
-    return;
+    return 0;
   }
   // `value` stays the latest ARRIVAL, so `get` and `snapshot` answer exactly
   // as before for every reader that did not ask for a time.
@@ -178,20 +181,59 @@ void AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
       s.versions.begin(), s.versions.end(), eventTimeNs,
       [](std::int64_t t, const auto& v) { return t < v.first; });
   s.versions.emplace(pos, eventTimeNs, std::move(value));
+  return prune(s);
+}
 
+std::size_t AtomicStore::prune(Slot& s) {
+  if (s.lookbackNs < 0 || s.versions.empty()) return 0;
   // Keep [newest - lookback, newest] and the newest version older than that
   // (the value in force at the cutoff). Pops from the front: O(removed).
   const std::int64_t newest = s.versions.back().first;
   std::int64_t cutoff = 0;
-  if (__builtin_sub_overflow(newest, s.lookbackNs, &cutoff)) return;   // keeps all
-  auto firstKept = std::lower_bound(
-      s.versions.begin(), s.versions.end(), cutoff,
-      [](const auto& v, std::int64_t t) { return v.first < t; });
-  if (firstKept != s.versions.begin()) --firstKept;   // the base in force at the cutoff
-  if (firstKept != s.versions.begin()) {
-    s.versions.erase(s.versions.begin(), firstKept);
-    s.pruned = true;
+  if (!__builtin_sub_overflow(newest, s.lookbackNs, &cutoff)) {   // overflow keeps all
+    auto firstKept = std::lower_bound(
+        s.versions.begin(), s.versions.end(), cutoff,
+        [](const auto& v, std::int64_t t) { return v.first < t; });
+    if (firstKept != s.versions.begin()) --firstKept;   // the base in force at the cutoff
+    if (firstKept != s.versions.begin()) {
+      s.versions.erase(s.versions.begin(), firstKept);
+      s.pruned = true;
+    }
   }
+  // ENC-1870: the safety cap, whatever the lookback. The oldest go first, so
+  // a reader older than what is kept gets the oldest kept (as after pruning).
+  if (s.versions.size() <= _maxAsOfVersions) return 0;
+  const std::size_t over = s.versions.size() - _maxAsOfVersions;
+  s.versions.erase(s.versions.begin(),
+                   s.versions.begin() + static_cast<std::ptrdiff_t>(over));
+  s.pruned = true;
+  return over;
+}
+
+void AtomicStore::countCapDrops(std::size_t n, const std::string& streamKey,
+                                const std::string& field) {
+  if (n == 0) return;
+  _asOfVersionsDropped.fetch_add(n, std::memory_order_relaxed);
+  util::MetricRegistry::instance().increment("store.asof_versions_dropped",
+                                             static_cast<double>(n));
+  if (!_warnedAsOfCap.exchange(true, std::memory_order_relaxed))
+    util::logger().log(util::LogLevel::Warn,
+      "AtomicStore: a declared key reached the as-of version cap; its oldest "
+      "versions are dropped and counted in store.asof_versions_dropped (ENC-1870)",
+      {{"streamKey", streamKey}, {"field", field}});
+}
+
+void AtomicStore::setMaxAsOfVersions(std::size_t maxVersions) {
+  WriterQueueTicket ticket(_writersQueued);
+  std::unique_lock lock(_mutex);
+  ticket.release();
+  // Two at least: a version and the base in force before it.
+  _maxAsOfVersions = std::max<std::size_t>(2, maxVersions);
+}
+
+std::size_t AtomicStore::maxAsOfVersions() const {
+  std::shared_lock lock(_mutex);
+  return _maxAsOfVersions;
 }
 
 void AtomicStore::set(const std::string& streamKey, const std::string& field, ArgType value) {
@@ -201,15 +243,17 @@ void AtomicStore::set(const std::string& streamKey, const std::string& field, Ar
 void AtomicStore::setAt(const std::string& streamKey, const std::string& field,
                         ArgType value, std::int64_t eventTimeNs) {
   std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  std::size_t capDrops = 0;
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
     ticket.release();
     Slot* s = slotForWrite(streamKey, field);
     if (!s) return;
-    write(*s, std::move(value), eventTimeNs);
+    capDrops = write(*s, std::move(value), eventTimeNs);
     if (eventTimeNs != 0 && !_watchers.empty()) collectWatchers(streamKey, field, watchers);
   }
+  countCapDrops(capDrops, streamKey, field);   // ENC-1870: outside the lock
   notify(watchers, eventTimeNs);   // ENC-1869: outside the lock
 }
 
@@ -222,6 +266,8 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
                              const std::vector<std::pair<std::string, ArgType>>& fields,
                              std::int64_t eventTimeNs) {
   std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  std::size_t capDrops = 0;
+  const std::string* capField = nullptr;
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
@@ -240,10 +286,14 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
     for (const auto& [key, val] : fields) {
       Slot* s = slotForWrite(fm, streamKey, key);
       if (!s) continue;
-      write(*s, val, eventTimeNs);
+      if (const std::size_t d = write(*s, val, eventTimeNs); d != 0) {
+        capDrops += d;
+        if (!capField) capField = &key;
+      }
       if (watched) collectWatchers(streamKey, key, watchers);
     }
   }
+  if (capField) countCapDrops(capDrops, streamKey, *capField);   // ENC-1870
   // ENC-1869: one call per distinct watcher for the whole batch, outside the
   // lock, so a watcher may read the store.
   notify(watchers, eventTimeNs);
@@ -320,9 +370,9 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
-  auto [dIt, inserted] = _lookbacks[streamKey].try_emplace(field, lookbackNs);
-  if (!inserted) dIt->second = std::max(dIt->second, lookbackNs);   // never shrinks
-  const std::int64_t declared = dIt->second;
+  auto& live = _lookbacks[streamKey][field];
+  live.insert(lookbackNs);                 // one reference (ENC-1870)
+  const std::int64_t declared = *live.rbegin();
   auto skIt = _data.find(streamKey);
   if (skIt == _data.end()) return;
   auto it = skIt->second.find(field);
@@ -338,6 +388,49 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
     s.pruned = s.valueEventNs != 0;
   }
   s.lookbackNs = declared;
+}
+
+// ENC-1870. See the header: a declaration lives as long as its declarer.
+void AtomicStore::withdrawLookback(const std::string& streamKey, const std::string& field,
+                                   std::int64_t lookbackNs) {
+  if (lookbackNs < 0) return;
+  std::size_t capDrops = 0;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    auto lk = _lookbacks.find(streamKey);
+    if (lk == _lookbacks.end()) return;
+    auto f = lk->second.find(field);
+    if (f == lk->second.end()) return;
+    auto one = f->second.find(lookbackNs);
+    if (one == f->second.end()) return;      // never declared: nothing to withdraw
+    f->second.erase(one);
+    const std::int64_t remaining = f->second.empty() ? -1 : *f->second.rbegin();
+    if (f->second.empty()) {
+      lk->second.erase(f);
+      if (lk->second.empty()) _lookbacks.erase(lk);
+    }
+    auto skIt = _data.find(streamKey);
+    if (skIt == _data.end()) return;
+    auto it = skIt->second.find(field);
+    if (it == skIt->second.end()) return;
+    Slot& s = it->second;
+    if (s.lookbackNs == remaining) return;   // a narrower one went; the widest stays
+    s.lookbackNs = remaining;
+    if (remaining < 0) {
+      // No declarer left: back to the single latest-arrival slot. `value` and
+      // `valueEventNs` already hold the latest arrival.
+      s.versions.clear();
+      s.versions.shrink_to_fit();
+      s.pruned = false;
+      return;
+    }
+    // Narrower now: drop what only the withdrawn declaration kept. The cap's
+    // share is counted (non-zero only if the cap was lowered since the write).
+    capDrops = prune(s);
+  }
+  countCapDrops(capDrops, streamKey, field);
 }
 
 std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
@@ -364,7 +457,7 @@ std::int64_t AtomicStore::lookbackNs(const std::string& streamKey,
   auto lk = _lookbacks.find(streamKey);
   if (lk == _lookbacks.end()) return -1;
   auto f = lk->second.find(field);
-  return f == lk->second.end() ? -1 : f->second;
+  return f == lk->second.end() || f->second.empty() ? -1 : *f->second.rbegin();
 }
 
 std::size_t AtomicStore::versionCount(const std::string& streamKey,
