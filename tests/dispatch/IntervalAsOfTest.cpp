@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -52,6 +53,9 @@ struct Pulse {
   double       value;
   bool operator==(const Pulse& o) const { return atMs == o.atMs && value == o.value; }
 };
+void PrintTo(const Pulse& p, std::ostream* os) {
+  *os << "{as of +" << p.atMs << "ms: " << p.value << "}";
+}
 
 struct Result {
   std::vector<Pulse> pulses;   // in delivery order
