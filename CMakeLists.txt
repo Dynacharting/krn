@@ -556,6 +556,7 @@ if (KRN_BUILD_TESTS)
     tests/treebuilder/FanInArityTest.cpp
     tests/treebuilder/FanInJoinKeyTest.cpp
     tests/treebuilder/GroupSplitChildRefusalTest.cpp
+    tests/treebuilder/GroupSplitElisionRefusalTest.cpp
     tests/treebuilder/LetBorrowedConsumerTest.cpp
     tests/treebuilder/OutputKeysTest.cpp
     tests/treebuilder/RecordTerminalTest.cpp

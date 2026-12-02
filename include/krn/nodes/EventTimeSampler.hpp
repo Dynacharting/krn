@@ -58,7 +58,8 @@ namespace krn::eventtime {
 // watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
 // value.
 // A value older than the bound is
-// dropped and counted. Without a bound (`Interval`, which stamps no bucket and
+// dropped and counted — on either path: a clock value older than the cutoff,
+// or a sampled write whose own bucket is older than every kept bar (ENC-1872). Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
 // before ENC-1823.
 class BucketSampler {
@@ -152,11 +153,26 @@ public:
   // plumbing). The open bar's pending sample is re-taken now. A write newer
   // than every bar's last event changes nothing — the in-order common case.
   // Never throws: a bind that throws sets `bindError`, and the rest still run.
+  //
+  // ENC-1872: a write whose own bucket is older than every kept bar can no
+  // longer be placed in its own bar, so `droppedLate` is set — the same drop
+  // as a clock value past the bound (ENC-1823), counted by the owner. The
+  // kept bars it changes are still re-sampled. The rule is by BUCKET (its own
+  // bar is gone), not the clock path's time cutoff: a write into a kept bar
+  // older than the cutoff still corrects that bar, so it is no drop.
+  //
+  // Each path counts its own drop: a straggler that carries the clock's field
+  // too, and reaches the node both ways past the bound, counts once per path.
+  // A per-value dedupe would need the tick's identity on both paths; keyed on
+  // event time alone it miscounts whenever the clock value is delivered after
+  // another (a strand hop, two ingress threads), so there is none.
   void onSampledWrite(const std::shared_ptr<INode>& child, std::int64_t eventTimeNs,
-                      std::string& bindError) {
+                      std::string& bindError, bool* droppedLate = nullptr) {
     if (!child || eventTimeNs == 0 || periodMs_ <= 0 || !keepsLate_) return;
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_ || !clock_.started || eventTimeNs > bucketEventNs_) return;
+    if (droppedLate && bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
+      *droppedLate = true;
     resample(child, eventTimeNs, /*ownIdx=*/std::nullopt, bindError);
   }
 
