@@ -68,7 +68,7 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   // implements an as-of resolve. Otherwise (no as-of read, an untimed clock,
   // or a provider without one) exactly `tryResolve`, as before.
   if (!opt.has_value() && !known) {
-    auto resolved = asOf ? AtomicProviderRegistry::tryResolveAsOf(symbol_, field_,
+    auto resolved = false ? AtomicProviderRegistry::tryResolveAsOf(symbol_, field_,
                                                                   clock.eventTimeNs)
                          : AtomicProviderRegistry::tryResolve(symbol_, field_);
     if (resolved.has_value()) {
