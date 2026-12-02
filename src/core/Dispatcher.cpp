@@ -469,10 +469,17 @@ void Dispatcher::ingest(const std::string& symbol,
     // ENC-1839: this computer's values (notified or written) are warm iff its
     // own declared warm-up is met for this stream.
     tlIngest.warm = needMet(needs[i], before, eventTimeNs);
+    // ENC-1904: and, for a computer that declares its outputs per field, each
+    // value by its own field's warm-up (`ingestWarmFor`).
+    tlIngest.outputs = outputNeeds[i];
+    tlIngest.counted = before.has_value();
+    tlIngest.records = before ? before->records : 0;
+    tlIngest.firstNs = before ? before->firstNs : 0;
     if (auto* c = typedComputers[i]) c->compute(symbol, fields, ctx);
   }
   // Direct computers (addComputer) declare nothing: their values are cold.
   tlIngest.warm = false;
+  tlIngest.outputs = nullptr;
 
   // Computers added directly via addComputer() — kept for tests and code
   // paths that want to inject without the global registry. Snapshot the
@@ -749,7 +756,7 @@ std::optional<Dispatcher::TypeCount> Dispatcher::noteIngested(const std::string&
 
 void Dispatcher::noteComputerWrite(const std::string& symbol, const std::string& field,
                                    std::int64_t eventTimeNs) {
-  const bool warm = (tlIngest.owner == this) && tlIngest.warm;
+  const bool warm = (tlIngest.owner == this) && ingestWarmFor(field);
   std::lock_guard<std::mutex> lk(_warmMx);
   auto sit = _keyWarm.find(symbol);
   if (sit == _keyWarm.end()) {
@@ -794,7 +801,7 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   // THAT computer declares it needs (its count of records of its event type,
   // its span); before that it may be a partial-history value, e.g. an SMA of
   // fewer ticks. Outside an ingest, as warm as the key it names.
-  const bool warm = (tlIngest.owner == this) ? tlIngest.warm
+  const bool warm = (tlIngest.owner == this) ? ingestWarmFor(field)
                                              : derivedWarmAt(symbol, field, eventTimeNs);
   StreamValue out{ symbol, value, 0, eventTimeNs, 0, {}, warm };
   for (auto& node : targets) {
