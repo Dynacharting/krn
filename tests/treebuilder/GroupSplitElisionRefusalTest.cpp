@@ -151,6 +151,15 @@ TEST(GroupSplitElisionRefusal, AnAlreadyDeclaredReadIsStillRefusedInASplit) {
 
 // --- Every position the reader can take inside the child --------------------
 
+// The deliberate over-refusal: a child reader with a fixed `streamKey` that
+// another branch already declared would build per key and emit. Refused anyway,
+// because the split's build would then depend on the rest of the tree.
+TEST(GroupSplitElisionRefusal, AFixedKeyReaderAnotherBranchDeclaredIsStillRefused) {
+  const std::string fixed = R"({"type":"AtomicAccessor","streamKey":"BTC","field":"px"})";
+  expectRefused(R"({"type":"Tee","outputs":[)" + fixed + "," + split(fixed) + "]}",
+                Seal::kElide);
+}
+
 TEST(GroupSplitElisionRefusal, AnExplicitStreamKeyOnTheChildReaderIsRefused) {
   expectRefused(split(R"({"type":"AtomicAccessor","streamKey":"BTC","field":"px"})"),
                 Seal::kElide);
