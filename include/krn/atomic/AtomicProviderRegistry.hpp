@@ -144,6 +144,9 @@ public:
   // `AsOfProviderFn`), so it is replayable only when data triggers
   // the read and its value is a function of the data replayed (D-o). A
   // provider with no declaration makes every tree that reads it unfillable.
+  // ENC-1892: so does a provider declared replayable that registered no
+  // `AsOfProviderFn` — the fill walk requires both, because without the as-of
+  // lookup a bar reads the provider's newest state (look-ahead).
   static void declareFill(const std::string& ns, engine::ComponentFillFn fill) {
     if (!fill) return;
     std::lock_guard<std::mutex> lk(mx());
@@ -175,6 +178,12 @@ public:
     engine::ComponentFillFn fill;            // empty = undeclared
     bool                    registered { false };
     bool                    everRegistered { false };
+    // ENC-1892: the registered provider has an as-of resolve
+    // (`AsOfProviderFn`). The walk treats a provider as fillable only when it
+    // is declared replayable AND has one: without it a fill reads the
+    // provider's newest state, which is look-ahead (refuse, never
+    // approximate).
+    bool                    hasAsOf { false };
   };
   static FillView fillView(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
@@ -182,6 +191,8 @@ public:
     if (auto it = fills().find(ns); it != fills().end()) v.fill = it->second;
     v.registered     = map().count(ns) > 0;
     v.everRegistered = providerNamespaces().count(ns) > 0;
+    if (auto it = map().find(ns); it != map().end())
+      v.hasAsOf = static_cast<bool>(it->second.asOf);
     return v;
   }
 

@@ -96,13 +96,27 @@ private:
   EventComputerRegistry::Table saved_;
 };
 
+// A provider with its as-of lookup (ENC-1892: a fillable provider needs one).
+void registerAsOfProvider(const std::string& ns, double v,
+                          krn::engine::ComponentFillFn fill = {}) {
+  AtomicProviderRegistry::registerNamespace(
+      ns, [v](const std::string&, const std::string&) { return v; },
+      [v](const std::string&, const std::string&, std::int64_t) { return v; },
+      std::move(fill));
+}
+
 // A provider namespace for one test, forgotten entirely (provider, declaration
-// and the record that it had one) after.
+// and the record that it had one) after. It implements the as-of lookup unless
+// `withAsOf` is false.
 class ScopedProvider {
 public:
-  explicit ScopedProvider(std::string ns) : ns_(std::move(ns)) {
-    AtomicProviderRegistry::registerNamespace(
-        ns_, [](const std::string&, const std::string&) { return 1.0; });
+  explicit ScopedProvider(std::string ns, bool withAsOf = true) : ns_(std::move(ns)) {
+    if (withAsOf) {
+      registerAsOfProvider(ns_, 1.0);
+    } else {
+      AtomicProviderRegistry::registerNamespace(
+          ns_, [](const std::string&, const std::string&) { return 1.0; });
+    }
   }
   ~ScopedProvider() { AtomicProviderRegistry::forgetNamespaceForTest(ns_); }
   const std::string& ns() const { return ns_; }
@@ -927,8 +941,7 @@ TEST(FillabilityTest, WithdrawnReplayableProviderIsRefusedUntilRegisteredAgain) 
   ScopedComputers computers;
   const std::string ns = uniqueName("fillbook");
   auto rq = parse(bookTree(ns));
-  auto fn = [](const std::string&, const std::string&) { return 1.0; };
-  AtomicProviderRegistry::registerNamespace(ns, fn,
+  registerAsOfProvider(ns, 1.0,
       krn::engine::ComponentFillFn{[](const krn::util::Config&) {
         return FillDeclaration::replayableWith();
       }});
