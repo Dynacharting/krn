@@ -54,9 +54,9 @@ namespace krn::nodes {
 ///     in the key's own units and dtype — the event-time key as INT64
 ///     nanoseconds of event time, the others as their own nodes stamped them;
 ///   * or nothing, when the tree declares no keys, or when a declared key has
-///     no valid value on this value. The second is a defect in the tree (a
-///     join or Worker that cannot carry a plugin's key, see `StreamValue`),
-///     never a silent wrong key: it is counted (`responder.key_missing`) and
+///     no valid value on this value. The second is a defect (a node that
+///     dropped a plugin's key, or a bucket at the 0 sentinel), never a
+///     silent wrong key: it is counted (`responder.key_missing`) and
 ///     logged once per Responder naming the key, and the value still goes out
 ///     with no `keyValues`, so a consumer that needs them refuses it loudly.
 ///

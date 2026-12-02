@@ -876,7 +876,8 @@ TEST(ClientSessionTest, KeyedUpdateFrameCarriesEveryDeclaredKeyInAckOrder) {
 
   stream.write(asio::buffer(
     R"({"type":"subscribe","requests":[{"id":"r-kv2","streamKey":"KV2LIVE","field":"px",)"
-    R"("pipeline":[{"type":")" + depth + R"("}]}]})"));
+    // The Expr hop proves a one-value transform carries the plugin's key on.
+    R"("pipeline":[{"type":")" + depth + R"("},{"type":"Expr","expr":{"ref":"value"}}]}]})"));
   const std::string ack = readUntilType(stream, "subscribed", std::chrono::seconds(2));
   rapidjson::Document a;
   a.Parse(ack.c_str());
