@@ -110,8 +110,9 @@ void AtomicAccessor::declareAsOfLookback(const AsOfDemand& demand) {
     std::lock_guard<std::mutex> lk(mx_);
     if (stopping_.load(std::memory_order_acquire)) return;
     lookbacks_.reserve(lookbacks_.size() + 1);   // a throw here leaves nothing declared
-    store_->declareLookback(symbol_, field_, demand.lookbackNs);
-    lookbacks_.push_back(demand.lookbackNs);
+    // ENC-1871: kept back to the clock's floor when it names one.
+    store_->declareLookback(symbol_, field_, demand.lookbackNs, demand.floor);
+    lookbacks_.emplace_back(demand.lookbackNs, demand.floor);
   }
   if (demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
   asOf_.store(true, std::memory_order_release);
@@ -119,7 +120,7 @@ void AtomicAccessor::declareAsOfLookback(const AsOfDemand& demand) {
 
 void AtomicAccessor::shutdown() noexcept {
   stopping_.store(true, std::memory_order_release);
-  std::vector<std::int64_t> declared;
+  std::vector<std::pair<std::int64_t, std::shared_ptr<const AsOfFloor>>> declared;
   {
     std::lock_guard<std::mutex> lk(mx_);
     downstream_.reset();
@@ -127,9 +128,9 @@ void AtomicAccessor::shutdown() noexcept {
   }
   // ENC-1870: withdraw this node's as-of declarations, so the key collapses
   // back to one latest-arrival slot once no live declarer remains.
-  for (std::int64_t ns : declared) {
+  for (const auto& [ns, floor] : declared) {
     try {
-      store_->withdrawLookback(symbol_, field_, ns);
+      store_->withdrawLookback(symbol_, field_, ns, floor);
     } catch (...) {
       // noexcept: an allocation failure here leaves the declaration in place
       // (the ENC-1841 behaviour), never terminates.
