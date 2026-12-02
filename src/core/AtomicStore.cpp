@@ -356,14 +356,17 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
     for (const auto& [key, val] : fields) {
       Slot* s = slotForWrite(fm, streamKey, key);
       if (!s) continue;
-      if (const std::size_t d = write(*s, val, eventTimeNs); d != 0) {
+      bool pruned = false;
+      if (const std::size_t d = write(*s, val, eventTimeNs, &pruned); d != 0) {
         capDrops += d;
         if (!capField) capField = &key;
       }
+      if (pruned) latePruned.push_back(&key);
       if (watched) collectWatchers(streamKey, key, watchers);
     }
   }
   if (capField) countCapDrops(capDrops, streamKey, *capField);   // ENC-1870
+  for (const std::string* k : latePruned) countLateWritePruned(streamKey, *k);
   // ENC-1869: one call per distinct watcher for the whole batch, outside the
   // lock, so a watcher may read the store.
   if (!deferred) notify(watchers, eventTimeNs);
@@ -460,15 +463,24 @@ void AtomicStore::setDerivedAt(
   if (!deferred) notify(watchers, changedAtNs != 0 ? changedAtNs : versions.front().first);
 }
 
-std::vector<std::pair<std::string, std::int64_t>>
+std::vector<std::pair<std::string, AsOfRetention>>
 AtomicStore::declaredLookbacks(const std::string& streamKey) const {
-  std::vector<std::pair<std::string, std::int64_t>> out;
+  std::vector<std::pair<std::string, AsOfRetention>> out;
   std::shared_lock lock(_mutex);
   auto it = _lookbacks.find(streamKey);
   if (it == _lookbacks.end()) return out;
   for (const auto& [field, live] : it->second)
-    if (!live.empty()) out.emplace_back(field, *live.rbegin());   // the widest
+    if (!live.empty()) out.emplace_back(field, retentionOf(live));
   return out;
+}
+
+AsOfRetention AtomicStore::retention(const std::string& streamKey,
+                                     const std::string& field) const {
+  std::shared_lock lock(_mutex);
+  auto lk = _lookbacks.find(streamKey);
+  if (lk == _lookbacks.end()) return {};
+  auto f = lk->second.find(field);
+  return f == lk->second.end() ? AsOfRetention{} : retentionOf(f->second);
 }
 
 std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
@@ -480,36 +492,43 @@ std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
                   _writersQueued.load(std::memory_order_acquire) != 0; ++i) {
     std::this_thread::yield();
   }
-  std::shared_lock lock(_mutex);
-  auto skIt = _data.find(streamKey);
-  if (skIt == _data.end()) return std::nullopt;
-  auto it = skIt->second.find(field);
-  if (it == skIt->second.end()) return std::nullopt;
-  if (keyExists) *keyExists = true;
-  const Slot& s = it->second;
-  if (s.lookbackNs < 0 || eventTimeNs == 0 || s.versions.empty()) return s.value;
-  // The newest version at or before `eventTimeNs`.
-  auto pos = std::upper_bound(
-      s.versions.begin(), s.versions.end(), eventTimeNs,
-      [](std::int64_t t, const auto& v) { return t < v.first; });
-  if (pos != s.versions.begin()) return std::prev(pos)->second;
-  // Older than every kept version. If none was ever pruned the key truly had
-  // no value then. If some were, the asker lags this key's writer by more
-  // than the lookback: answer with the oldest kept (it may be newer than
-  // asked — the documented limit) rather than go silent.
-  if (s.pruned) return s.versions.front().second;
+  bool unknown = false;
+  {
+    std::shared_lock lock(_mutex);
+    auto skIt = _data.find(streamKey);
+    if (skIt == _data.end()) return std::nullopt;
+    auto it = skIt->second.find(field);
+    if (it == skIt->second.end()) return std::nullopt;
+    if (keyExists) *keyExists = true;
+    const Slot& s = it->second;
+    if (s.lookbackNs < 0 || eventTimeNs == 0 || s.versions.empty()) return s.value;
+    // The newest version at or before `eventTimeNs`.
+    auto pos = std::upper_bound(
+        s.versions.begin(), s.versions.end(), eventTimeNs,
+        [](std::int64_t t, const auto& v) { return t < v.first; });
+    if (pos != s.versions.begin()) return std::prev(pos)->second;
+    // Older than every kept version. If none was ever dropped the key truly
+    // had no value then. If some were, the version in force then is gone:
+    // the answer is UNKNOWN — never the oldest kept, which is newer than
+    // asked (ENC-1871, refuse never approximate). Empty, with the key known,
+    // so no provider fills it in; counted and warned below.
+    unknown = s.pruned;
+  }
+  if (unknown) countUnknownRead(streamKey, field, eventTimeNs);
   return std::nullopt;
 }
 
 void AtomicStore::declareLookback(const std::string& streamKey, const std::string& field,
-                                  std::int64_t lookbackNs) {
+                                  std::int64_t lookbackNs,
+                                  std::shared_ptr<const AsOfFloor> floor) {
   if (lookbackNs < 0) return;
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
   auto& live = _lookbacks[streamKey][field];
-  live.insert(lookbackNs);                 // one reference (ENC-1870)
-  const std::int64_t declared = *live.rbegin();
+  live.push_back(Decl{lookbackNs, std::move(floor)});   // one reference (ENC-1870)
+  const std::int64_t declared = widestOf(live);
+  AsOfRetention kept = retentionOf(live);
   _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
   auto skIt = _data.find(streamKey);
   if (skIt == _data.end()) return;
@@ -525,12 +544,15 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
     // time gets this oldest kept version, as after pruning.
     s.pruned = s.valueEventNs != 0;
   }
+  // A new declaration only keeps more (its cutoff joins the minimum).
   s.lookbackNs = declared;
+  s.retention  = std::move(kept);
 }
 
 // ENC-1870. See the header: a declaration lives as long as its declarer.
 void AtomicStore::withdrawLookback(const std::string& streamKey, const std::string& field,
-                                   std::int64_t lookbackNs) {
+                                   std::int64_t lookbackNs,
+                                   const std::shared_ptr<const AsOfFloor>& floor) {
   if (lookbackNs < 0) return;
   std::size_t capDrops = 0;
   {
@@ -541,12 +563,16 @@ void AtomicStore::withdrawLookback(const std::string& streamKey, const std::stri
     if (lk == _lookbacks.end()) return;
     auto f = lk->second.find(field);
     if (f == lk->second.end()) return;
-    auto one = f->second.find(lookbackNs);
-    if (one == f->second.end()) return;      // never declared: nothing to withdraw
-    f->second.erase(one);
+    auto& live = f->second;
+    auto one = std::find_if(live.begin(), live.end(), [&](const Decl& d) {
+      return d.lookbackNs == lookbackNs && d.floor == floor;
+    });
+    if (one == live.end()) return;           // never declared: nothing to withdraw
+    live.erase(one);
     _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
-    const std::int64_t remaining = f->second.empty() ? -1 : *f->second.rbegin();
-    if (f->second.empty()) {
+    const std::int64_t remaining = widestOf(live);
+    AsOfRetention kept = retentionOf(live);
+    if (live.empty()) {
       lk->second.erase(f);
       if (lk->second.empty()) _lookbacks.erase(lk);
     }
@@ -555,8 +581,8 @@ void AtomicStore::withdrawLookback(const std::string& streamKey, const std::stri
     auto it = skIt->second.find(field);
     if (it == skIt->second.end()) return;
     Slot& s = it->second;
-    if (s.lookbackNs == remaining) return;   // a narrower one went; the widest stays
     s.lookbackNs = remaining;
+    s.retention  = std::move(kept);
     if (remaining < 0) {
       // No declarer left: back to the single latest-arrival slot. `value` and
       // `valueEventNs` already hold the latest arrival.
@@ -603,7 +629,7 @@ std::int64_t AtomicStore::lookbackNs(const std::string& streamKey,
   auto lk = _lookbacks.find(streamKey);
   if (lk == _lookbacks.end()) return -1;
   auto f = lk->second.find(field);
-  return f == lk->second.end() || f->second.empty() ? -1 : *f->second.rbegin();
+  return f == lk->second.end() ? -1 : widestOf(f->second);
 }
 
 std::size_t AtomicStore::versionCount(const std::string& streamKey,
