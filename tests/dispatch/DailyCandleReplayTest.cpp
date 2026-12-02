@@ -113,7 +113,7 @@ std::string ohlc(const char* window) {
 const std::string kOhlc1d = ohlc(R"({"type":"TumblingWindow","periodMs":86400000})");
 const std::string kOhlc1w = ohlc(R"({"type":"TumblingWindow","periodMs":604800000})");
 
-struct Run {
+struct Eval {
   std::string      error;   // the build's refusal, if any
   std::vector<OutputKey> keys;
   std::vector<Bar> bars;
@@ -121,8 +121,8 @@ struct Run {
 
 // One pool-less evaluation: build `json`, replay ticks at offsets `ts` (ms
 // from kT0Ms), return what the terminal saw.
-Run replay(const std::string& json, const std::vector<std::int64_t>& ts) {
-  Run run;
+Eval replay(const std::string& json, const std::vector<std::int64_t>& ts) {
+  Eval run;
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
   tree::Deps deps;
@@ -197,7 +197,7 @@ std::vector<Bar> expectedBars(const std::vector<std::int64_t>& ts, std::int64_t 
 // ─── 1d OHLC: builds, declares its grid, fills correctly over days ─────────
 
 TEST(DailyCandleReplay, ADailyOhlcTreeBuildsAndDeclaresADayGrid) {
-  const Run r = replay(kOhlc1d, {});
+  const Eval r = replay(kOhlc1d, {});
   ASSERT_EQ(r.error, "") << "a 1d OHLC must build (ENC-1778 found it refused)";
   ASSERT_EQ(r.keys.size(), 1u) << "the 1d window declares its event-time key";
   ASSERT_TRUE(r.keys[0].grid.has_value());
@@ -207,7 +207,7 @@ TEST(DailyCandleReplay, ADailyOhlcTreeBuildsAndDeclaresADayGrid) {
 TEST(DailyCandleReplay, ADailyOhlcFillsOneExactBarPerDayOverAWeek) {
   // Seven whole days plus the first tick of the eighth, which closes day 7.
   const auto ts  = every(0, 7 * kDayMs);
-  const Run   r  = replay(kOhlc1d, ts);
+  const Eval   r  = replay(kOhlc1d, ts);
   ASSERT_EQ(r.error, "");
   const auto want = expectedBars(ts, kDayMs);
   ASSERT_EQ(want.size(), 7u);
@@ -226,9 +226,9 @@ TEST(DailyCandleReplay, ADailyOhlcFillsOneExactBarPerDayOverAWeek) {
 // day on, its bars are the full run's bars exactly (the grid is epoch-aligned,
 // D-f), and its first bar — the partial day — is the only one that differs.
 TEST(DailyCandleReplay, ALaterStartReproducesTheFullRunsDailyBars) {
-  const Run full = replay(kOhlc1d, every(0, 10 * kDayMs));
+  const Eval full = replay(kOhlc1d, every(0, 10 * kDayMs));
   const std::int64_t warmup = 2 * kDayMs + 13 * kStepMs;   // day 2, 04:20
-  const Run part = replay(kOhlc1d, every(warmup, 10 * kDayMs));
+  const Eval part = replay(kOhlc1d, every(warmup, 10 * kDayMs));
   ASSERT_EQ(full.error, "");
   ASSERT_EQ(part.error, "");
   ASSERT_EQ(full.bars.size(), 10u);
@@ -241,7 +241,7 @@ TEST(DailyCandleReplay, ALaterStartReproducesTheFullRunsDailyBars) {
 
 TEST(DailyCandleReplay, AWeeklyOhlcFillsOneExactBarPerGridWeek) {
   const auto ts = every(0, 22 * kDayMs);
-  const Run  r  = replay(kOhlc1w, ts);
+  const Eval  r  = replay(kOhlc1w, ts);
   ASSERT_EQ(r.error, "") << "a 1w OHLC must build";
   ASSERT_EQ(r.keys.size(), 1u);
   EXPECT_EQ(r.keys[0].grid->i64, kWeekMs * kMsNs);
@@ -253,12 +253,12 @@ TEST(DailyCandleReplay, AWeeklyOhlcFillsOneExactBarPerGridWeek) {
 
 TEST(DailyCandleReplay, BucketTimeAndIntervalPulseOncePerDay) {
   const auto ts = every(0, 5 * kDayMs);
-  const Run bt = replay(R"({
+  const Eval bt = replay(R"({
     "key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":86400000,
             "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}
   })", ts);
-  const Run iv = replay(R"({
+  const Eval iv = replay(R"({
     "key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"Interval","ms":86400000,
             "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}
@@ -290,7 +290,7 @@ TEST(DailyCandleReplay, ATickLateWithinADayUpdatesItsOwnDailyBar) {
   ASSERT_NE(at, ts.end());
   ts.insert(at + 1, late);
 
-  const Run r = replay(kOhlc1d, ts);
+  const Eval r = replay(kOhlc1d, ts);
   ASSERT_EQ(r.error, "");
   const auto want = expectedBars(ts, kDayMs);   // day 0 includes the straggler
   ASSERT_EQ(want.size(), 3u);
@@ -336,7 +336,7 @@ TEST(DailyCandleReplay, APeriodPastTheRepresentationBoundIsStillRefused) {
           R"(","ms":)" + ms +
           R"(,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})";
     };
-    const Run bad = replay(tree(over), {});
+    const Eval bad = replay(tree(over), {});
     EXPECT_NE(bad.error.find(type + ": '" + key + "' exceeds maximum"), std::string::npos)
         << type << ": " << bad.error;
     EXPECT_EQ(replay(tree(max), {}).error, "") << type << " at exactly the bound";
