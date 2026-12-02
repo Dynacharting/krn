@@ -20,6 +20,7 @@
 #include "krn/nodes/Responder.hpp"
 
 #include <gtest/gtest.h>
+#include <iostream>
 #include <rapidjson/document.h>
 
 #include <algorithm>
@@ -375,6 +376,27 @@ TEST(JoinReSentBucket, ARollupAfterAPackOnUpdateLandsEachKeyInItsOwnBucket) {
   const auto f = run(kJson, fill);
   EXPECT_EQ(f.merged().at(kT0Ms), "100");
   EXPECT_EQ(f.merged().at(kT0Ms + 5 * kMinMs), "400");
+}
+
+// ENC-1855 repro: px is sparse, so p's clock sits at 0:10 while q's runs on to
+// 3:50. A px straggler at 0:20 is inside p's own lateness; p re-sends minute 0.
+TEST(JoinReSentBucket, Enc1855Repro) {
+  constexpr const char* kJson =
+    R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[
+        {"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}},
+        {"type":"Field","name":"p"},
+        {"type":"TumblingWindow","periodMs":60000,"latenessMs":180000},
+        {"type":"VectorReducer","fn":"last"}]}})";
+  const std::vector<Tick> live = {
+    {10'000, 1, 1}, {70'000, std::nullopt, 2}, {130'000, std::nullopt, 3},
+    {230'000, std::nullopt, 4},
+    {20'000, 7, std::nullopt},                          // straggler
+    {300'000, 2, 5}};
+  const auto l = run(kJson, live);
+  const auto f = run(kJson, inEventTimeOrder(live));
+  for (const auto& [k, v] : f.merged()) std::cout << "fill " << (k - kT0Ms) / kMinMs << " " << v << "\n";
+  for (const auto& [k, v] : l.merged()) std::cout << "live " << (k - kT0Ms) / kMinMs << " " << v << "\n";
+  EXPECT_EQ(l.merged(), f.merged());
 }
 
 // Review finding (ENC-1847): a keyed tuple's values are consumed by the
