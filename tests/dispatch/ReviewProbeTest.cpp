@@ -216,3 +216,59 @@ TEST(ReviewProbe, FuzzNoLookAhead) {
   printf("fuzz: %d runs, %d look-ahead emissions\n", total, totalLA);
   EXPECT_EQ(totalLA, 0) << firstLA;
 }
+
+// P5: live == fill when nothing can be dropped (lateness beyond every delay).
+TEST(ReviewProbe, FuzzLiveEqualsFill) {
+  std::mt19937_64 rng(777);
+  int runs = 0, bad = 0; std::string firstBad;
+  for (int iter = 0; iter < 300; ++iter) {
+    const int mode = iter % 4;   // 0 ETH vol, 1 BTC qty, 2 ETH max, 3 ETH min
+    std::vector<std::pair<std::int64_t, Tick>> arr;
+    const std::int64_t maxDelayBtc = static_cast<std::int64_t>(rng() % 120'000);
+    const std::int64_t maxDelayOther = static_cast<std::int64_t>(rng() % 240'000);
+    const std::int64_t aheadOther = static_cast<std::int64_t>(rng() % 300'000);
+    for (std::int64_t ms = 0; ms < 600'000; ms += 2 * (500 + static_cast<std::int64_t>(rng() % 4'500))) {
+      std::int64_t d = (rng() % 5 == 0) ? static_cast<std::int64_t>(rng() % (maxDelayBtc + 1)) : 0;
+      arr.push_back({ms + d, {"BTC", ms, {{"px", 1}}}});
+    }
+    for (std::int64_t ms = 1; ms < 600'000; ms += 2 * (250 + static_cast<std::int64_t>(rng() % 3'500))) {
+      std::int64_t d = (rng() % 4 == 0) ? static_cast<std::int64_t>(rng() % (maxDelayOther + 1)) : 0;
+      std::int64_t arrival = ms - aheadOther + d;
+      if (mode == 1) arr.push_back({arrival, {"BTC", ms, {{"qty", double(ms)}}}});
+      else arr.push_back({arrival, {"ETH", ms, {{"vol", double(ms)}}}});
+    }
+    std::stable_sort(arr.begin(), arr.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<Tick> live;
+    for (auto& [a, t] : arr) live.push_back(t);
+    live.push_back({"BTC", 2'000'000, {{"px", 1}}});
+    std::vector<Tick> fill = live;
+    std::stable_sort(fill.begin(), fill.end(), [](const Tick& a, const Tick& b) { return a.ms < b.ms; });
+    const std::string field = mode == 1 ? "qty" : mode == 2 ? "max" : mode == 3 ? "min" : "vol";
+    const std::string sym = mode == 1 ? "BTC" : "ETH";
+    std::vector<std::string> js = {bucketJson("BucketTime", sym, field, 1'500'000)};
+    if (mode >= 2) {
+      js.push_back(R"({"key":2,"streamKey":"ETH","field":"vol"})");
+      js.push_back(R"({"key":3,"streamKey":"ETH","field":")" + field + R"("})");
+    }
+    auto l = runJson(js, live);
+    auto f = runJson(js, fill);
+    ++runs;
+    bool ok = l.merged.size() == f.merged.size();
+    std::string why;
+    for (auto& [b, wv] : f.merged) {
+      auto it = l.merged.find(b);
+      if (it == l.merged.end()) { ok = false; why = "missing bar " + std::to_string(b - kT0Ms); break; }
+      if (it->second.second != wv.second) {
+        ok = false;
+        why = "bar " + std::to_string(b - kT0Ms) + " live=" + std::to_string(it->second.second) +
+              " fill=" + std::to_string(wv.second) + " unknown=" + std::to_string(l.unknown) +
+              " latePruned=" + std::to_string(l.latePruned);
+        break;
+      }
+    }
+    if (!ok) { ++bad; if (firstBad.empty()) firstBad = "iter " + std::to_string(iter) + " mode " + std::to_string(mode) + ": " + why + " sizes " + std::to_string(l.merged.size()) + "/" + std::to_string(f.merged.size()); }
+  }
+  printf("live==fill: %d runs, %d mismatching\n", runs, bad);
+  EXPECT_EQ(bad, 0) << firstBad;
+}
