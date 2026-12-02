@@ -394,37 +394,43 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
 void AtomicStore::withdrawLookback(const std::string& streamKey, const std::string& field,
                                    std::int64_t lookbackNs) {
   if (lookbackNs < 0) return;
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
-  auto lk = _lookbacks.find(streamKey);
-  if (lk == _lookbacks.end()) return;
-  auto f = lk->second.find(field);
-  if (f == lk->second.end()) return;
-  auto one = f->second.find(lookbackNs);
-  if (one == f->second.end()) return;      // never declared: nothing to withdraw
-  f->second.erase(one);
-  const std::int64_t remaining = f->second.empty() ? -1 : *f->second.rbegin();
-  if (f->second.empty()) {
-    lk->second.erase(f);
-    if (lk->second.empty()) _lookbacks.erase(lk);
+  std::size_t capDrops = 0;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    auto lk = _lookbacks.find(streamKey);
+    if (lk == _lookbacks.end()) return;
+    auto f = lk->second.find(field);
+    if (f == lk->second.end()) return;
+    auto one = f->second.find(lookbackNs);
+    if (one == f->second.end()) return;      // never declared: nothing to withdraw
+    f->second.erase(one);
+    const std::int64_t remaining = f->second.empty() ? -1 : *f->second.rbegin();
+    if (f->second.empty()) {
+      lk->second.erase(f);
+      if (lk->second.empty()) _lookbacks.erase(lk);
+    }
+    auto skIt = _data.find(streamKey);
+    if (skIt == _data.end()) return;
+    auto it = skIt->second.find(field);
+    if (it == skIt->second.end()) return;
+    Slot& s = it->second;
+    if (s.lookbackNs == remaining) return;   // a narrower one went; the widest stays
+    s.lookbackNs = remaining;
+    if (remaining < 0) {
+      // No declarer left: back to the single latest-arrival slot. `value` and
+      // `valueEventNs` already hold the latest arrival.
+      s.versions.clear();
+      s.versions.shrink_to_fit();
+      s.pruned = false;
+      return;
+    }
+    // Narrower now: drop what only the withdrawn declaration kept. The cap's
+    // share is counted (non-zero only if the cap was lowered since the write).
+    capDrops = prune(s);
   }
-  auto skIt = _data.find(streamKey);
-  if (skIt == _data.end()) return;
-  auto it = skIt->second.find(field);
-  if (it == skIt->second.end()) return;
-  Slot& s = it->second;
-  if (s.lookbackNs == remaining) return;   // a narrower one went; the widest stays
-  s.lookbackNs = remaining;
-  if (remaining < 0) {
-    // No declarer left: back to the single latest-arrival slot. `value` and
-    // `valueEventNs` already hold the latest arrival.
-    s.versions.clear();
-    s.versions.shrink_to_fit();
-    s.pruned = false;
-    return;
-  }
-  prune(s);   // narrower now: drop what only the withdrawn declaration kept
+  countCapDrops(capDrops, streamKey, field);
 }
 
 std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
