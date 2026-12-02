@@ -203,3 +203,110 @@ TEST(RollupLateness, ReachPassesThroughANonBucketingStage) {
 TEST(RollupLateness, LongerUpstreamOnlyMatters) {
   EXPECT_TRUE(run(rollup(1'000, 600'000), {}).has_value());
 }
+
+// ---------------------------------------------------------------------------
+// The bound assumes every value reaching the window came through the
+// re-sending window's clock. A window keeps one event-time clock for all
+// symbols, so values that advanced separately can carry it ahead of the
+// re-sending window by a gap nothing declares, and no lateness is enough
+// (found by the ENC-1853 review; each built before, with live != fill).
+
+namespace {
+
+// A fast symbol every second to 400 s; a slow one to 100 s, then 130.5 s; then
+// a straggler for the slow one at 80.9 s, inside its window's 60 s lateness.
+std::vector<Tick> skewTicks(const std::string& fast, const std::string& slow) {
+  std::vector<Tick> t;
+  for (std::int64_t s = 0; s <= 400; ++s) {
+    t.push_back({s * 1000 + 200, static_cast<double>(s), fast});
+    if (s <= 100) t.push_back({s * 1000 + 500, static_cast<double>(s), slow});
+    if (s == 130) t.push_back({130'500, 130.0, slow});
+  }
+  t.push_back({80'900, -100'000.0, slow});
+  return t;
+}
+
+void expectRefusedNotDroppedLive(const std::string& json, const std::vector<Tick>& ticks,
+                                 const char* needle) {
+  std::string why;
+  const auto live = run(json, ticks, &why);
+  const auto fill = run(json, inEventTimeOrder(ticks));
+  ASSERT_EQ(live.has_value(), fill.has_value());
+  if (live) {
+    EXPECT_EQ(*live, *fill) << "live dropped what the fill keeps";
+    ADD_FAILURE() << "expected a build refusal";
+    return;
+  }
+  EXPECT_NE(why.find(needle), std::string::npos) << why;
+}
+
+std::string groupSplitRollup(const char* downLateness) {
+  return std::string(
+      R"({"key":1,"streamKey":"AAPL","field":"px","node":{"type":"Chain","stages":[)"
+      R"({"type":"Listener","streamKey":"AAPL","field":"px"},)"
+      R"({"type":"Listener","streamKey":"MSFT","field":"px"},)"
+      R"({"type":"GroupSplit","child":{"type":"Chain","stages":[)"
+      R"({"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
+      R"({"type":"VectorReducer","fn":"last"}]}},)"
+      R"({"type":"TumblingWindow","periodMs":60000)") + downLateness +
+      R"(},{"type":"VectorReducer","fn":"sum"}]}})";
+}
+
+} // namespace
+
+// Was: MSFT bucket 60000, fill -96800, live 3280 — at the default downstream
+// lateness and at four times the upstream's alike.
+TEST(RollupLateness, RollupOverPerSymbolWindowsIsRefused) {
+  for (const char* down : {"", R"(,"latenessMs":240000)"})
+    expectRefusedNotDroppedLive(groupSplitRollup(down), skewTicks("AAPL", "MSFT"),
+                                "one window and one event-time clock per symbol");
+}
+
+// Was: BTC bucket 60000, fill -96800, live 3280.
+TEST(RollupLateness, RawSourceMergedBesideTheReSendsIsRefused) {
+  const std::string json =
+      R"({"key":1,"streamKey":"BTC","field":"px","pipeline":[)"
+      R"({"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
+      R"({"type":"VectorReducer","fn":"last"},)"
+      R"({"type":"Listener","streamKey":"ETH","field":"px"},)"
+      R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":240000},)"
+      R"({"type":"VectorReducer","fn":"sum"}]})";
+  expectRefusedNotDroppedLive(json, skewTicks("ETH", "BTC"), "a raw source merged beside it");
+}
+
+// Two windows joined, then rolled up: the inputs advance separately.
+TEST(RollupLateness, RollupOverAJoinOfWindowsIsRefused) {
+  auto windowed = [](const char* sym) {
+    return std::string(R"({"type":"Chain","stages":[{"type":"Listener","streamKey":")") + sym +
+           R"(","field":"px"},{"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
+           R"({"type":"VectorReducer","fn":"last"}]})";
+  };
+  const std::string json =
+      R"({"key":1,"streamKey":"AAPL","field":"px","node":{"type":"Chain","stages":[)"
+      R"({"type":"Aggregate","by":"none","arity":2,"inputs":[)" + windowed("AAPL") + "," +
+      windowed("MSFT") + R"(]},)"
+      R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":240000},)"
+      R"({"type":"VectorReducer","fn":"sum"}]}})";
+  std::string why;
+  EXPECT_FALSE(run(json, {}, &why).has_value());
+  EXPECT_NE(why.find("ENC-1853"), std::string::npos) << why;
+}
+
+// The single-symbol rollup at equal lateness still builds: live == fill.
+TEST(RollupLateness, SingleSymbolEqualLatenessBuildsAndLiveEqualsFill) {
+  const std::string json =
+      R"({"key":1,"streamKey":"BTC","field":"px","pipeline":[)"
+      R"({"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
+      R"({"type":"VectorReducer","fn":"last"},)"
+      R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":60000},)"
+      R"({"type":"VectorReducer","fn":"sum"}]})";
+  std::vector<Tick> ticks;
+  for (std::int64_t s = 0; s <= 400; ++s) ticks.push_back({s * 1000 + 200, static_cast<double>(s)});
+  ticks.push_back({355'900, -100'000.0});   // inside 60 s of 400.2 s
+  ticks.push_back({460'500, 0.5});
+  const auto live = run(json, ticks);
+  const auto fill = run(json, inEventTimeOrder(ticks));
+  ASSERT_TRUE(live.has_value());
+  ASSERT_TRUE(fill.has_value());
+  EXPECT_EQ(*live, *fill);
+}
