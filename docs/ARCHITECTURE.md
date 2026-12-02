@@ -270,7 +270,7 @@ return krn::host::hostMain(argc, argv, opts);
 - Registers the `ReferenceComputer` factory for `reference.tick` on `reg.computers`, so each `Dispatcher` gets its own computer.
 - Creates its timer on `reg.io`. `start()` arms it: every `tickMs` it emits a `reference.tick` event on stream `REF` whose `sample` field is `sampleBase + n`.
 
-`ReferenceComputer` (`plugins/reference/include/krn/reference/ReferenceComputer.hpp`) is deterministic and history-dependent: per stream it writes the running sum and sum of squares of `sample` to `reference.sum` / `reference.sumsq`, NaN during a 3-event warm-up. Its header declares the output shape so tests assert it by name. `SyntheticConnector` emits `synthetic.tick` on `SYN` and writes `synthetic.sin` / `synthetic.cos`.
+`ReferenceComputer` (`plugins/reference/include/krn/reference/ReferenceComputer.hpp`) is deterministic and history-dependent: per stream it writes the running sum and sum of squares of `sample` to `reference.sum` / `reference.sumsq`, NaN during a 3-event warm-up, in event-time order: a late event is inserted at its own time and every later version rewritten (ENC-1843). Its header declares the output shape so tests assert it by name. `SyntheticConnector` emits `synthetic.tick` on `SYN` and writes `synthetic.sin` / `synthetic.cos`.
 
 ## 6. Adding a new connector (cookbook)
 
@@ -302,7 +302,7 @@ Concrete recipe to add a connector named `cool`:
 
    - **Custom atomic namespace:** `AtomicProviderRegistry::registerNamespace("cool", ...)`.
    - **Custom node type:** `engine::NodeTypeRegistry::registerNodeType("CoolNode", builder)`. JSON trees can now specify `"type":"CoolNode"`.
-   - **Per-event computation:** write a class that implements `engine::IEventComputer` — one method, `compute(const std::string& symbol, const engine::FieldSource& fields, ComputeContext&)`; read your inputs through `fields.tryGetNumber(name, out)` and your computer works on BOTH ingress paths with no further work (§3, "Two ingress shapes"). Register a factory with `reg.computers->registerFactory(type, ...)`, or `reg.dispatcher->addComputer(...)` for a per-instance add.
+   - **Per-event computation:** write a class that implements `engine::IEventComputer` — one method, `compute(const std::string& symbol, const engine::FieldSource& fields, ComputeContext&)`; read your inputs through `fields.tryGetNumber(name, out)` and your computer works on BOTH ingress paths with no further work (§3, "Two ingress shapes"). Register a factory with `reg.computers->registerFactory(type, ...)`, or `reg.dispatcher->addComputer(...)` for a per-instance add. **Write the store through `ComputeContext::setAt` / `setVersions`, never `ctx.store->set`** (ENC-1843): a bar is re-read as of its own event time, and an untimed write would leak a late tick into it. A value from earlier ticks (a running sum) is kept in event-time order and its later versions rewritten after a late tick; `ReferenceComputer` is the worked example. Declare it with the factory's `FillDeclaration` (`.writingAsOf()`): a computer that does not is refused for fill and for any live tree whose clock re-reads bars (`IEventComputer.hpp`, `FillDeclaration.hpp`).
    - **Ingress source:** register a factory on `reg.ingress` and name its kind in `ingress.N.kind`, or build a timer/client against `reg.io` and arm it in `start()`.
 
 4. **Add one factory to the binary's `HostOptions::connectors`:**

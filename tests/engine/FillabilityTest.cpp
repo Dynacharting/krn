@@ -111,7 +111,10 @@ private:
   std::string ns_;
 };
 
-void registerComputer(const std::string& name, FillDeclaration d) {
+// NoopComputer writes nothing, so it keeps ENC-1843's as-of write contract:
+// declared `asOfWrites` unless a test says otherwise.
+void registerComputer(const std::string& name, FillDeclaration d, bool asOfWrites = true) {
+  d.asOfWrites = asOfWrites;
   EventComputerRegistry::registerFactory(
       "fill.test", name,
       [](const krn::util::Config&) { return std::make_unique<NoopComputer>(); },
@@ -229,6 +232,21 @@ TEST(FillabilityTest, UndeclaredEventComputerIsNamed) {
   ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
   EXPECT_EQ(a.refusals[0].culprit,
             "event computer #0 for event type 'fill.test' (unnamed)");
+}
+
+// ENC-1843 (chart-fill SPEC M6): a replayable computer that does not write by
+// event time is exact in the fill and not in live, so it is refused, named.
+TEST(FillabilityTest, ComputerNotWritingAsOfIsRefused) {
+  ScopedComputers computers;
+  registerComputer("test.arrival", FillDeclaration::replayableWith(), /*asOfWrites=*/false);
+  registerComputer("test.asof", FillDeclaration::replayableWith());
+  auto rq = parse(R"({"streamKey":"S","field":"price"})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit,
+            "event computer 'test.arrival' for event type 'fill.test'");
+  EXPECT_NE(a.refusals[0].reason.find("asOfWrites"), std::string::npos)
+      << a.refusals[0].reason;
 }
 
 // D-o: a component that touches a wall clock declares itself not replayable,

@@ -85,8 +85,20 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
       // ENC-1841: a clock above this split declared an as-of lookback before
       // any key's child existed; each child gets it as it is built.
       // (mx_ is held exclusively here.)
-      if (asOfDemand_ && it->second->samplesAtClock())
-        it->second->declareAsOfLookback(*asOfDemand_);
+      // ENC-1843: the declaration may be refused (the Dispatcher's lookback
+      // gate). Then this key gets no child, as when the factory throws: the
+      // half-built child is torn down and the refusal reaches the caller
+      // (`bindAtClock` logs it and binds nothing).
+      if (asOfDemand_ && it->second->samplesAtClock()) {
+        try {
+          it->second->declareAsOfLookback(*asOfDemand_);
+        } catch (...) {
+          auto built = std::move(it->second);
+          children_.erase(it);
+          built->shutdown();
+          throw;
+        }
+      }
     }
     child = it->second;
   }
