@@ -519,7 +519,7 @@ void Dispatcher::ingest(const std::string& symbol,
     passes.push_back(FieldPass{&field, &nodes, raw, std::move(view), {}});
     FieldPass& p = passes.back();
     storeAndDeliverBuiltins(symbol, field, p.view, elide, readKeys, eventTimeNs,
-                            BuiltinPhase::Store, &p.results, &deferredWatchers);
+                            BuiltinPhase::Store, &p.results, nullptr);
   }
   // ENC-1842: ENC-1869's watchers hear this tick ONCE, after every raw and
   // builtin key it changed is written (one value, one notification).
@@ -801,7 +801,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       // ENC-1842: a straggler still changed the versions before now; the
       // fill computed them, so recompute them (the current one is removed).
       const std::string& key = nsByField ? nsKey : fnName;
-      if (_store && view.timed && view.fromIdx != static_cast<std::size_t>(-1) &&
+      if (false && _store && view.timed && view.fromIdx != static_cast<std::size_t>(-1) &&
           (!elide || (readKeys && readKeys->contains(key))))
         writeBuiltinVersions(symbol, key, fn, view, std::nullopt, deferred);
       return;
