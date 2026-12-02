@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -145,10 +146,11 @@ public:
   // time older than what the cap kept is answered unknown (ENC-1871, below).
   // An
   // UNTIMED write (`set` / `setBatch`, or a timed one with event time 0)
-  // collapses a declared key to that one value, in force at every time: that
-  // is exactly today's behaviour for writers that do not yet carry event time
-  // (`IEventComputer` writes — ENC-1843). Builtin atomics are timed since
-  // ENC-1842 (`setDerivedAt`, below), except those of an untimed tick.
+  // collapses a declared key to that one value, in force at every time (an
+  // untimed stream). Builtin atomics are timed since ENC-1842 (`setDerivedAt`,
+  // below), except those of an untimed tick; `IEventComputer` writes since
+  // ENC-1843 (`ComputeContext::setAt` / `setVersions`), and a computer that
+  // does not declare it is refused by the Dispatcher's lookback gate (below).
   //
   // ENC-1871: the retention is measured from the READING CLOCK (`AsOfFloor`,
   // passed by `BucketTime` through `AsOfDemand::floor`), not from the key's
@@ -204,9 +206,28 @@ public:
   /// declarations wins. May precede the key's first write. A key that already
   /// holds a value keeps it as its base version. Every call is one reference;
   /// pair it with `withdrawLookback` (same arguments).
+  /// Throws what a lookback gate throws (below), having declared nothing.
   void declareLookback(const std::string& streamKey, const std::string& field,
                        std::int64_t lookbackNs,
                        std::shared_ptr<const AsOfFloor> floor = nullptr);
+
+  // ENC-1843: LOOKBACK GATES. A declared lookback means a clock re-reads bars
+  // as of their event time; that is exact only if every writer of the store
+  // writes by event time. The raw fields and builtins are (ENC-1841/1842); an
+  // `IEventComputer` is only if it declares `FillDeclaration::asOfWrites`. The
+  // Dispatcher that feeds this store knows its computers, so it installs a
+  // gate that throws (refusing the declaration, and with it the tree's build)
+  // while a computer that does not declare it is registered. Refused, never
+  // approximated. A store with no Dispatcher has no computer and no gate.
+  // Called outside the store's lock. Keyed by `owner`: adding again for the
+  // same owner replaces it. Gates are never removed (the Dispatcher's goes
+  // inert when it is destroyed).
+  using LookbackGate =
+      std::function<void(const std::string& streamKey, const std::string& field)>;
+  void addLookbackGate(const void* owner, LookbackGate gate);
+
+  /// ENC-1843: true while any lookback declaration is live (on any key).
+  bool hasLookbacks() const;
 
   /// ENC-1870: drop ONE earlier `declareLookback(streamKey, field, lookbackNs,
   /// floor)`. The key keeps the declarations still live (pruned to them now);
@@ -464,6 +485,10 @@ private:
   // bucketing clock, so the write path pays one `empty()` check.
   std::unordered_map<std::string,
       std::unordered_map<std::string, std::vector<std::weak_ptr<AsOfWatcher>>>> _watchers;
+
+  // ENC-1843: lookback gates by owner. Under `_gatesMutex`.
+  std::mutex _gatesMutex;
+  std::vector<std::pair<const void*, LookbackGate>> _gates;
 
   // ENC-1627. Guarded by `_readsMutex` until `_readsSealed`; immutable after.
   mutable std::mutex _readsMutex;
