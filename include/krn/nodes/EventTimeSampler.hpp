@@ -53,7 +53,10 @@ namespace krn::eventtime {
 // every later kept closed bucket fire again, oldest first, each sampled as of
 // its own last event, and the open bucket's pending sample is re-taken as of
 // its own (see `onLate`). Raw fields only so far; builtin, computer and
-// provider keys follow in ENC-1842..1844.
+// provider keys follow in ENC-1842..1844. A late write to a sampled key that
+// never reaches the clock takes the same re-sample through the store's
+// watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
+// value.
 // A value older than the bound is
 // dropped and counted. Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
