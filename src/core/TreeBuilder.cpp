@@ -1805,11 +1805,8 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 //
 //   BucketTime, Interval  LATE: marks its handOut. Withholds (the value only
 //                         moves its clock). Its child is driven by its pulse:
-//                         built `underPulse`. Each late mark names the
-//                         window it came from, and whether that window
-//                         stamps no bucket (Interval; read from the type's
-//                         output-key declaration) — ENC-1857.
-//   TumblingWindow       LATE: marks its handOut. Withholds (bucket N waits
+//                         built `underPulse`.
+//   TumblingWindow        LATE: marks its handOut. Withholds (bucket N waits
 //                         for N+1's first value).
 //   Listener              ORIGINATES current values (its own clock's ticks):
 //                         marks its handOut current, even inside a window's
@@ -1843,36 +1840,8 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 // all read at the pulse. Not this rule: two windows of different grids in one
 // tree (`resolveOutputKeys`), and a window re-firing a closed bucket for a
 // straggler, which samples the store as it is at the straggler.
-// ENC-1857: whether a WINDOW node `type` (spec `v`) stamps its output with a
-// bucket key a join can pair it by, read from the type's own output-key
-// declaration (an event-time key) — so a new window type gets this from the
-// one registration it already makes. No declaration, or one naming no
-// event-time key (`Interval`), is unkeyed; a failed one only refuses more.
-bool windowStampsBucket(const char* type, const rapidjson::Value& v) {
-  auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type);
-  if (!decl) return false;
-  try {
-    for (const auto& k : decl(v)) if (k.eventTime) return true;
-  } catch (...) {}
-  return false;
-}
-
-// A WINDOW node `type` (spec `v`) hands its output on late (ENC-1854), from
-// itself as origin (ENC-1857).
-void markWindowHandsOut(const krn::tree::Deps& deps, const char* type,
-                        const rapidjson::Value& v) {
-  if (deps.handOut) deps.handOut->markLate({&v, !windowStampsBucket(type, v)});
-}
-
-// The `Deps` a window node `type` (spec `v`) builds its child with: driven by
-// its pulse (ENC-1854), which is this window (ENC-1857).
-krn::tree::Deps pulseChildDeps(const krn::tree::Deps& deps, const char* type,
-                               const rapidjson::Value& v) {
-  krn::tree::Deps child = deps;
-  child.underPulse   = true;
-  child.pulseOrigin  = &v;
-  child.pulseUnkeyed = !windowStampsBucket(type, v);
-  return child;
+void markHandsOutLate(const krn::tree::Deps& deps) {
+  if (deps.handOut) deps.handOut->markLate();
 }
 
 void markHandsOutCurrent(const krn::tree::Deps& deps) {
@@ -1885,8 +1854,8 @@ void markHandsOutCurrent(const krn::tree::Deps& deps) {
 void markClockDriven(const krn::tree::Deps& deps,
                      const std::shared_ptr<krn::INode>& head) {
   if (!head || head->withholdsValue()) return;
-  if (!deps.underPulse) markHandsOutCurrent(deps);
-  else if (deps.handOut) deps.handOut->markLate({deps.pulseOrigin, deps.pulseUnkeyed});
+  if (deps.underPulse) markHandsOutLate(deps);
+  else                 markHandsOutCurrent(deps);
 }
 
 // The `Deps` for one input of a fan-in: a fresh mark that feeds the fan-in's.
@@ -1925,82 +1894,15 @@ void checkJoin(const krn::tree::JoinCensus::Join& j) {
     "(ENC-1854).");
 }
 
-// ENC-1857 / chart-fill D-f, D-k, D-g — a join over late inputs pairs them by
-// bucket key: Pack keeps each field's values per `bucketStartMs` and assembles
-// bucket N's record from every field's value for N. A window that stamps no
-// bucket (`Interval`) gives the join nothing to pair by, so the join takes its
-// LATEST value, and which bucket that is depends on when its clock last moved:
-//   * on another clock (an Interval behind its own Listener) it may already
-//     have closed bucket N+1 when the other window hands N on — look-ahead.
-//     The ticket's repro read bar 0 as 1035004 where it is 1035003;
-//   * on the same clock it is N or N-1 by the join's input order (a 1 s
-//     Interval beside a 60 s BucketTime read bar 0 as 1035002), and bar N's
-//     keyed record can carry bar N-1's value under N's key, corrected only by
-//     an unkeyed record no keyed consumer files under N.
-// Refused, whatever the clocks: put every window input of a join on a window
-// that stamps its bucket (BucketTime instead of Interval). The keyed form on
-// another grid is already refused by the output-key flow (two event-time keys
-// in one output).
-//
-// What is NOT refused: values from ONE unkeyed window only — a join inside an
-// Interval's child whose inputs all read at its pulse, or two Refs to one
-// Interval binding. They are that window's bucket, together.
-[[noreturn]] void throwUnkeyedWindowInJoin(const std::string& type,
-                                           const std::string& unkeyed,
-                                           const std::string& other) {
-  const std::string where = (unkeyed == other)
-    ? "input '" + unkeyed + "' receives values from a window that stamps no "
-      "bucket key ('Interval') and from another window"
-    : "input '" + unkeyed + "' is handed on by a window that stamps no bucket "
-      "key ('Interval'), beside input '" + other + "', handed on by another window";
-  throw LookAheadRefused(type + ": " + where + ". A join pairs window outputs "
-    "by bucket key; with no key it can only take the unkeyed window's latest "
-    "value, whose bucket depends on when that window's clock last moved and on "
-    "the join's input order: on another clock, a bucket after bar N "
-    "(look-ahead, chart-fill D-f); on the same clock, N or N-1, filed under the "
-    "wrong key (D-k, D-g). Refused rather than approximated (ENC-1857): use "
-    "'BucketTime' (the same event-time timer, stamped with its bucket) for "
-    "every window input of the join, on one period, or put the whole join "
-    "inside one Interval's child with store reads only.");
-}
-
-void checkUnkeyedWindowInJoin(const krn::tree::JoinCensus::Join& j) {
-  if (j.inputs.size() < 2) return;   // one input: nothing to pair
-  std::size_t lateInputs = 0;
-  for (const auto& [name, mark] : j.inputs)
-    if (mark && mark->late) ++lateInputs;
-  if (lateInputs < 2) return;   // beside a current value: checkJoin's (ENC-1854)
-  for (const auto& [uName, uMark] : j.inputs) {
-    if (!uMark) continue;
-    for (const auto& u : uMark->lateFrom) {
-      if (!u.unkeyed) continue;
-      for (const auto& [oName, oMark] : j.inputs) {
-        if (!oMark) continue;
-        for (const auto& o : oMark->lateFrom) {
-          if (o.origin == u.origin) continue;
-          throwUnkeyedWindowInJoin(j.type, uName, oName);
-        }
-      }
-    }
-  }
-}
-
 void checkJoins(const krn::tree::JoinCensus& c) {
-  for (const auto& j : c.joins) {
-    checkJoin(j);
-    checkUnkeyedWindowInJoin(j);   // ENC-1857
-  }
+  for (const auto& j : c.joins) checkJoin(j);
 }
 
 // A fan-in's inputs are built: check it now, or once every `Let` producer is
 // built when a build-wide census is collecting.
 void recordJoin(const krn::tree::Deps& deps, krn::tree::JoinCensus::Join j) {
-  if (deps.joins) {
-    deps.joins->joins.push_back(std::move(j));
-  } else {
-    checkJoin(j);
-    checkUnkeyedWindowInJoin(j);   // ENC-1857
-  }
+  if (deps.joins) deps.joins->joins.push_back(std::move(j));
+  else            checkJoin(j);
 }
 
 // What a GroupSplit's probe child is built into. It answers the clock
@@ -2071,7 +1973,7 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
     if (deps.handOut) {
-      for (const auto& f : probeMark->lateFrom) deps.handOut->markLate(f);   // ENC-1857
+      if (probeMark->late)    deps.handOut->markLate();
       if (probeMark->current) deps.handOut->markCurrent();
     }
     if (deps.joins)
@@ -2142,8 +2044,8 @@ void registerBuiltinNodeTypes() {
 
       auto child = downstream;
       if (v.HasMember("child")) {
-        // ENC-1854: driven by this timer's pulse; ENC-1857: from this timer.
-        const tree::Deps childDeps = pulseChildDeps(deps, "Interval", v);
+        tree::Deps childDeps = deps;
+        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
         child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
       }
 
@@ -2157,7 +2059,7 @@ void registerBuiltinNodeTypes() {
         refuseReadBehindClock("Interval", child, downstream, deps);
         auto node = std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
-        markWindowHandsOut(deps, "Interval", v);   // ENC-1854, ENC-1857
+        markHandsOutLate(deps);   // ENC-1854
         return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
@@ -2184,8 +2086,8 @@ void registerBuiltinNodeTypes() {
 
       auto child = downstream;
       if (v.HasMember("child")) {
-        // ENC-1854: driven by this timer's pulse; ENC-1857: from this timer.
-        const tree::Deps childDeps = pulseChildDeps(deps, "BucketTime", v);
+        tree::Deps childDeps = deps;
+        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
         child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
       }
 
@@ -2198,7 +2100,7 @@ void registerBuiltinNodeTypes() {
         auto node = std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));
-        markWindowHandsOut(deps, "BucketTime", v);   // ENC-1854, ENC-1857
+        markHandsOutLate(deps);   // ENC-1854
         return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
@@ -2223,7 +2125,7 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
       refuseReadAfterWindow(downstream, deps);   // ENC-1852
-      markWindowHandsOut(deps, "TumblingWindow", v);   // ENC-1854, ENC-1857
+      markHandsOutLate(deps);                    // ENC-1854
 
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
           downstream,
