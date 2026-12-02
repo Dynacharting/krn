@@ -246,6 +246,10 @@ void Dispatcher::ingest(const std::string& symbol,
     readKeys = _store->sealedReadFieldsFor(symbol);
   }
 
+  // ENC-1842: the watchers (ENC-1869) this tick's raw and builtin writes reach,
+  // told once at the end of the store phase below.
+  std::vector<std::shared_ptr<AsOfWatcher>> deferredWatchers;
+
   if (_store && fields.isObject()) {
     std::vector<std::pair<std::string, ArgType>> raw;
     {
@@ -300,7 +304,7 @@ void Dispatcher::ingest(const std::string& symbol,
     if (!raw.empty()) {
       // ENC-1841: timed, so a key a bucketing clock declared keeps each
       // value at its own event time (an undeclared key is unaffected).
-      _store->setBatchAt(symbol, raw, eventTimeNs);
+      _store->setBatchAt(symbol, raw, eventTimeNs, &deferredWatchers);
     }
   }
 
@@ -376,7 +380,10 @@ void Dispatcher::ingest(const std::string& symbol,
   // seen from the next tick on (and by the next `computeAndStoreAtomics`
   // call, which takes its own snapshot), never by the rest of this fan-out.
   const auto symListeners = listenerSnapshot(symbol);
-  if (!symListeners) return;
+  if (!symListeners) {
+    AtomicStore::notifyWatchers(deferredWatchers, eventTimeNs);
+    return;
+  }
 
   // ENC-1842: TWO PASSES. The first updates every field's history and writes
   // its builtins to the store; the second delivers, in exactly the order the
@@ -512,8 +519,11 @@ void Dispatcher::ingest(const std::string& symbol,
     passes.push_back(FieldPass{&field, &nodes, raw, std::move(view), {}});
     FieldPass& p = passes.back();
     storeAndDeliverBuiltins(symbol, field, p.view, elide, readKeys, eventTimeNs,
-                            BuiltinPhase::Store, &p.results);
+                            BuiltinPhase::Store, &p.results, &deferredWatchers);
   }
+  // ENC-1842: ENC-1869's watchers hear this tick ONCE, after every raw and
+  // builtin key it changed is written (one value, one notification).
+  AtomicStore::notifyWatchers(deferredWatchers, eventTimeNs);
 
   for (FieldPass& p : passes) {
     storeAndDeliverBuiltins(symbol, *p.field, p.view, elide, readKeys, eventTimeNs,
@@ -645,14 +655,22 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
                                       const std::string& storedKey,
                                       const Func& fn,
                                       const HistoryView& view,
-                                      double current) {
+                                      std::optional<double> current,
+                                      std::vector<std::shared_ptr<AsOfWatcher>>* deferred) {
+  auto value = [](std::optional<double> d) -> std::optional<ArgType> {
+    if (!d) return std::nullopt;
+    return ArgType{*d};
+  };
   const auto& e = view.entries;
   const std::int64_t newest = e.back().first;
   constexpr std::size_t kNone = static_cast<std::size_t>(-1);
   const std::int64_t lb =
       view.fromIdx == kNone ? -1 : _store->lookbackNs(symbol, storedKey);
   if (lb < 0) {
-    _store->setDerivedAt(symbol, storedKey, {{newest, ArgType{current}}}, view.changedAtNs);
+    // A current value that threw writes nothing, as before.
+    if (current)
+      _store->setDerivedAt(symbol, storedKey, {{newest, value(current)}},
+                           view.changedAtNs, deferred);
     return;
   }
   // Start at the change, or at the base the store keeps below its cutoff if
@@ -671,26 +689,29 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
       start = std::max(start, static_cast<std::size_t>(baseFirst - e.begin()));
     }
   }
-  std::vector<std::pair<std::int64_t, ArgType>> versions;
+  // A time whose window throws gets no version: the fill wrote none there,
+  // so whatever this key held at it is removed.
+  std::vector<std::pair<std::int64_t, std::optional<ArgType>>> versions;
   std::vector<double> window;
   for (std::size_t g = start; g < e.size(); ++g) {
     // `g` ends its time's group when the next entry is later (or none).
     if (g + 1 < e.size() && e[g + 1].first == e[g].first) continue;
     if (g + 1 == e.size()) {
-      versions.emplace_back(e[g].first, ArgType{current});
+      versions.emplace_back(e[g].first, value(current));
       break;
     }
     const std::size_t lo = g + 1 > _maxHistory ? g + 1 - _maxHistory : 0;
     window.clear();
     for (std::size_t i = lo; i <= g; ++i) window.push_back(e[i].second);
+    std::optional<double> v;
     try {
-      versions.emplace_back(e[g].first, ArgType{fn(window)});
+      v = fn(window);
     } catch (const std::exception&) {
-      // As for the current value: a builtin that cannot answer writes nothing.
     }
+    versions.emplace_back(e[g].first, value(v));
   }
   if (!versions.empty())
-    _store->setDerivedAt(symbol, storedKey, versions, view.changedAtNs);
+    _store->setDerivedAt(symbol, storedKey, versions, view.changedAtNs, deferred);
 }
 
 void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
@@ -700,7 +721,8 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
                                          const std::unordered_set<std::string>* readKeys,
                                          std::int64_t eventTimeNs,
                                          BuiltinPhase phase,
-                                         BuiltinResults* results)
+                                         BuiltinResults* results,
+                                         std::vector<std::shared_ptr<AsOfWatcher>>* deferred)
 {
   const std::vector<double>& history = view.window;
   const bool deliverNow = phase != BuiltinPhase::Store;
@@ -776,6 +798,12 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
                               { {"symbol", symbol}, {"fn", fnName},
                                 {"err", ex.what()} });
       if (results) (*results)[fnName] = std::nullopt;
+      // ENC-1842: a straggler still changed the versions before now; the
+      // fill computed them, so recompute them (the current one is removed).
+      const std::string& key = nsByField ? nsKey : fnName;
+      if (_store && view.timed && view.fromIdx != static_cast<std::size_t>(-1) &&
+          (!elide || (readKeys && readKeys->contains(key))))
+        writeBuiltinVersions(symbol, key, fn, view, std::nullopt, deferred);
       return;
     }
     if (results) (*results)[fnName] = result;
@@ -800,7 +828,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       if (!view.timed || view.entries.empty()) {
         _store->set(symbol, storedKey, result);
       } else {
-        writeBuiltinVersions(symbol, storedKey, fn, view, result);
+        writeBuiltinVersions(symbol, storedKey, fn, view, result, deferred);
       }
     }
 
