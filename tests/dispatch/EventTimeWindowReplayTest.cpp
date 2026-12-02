@@ -308,8 +308,9 @@ TEST(EventTimeWindowReplay, OneTimerBehindAJoinStillBuilds) {
 // Dispatcher — walked on every tick — after the request was gone).
 //
 // ENC-1854: a bare Listener beside the pulse's sample in the child's join is
-// refused (it pairs the bar with later values), so the Listener feeds a timer
-// of its own; it is still a Listener under the outer timer.
+// refused (it pairs the bar with later values), and moving it behind a window
+// of its own meets ENC-1853's merge rule, so the Listener is the timer's child
+// itself — no join — which is all this pins.
 TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
@@ -319,12 +320,7 @@ TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
   rapidjson::Document d;
   d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,
-      "child":{"type":"Aggregate","arity":2,"inputs":[
-        {"type":"Chain","stages":[
-          {"type":"Listener","streamKey":"BTC","field":"qty"},
-          {"type":"BucketTime","ms":60000,
-           "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},
-        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})");
+      "child":{"type":"Listener","streamKey":"BTC","field":"qty"}}})");
   ASSERT_FALSE(d.HasParseError());
   const std::size_t before = disp.subscriptionCount();
   auto chain = tree::buildForRequest(d, deps, std::make_shared<Sink>());
