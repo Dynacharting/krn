@@ -419,6 +419,11 @@ private:
     // later one too, so `asOfChangedUntil` answers "forever" for it.
     bool         derived{false};
     std::deque<std::pair<std::int64_t, ArgType>> versions;
+    // ENC-1882: derived only — sorted times a recompute left with NO value
+    // (every write there threw; the version before it is in force). Read by
+    // `asOfChangedUntil` alone, so a change that emptied a time still
+    // re-samples the bars after it. Trimmed with `versions`.
+    std::vector<std::int64_t> noValueAt;
   };
   using FieldMap = std::unordered_map<std::string, Slot>;
 
@@ -433,6 +438,8 @@ private:
   std::size_t prune(Slot& s);
   void pruneRetention(Slot& s);
   std::size_t pruneCap(Slot& s);
+  // ENC-1882: trim `noValueAt` to the kept versions and the cap.
+  void trimNoValue(Slot& s) const;
   // Outside `_mutex`: count and warn once.
   void countCapDrops(std::size_t n, const std::string& streamKey, const std::string& field);
   void countLateWritePruned(const std::string& streamKey, const std::string& field);

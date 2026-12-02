@@ -525,7 +525,7 @@ void Dispatcher::ingest(const std::string& symbol,
       const bool late = pos != e.end();
       // Two statements: `insert(...) - e.begin()` may read `begin()` before a
       // front insert moves it.
-      const auto inserted = e.insert(pos, {t, raw});
+      const auto inserted = e.insert(pos, HistEntry{t, raw, ++_histArrivals});
       std::size_t idx = static_cast<std::size_t>(inserted - e.begin());
 
       // The new entry ends its time's group. An entry with `_maxHistory`
@@ -703,7 +703,7 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
   HistoryView view;
   view.timed  = eventTimeNs != 0;
   view.window = history;
-  if (!history.empty()) view.entries.emplace_back(eventTimeNs, history.back());
+  if (!history.empty()) view.entries.push_back(HistEntry{eventTimeNs, history.back(), 0});
   storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs,
                           BuiltinPhase::Both, nullptr);
 }
@@ -741,6 +741,7 @@ AsOfRetention Dispatcher::builtinRetention(const std::string& symbol,
 // For a straggler on a declared key: every distinct time from the change on
 // that the store would keep, each over its own window.
 void Dispatcher::writeBuiltinVersions(const std::string& symbol,
+                                      const std::string& field,
                                       const std::string& storedKey,
                                       const Func& fn,
                                       const HistoryView& view,
@@ -780,27 +781,68 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
       start = std::max(start, static_cast<std::size_t>(baseFirst - e.begin()));
     }
   }
-  // A time whose window throws gets no version: the fill wrote none there,
-  // so whatever this key held at it is removed.
+  // ENC-1882. The fill's version at a time is the LAST write there that did
+  // not throw. Each entry at that time was one write when the fill replayed
+  // it, over its own field's window up to it: map order inside a tick,
+  // arrival order across ticks (the arrival numbers give both). Under the
+  // flat key namespace every field of the symbol writes this key; a
+  // namespaced key has one writer. So for each time from the change on, try
+  // the writes there newest first; the first that does not throw is the
+  // version, and if all throw the fill wrote none (whatever this key held at
+  // it is removed). A write of another field is recomputed too: it is
+  // unchanged unless a later one threw, and then the version may be this
+  // field's own earlier write or another field's.
+  //
+  // Read from the live histories: `view.entries` holds only this field's
+  // entries since shortly before the change. A field of this tick still to
+  // come is not in its history yet; its own pass writes after this one, as in
+  // the fill. An entry the per-time cap dropped (`taHistoryMax` later ones at
+  // its time) is no candidate; it can be the fill's only if all of those
+  // later writes threw.
+  struct Write { std::uint64_t seq; const std::deque<HistEntry>* hist; std::size_t idx; };
   std::vector<std::pair<std::int64_t, std::optional<ArgType>>> versions;
-  std::vector<double> window;
-  for (std::size_t g = start; g < e.size(); ++g) {
-    // `g` ends its time's group when the next entry is later (or none).
-    if (g + 1 < e.size() && e[g + 1].first == e[g].first) continue;
-    if (g + 1 == e.size()) {
-      versions.emplace_back(e[g].first, value(current));
-      break;
+  {
+    std::shared_lock<std::shared_mutex> lock(_histMutex);
+    const auto symIt = _histories.find(symbol);
+    if (symIt == _histories.end()) return;
+    std::vector<const std::deque<HistEntry>*> writers;
+    if (_cfg.atomicKeyNamespaceByField) {
+      const auto f = symIt->second.find(field);
+      if (f == symIt->second.end()) return;
+      writers.push_back(&f->second.entries);
+    } else {
+      for (const auto& [name, fh] : symIt->second) writers.push_back(&fh.entries);
     }
-    const std::size_t lo = g + 1 > _maxHistory ? g + 1 - _maxHistory : 0;
-    window.clear();
-    for (std::size_t i = lo; i <= g; ++i) window.push_back(e[i].second);
-    std::optional<double> v;
-    try {
-      v = fn(window);
-    } catch (const std::exception&) {
+    const auto byTime = [](const auto& v, std::int64_t x) { return v.first < x; };
+    std::vector<Write> at;
+    std::vector<double> window;
+    for (std::size_t g = start; g < e.size(); ++g) {
+      // `g` ends its time's group when the next entry is later (or none).
+      if (g + 1 < e.size() && e[g + 1].first == e[g].first) continue;
+      const std::int64_t t = e[g].first;
+      at.clear();
+      for (const auto* h : writers) {
+        auto it = std::lower_bound(h->begin(), h->end(), t, byTime);
+        for (; it != h->end() && it->first == t; ++it)
+          at.push_back(Write{it->seq, h, static_cast<std::size_t>(it - h->begin())});
+      }
+      std::sort(at.begin(), at.end(),
+                [](const Write& a, const Write& b) { return a.seq > b.seq; });
+      std::optional<double> v;
+      for (const Write& w : at) {
+        const std::size_t lo = w.idx + 1 > _maxHistory ? w.idx + 1 - _maxHistory : 0;
+        window.clear();
+        for (std::size_t i = lo; i <= w.idx; ++i) window.push_back((*w.hist)[i].second);
+        try {
+          v = fn(window);
+          break;
+        } catch (const std::exception&) {
+        }
+      }
+      versions.emplace_back(t, value(v));
     }
-    versions.emplace_back(e[g].first, value(v));
   }
+
   if (!versions.empty())
     _store->setDerivedAt(symbol, storedKey, versions, view.changedAtNs, deferred);
 }
@@ -894,7 +936,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       const std::string& key = nsByField ? nsKey : fnName;
       if (_store && view.timed && view.fromIdx != static_cast<std::size_t>(-1) &&
           (!elide || (readKeys && readKeys->contains(key))))
-        writeBuiltinVersions(symbol, key, fn, view, std::nullopt, deferred);
+        writeBuiltinVersions(symbol, field, key, fn, view, std::nullopt, deferred);
       return;
     }
     if (results) (*results)[fnName] = result;
@@ -919,7 +961,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       if (!view.timed || view.entries.empty()) {
         _store->set(symbol, storedKey, result);
       } else {
-        writeBuiltinVersions(symbol, storedKey, fn, view, result, deferred);
+        writeBuiltinVersions(symbol, field, storedKey, fn, view, result, deferred);
       }
     }
 

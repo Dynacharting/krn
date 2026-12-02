@@ -493,6 +493,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/EventTimeWindowReplayTest.cpp
     tests/dispatch/AsOfEventTimeTest.cpp
     tests/dispatch/AsOfBuiltinTest.cpp
+    tests/dispatch/AsOfSharedBuiltinTest.cpp
     tests/dispatch/AsOfComputerTest.cpp
     tests/dispatch/AsOfSampledWriteTest.cpp
     tests/dispatch/AsOfLookbackWithdrawTest.cpp
