@@ -133,20 +133,105 @@ TEST(TumblingWindowTest, MultipleSymbolsShareTheWindowClock) {
   EXPECT_EQ(b, 1u);
 }
 
-TEST(TumblingWindowTest, LateValuesJoinTheOpenBucketAndUntimedAreDropped) {
+// ENC-1823 (chart-fill D-g): a value older than the clock joins ITS OWN
+// bucket. In the open bucket it is buffered in event-time order; in a closed
+// bucket inside the declared lateness it updates that bucket, which goes out
+// again at once with every value it holds, under its own bucketStartMs.
+TEST(TumblingWindowTest, ALateValueUpdatesItsOwnBucketAndUntimedAreDropped) {
   auto rec = std::make_shared<RecorderNode>();
-  TumblingWindow tw(100ms, rec);
+  TumblingWindow tw(100ms, rec);                  // default lateness: 100ms
   tw.onValue(StreamValue{"X", ArgType{1.0}});    // untimed: dropped
-  tw.onValue(v("X", 2.0, kT0Ms + 150));          // opens [T0+100, T0+200)
-  tw.onValue(StreamValue{"X", ArgType{3.0}});    // untimed: dropped
-  tw.onValue(v("X", 4.0, kT0Ms + 20));           // late: clock does not regress
-  EXPECT_TRUE(rec->snapshot().empty());
-  tw.onValue(v("X", 5.0, kT0Ms + 200));
+  tw.onValue(v("X", 2.0, kT0Ms + 10));
+  tw.onValue(v("X", 3.0, kT0Ms + 60));
+  tw.onValue(v("X", 4.0, kT0Ms + 150));          // closes [T0, T0+100)
   auto f = rec->snapshot();
   ASSERT_EQ(f.size(), 1u);
-  EXPECT_EQ(f[0].values, (std::vector<double>{2, 4}));
-  EXPECT_EQ(f[0].bucketStartMs, kT0Ms + 100);
-  EXPECT_EQ(f[0].eventTimeNs, ns(kT0Ms + 150)) << "max, not last-arrived";
+  EXPECT_EQ(f[0].values, (std::vector<double>{2, 3}));
+
+  tw.onValue(v("X", 5.0, kT0Ms + 55));           // late, 95ms behind: in bound
+  f = rec->snapshot();
+  ASSERT_EQ(f.size(), 2u) << "the late value's own bucket is re-emitted at once";
+  EXPECT_EQ(f[1].values, (std::vector<double>{2, 5, 3}))
+      << "the whole bucket, in event-time order";
+  EXPECT_EQ(f[1].bucketStartMs, kT0Ms);
+  EXPECT_EQ(f[1].eventTimeNs, ns(kT0Ms + 60)) << "max, not last-arrived";
+
+  tw.onValue(v("X", 6.0, kT0Ms + 120));          // late inside the OPEN bucket
+  tw.onValue(v("X", 7.0, kT0Ms + 200));          // closes [T0+100, T0+200)
+  f = rec->snapshot();
+  ASSERT_EQ(f.size(), 3u);
+  EXPECT_EQ(f[2].values, (std::vector<double>{6, 4}))
+      << "the straggler was not counted in the open bucket, which is in event-time order";
+  EXPECT_EQ(f[2].bucketStartMs, kT0Ms + 100);
+  EXPECT_EQ(f[2].eventTimeNs, ns(kT0Ms + 150));
+  EXPECT_EQ(tw.lateDropped(), 0u);
+}
+
+// Older than latest-seen minus lateness: dropped and counted, never placed in
+// the open bucket; and the closed buckets kept stay within the bound.
+TEST(TumblingWindowTest, AValuePastTheLatenessIsDroppedAndRetentionIsBounded) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec, 250ms);
+  for (int i = 0; i < 100; ++i) tw.onValue(v("X", i, kT0Ms + 50 * i));
+  // Latest seen T0+4950; cutoff T0+4700 => buckets 47, 48 closed and kept.
+  EXPECT_EQ(tw.keptClosedBuckets(), 2u);
+  const auto before = rec->snapshot().size();
+  tw.onValue(v("X", -1.0, kT0Ms + 4699));        // 1ms past the bound
+  EXPECT_EQ(tw.lateDropped(), 1u);
+  EXPECT_EQ(rec->snapshot().size(), before) << "a dropped value emits nothing";
+  tw.onValue(v("X", -2.0, kT0Ms + 4700));        // exactly at the bound
+  EXPECT_EQ(tw.lateDropped(), 1u);
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), before + 1);
+  EXPECT_EQ(f.back().bucketStartMs, kT0Ms + 4700);
+  EXPECT_EQ(f.back().values, (std::vector<double>{94, -2, 95}))
+      << "event-time order; arrival order among equal times";
+  tw.onValue(v("X", 0.0, kT0Ms + 5000));         // closes bucket 49
+  auto g = rec->snapshot();
+  EXPECT_EQ(g.back().values, (std::vector<double>{98, 99}))
+      << "the dropped value was not counted in the open bucket";
+}
+
+// Lateness 0: no closed bucket is kept, every value behind the open bucket is
+// dropped.
+TEST(TumblingWindowTest, ZeroLatenessKeepsNoClosedBucket) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec, 0ms);
+  tw.onValue(v("X", 1.0, kT0Ms));
+  tw.onValue(v("X", 2.0, kT0Ms + 100));
+  EXPECT_EQ(tw.keptClosedBuckets(), 0u);
+  tw.onValue(v("X", 3.0, kT0Ms + 99));
+  EXPECT_EQ(tw.lateDropped(), 1u);
+  EXPECT_EQ(rec->snapshot().size(), 1u);
+}
+
+// A late value may land in a closed bucket that had no data (a gap): that
+// bucket opens with it and is emitted, as a fill would emit it.
+TEST(TumblingWindowTest, ALateValueInAnEmptyClosedBucketEmitsIt) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec, 1000ms);
+  tw.onValue(v("X", 1.0, kT0Ms));
+  tw.onValue(v("X", 2.0, kT0Ms + 300));          // closes bucket 0; 1, 2 empty
+  tw.onValue(v("X", 3.0, kT0Ms + 150));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_EQ(f[1].bucketStartMs, kT0Ms + 100);
+  EXPECT_EQ(f[1].values, (std::vector<double>{3}));
+}
+
+// Per symbol: a straggler re-emits only its own symbol's bucket.
+TEST(TumblingWindowTest, ALateValueReEmitsOnlyItsSymbol) {
+  auto rec = std::make_shared<RecorderNode>();
+  TumblingWindow tw(100ms, rec);
+  tw.onValue(v("A", 1.0, kT0Ms));
+  tw.onValue(v("B", 2.0, kT0Ms + 10));
+  tw.onValue(v("A", 3.0, kT0Ms + 100));          // closes: emits A and B
+  ASSERT_EQ(rec->snapshot().size(), 2u);
+  tw.onValue(v("B", 4.0, kT0Ms + 5));
+  auto f = rec->snapshot();
+  ASSERT_EQ(f.size(), 3u);
+  EXPECT_EQ(f[2].symbol, "B");
+  EXPECT_EQ(f[2].values, (std::vector<double>{4, 2}));
 }
 
 // A feed that stamps no event time must not grow the buffer: every value is
@@ -209,5 +294,7 @@ TEST(TumblingWindowTest, ReentrantDownstreamDoesNotDeadlock) {
   loop->tw = tw;
   tw->onValue(v("X", 1.0, kT0Ms));
   tw->onValue(v("X", 2.0, kT0Ms + 100));
-  EXPECT_EQ(loop->calls, 1);
+  // The re-entered "Y" carries the closed bucket's event time, so it is a late
+  // value that re-emits that bucket (ENC-1823) — re-entrantly, lock released.
+  EXPECT_EQ(loop->calls, 2);
 }

@@ -1,12 +1,15 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
@@ -57,6 +60,22 @@ namespace krn {
 //   * Emission order is DECLARED PORT ORDER, not arrival order. `inputs[0]`'s
 //     value is forwarded first, always. Before ENC-1291 the order was whatever
 //     order the values happened to arrive in.
+//   * KEYED VALUES ARE JOINED BY BUCKET KEY (ENC-1847, chart-fill SPEC D-g/
+//     D-h). A value carrying a bucket key (`bucketStartMs != 0`) goes into the
+//     tuple for THAT key, and the tuple for key K completes when every input
+//     has a value for K. A completed keyed tuple is kept: a later value for K
+//     (a window re-sending a closed bucket) replaces its slot and the tuple
+//     for K is emitted again, under K — never paired with another input's
+//     next bucket, and never lost under the next one. So a live run with a
+//     straggler merges to what a fill computes. A bucket that one input never
+//     emits completes no tuple (gaps are data problems first). Per join key
+//     the newest MAX_KEYS keys are kept; a value for an older key is dropped
+//     and counted in `aggregate.late_dropped`. This holds while every input's
+//     latest value is keyed. A join with an input whose values carry no
+//     bucket key (a raw source beside a window) keeps the barrier above,
+//     unchanged: an unkeyed value has no bucket to pair with, and such a
+//     join's output is reported with no keys (ENC-1763), so it is unfillable
+//     and there is no fill for it to match.
 //
 // WHAT THIS DELIBERATELY DOES NOT CHANGE (SPEC section 5 Q5, still open). A
 // completed tuple is still forwarded MEMBER BY MEMBER — one `onValue` per
@@ -91,7 +110,13 @@ public:
   Aggregate(std::size_t arity,
             std::shared_ptr<INode> parent,
             JoinBy by = JoinBy::StreamKey,
-            std::string outStreamKey = {});
+            std::string outStreamKey = {},
+            std::vector<std::int64_t> inputReachMs = {});
+
+  // ENC-1851: each input's reach (krn/nodes/HistoryBound.hpp).
+  const std::vector<std::int64_t>& inputReachMs() const noexcept { return reachMs_; }
+  // The bucket keys `joinKey` holds now.
+  std::size_t keptKeys(const std::string& joinKey) const;
 
   // NOT a join member. A fan-in's data comes from its own declared `inputs`,
   // through the ports; a value arriving on the plain edge is an upstream
@@ -141,13 +166,31 @@ public:
   static std::size_t pipelineEdgeValues() noexcept;
 
 private:
-  struct SymBuf {
+  struct Tuple {
     // Exactly `arity_` slots, one per declared input. Never grows.
     std::vector<std::optional<ArgType>> slots;
     std::size_t filled = 0;
   };
+  struct SymBuf : Tuple {
+    // ENC-1847: keyed values, one tuple per bucket key, kept after it
+    // completes so a re-sent bucket updates and re-emits its own tuple; and
+    // the newest key evicted (a value at or before it is too late).
+    std::map<std::int64_t, Tuple> byKey;
+    std::optional<std::int64_t>   horizon;
+    // ENC-1851: per input, the newest bucket key it has delivered.
+    std::vector<std::optional<std::int64_t>> frontier;
+    // Per input: its latest value carried no bucket key. While any does,
+    // the join is the barrier above.
+    std::vector<bool>             unkeyedPort;
+  };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
+  // ENC-1851: per input, its reach in ms (or kNeverKeyed / kReachUnknown).
+  // Empty: unknown for every input (only the safety cap evicts).
+  const std::vector<std::int64_t> reachMs_;
+  bool everyInputIsPast(const std::vector<std::optional<std::int64_t>>& frontier,
+                        std::int64_t k) const;
+  std::atomic<bool> warnedLate_{false};
 
   const std::size_t arity_;
   const JoinBy      by_;

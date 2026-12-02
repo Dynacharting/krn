@@ -951,14 +951,26 @@ TEST_F(ComposedChain, LetBoundPullOnlyJoinIsClocked) {
 // This pins both halves: the timer branch fires (5.0, the accessor's value,
 // reaches the join once the data's time passes a period boundary) and the
 // clock's own value never enters the join (no 99.0).
+//
+// ENC-1854: the other input was a bare `Listener`, which a window's output
+// may no longer sit beside (look-ahead); it is a Listener feeding a timer now.
+//
+// ENC-1857: both timers were `Interval`s, one behind its own Listener — the
+// ticket's shape: an unkeyed window output on another clock, which a join
+// pairs with whatever bucket it last closed. They are `BucketTime`s (the same
+// event-time timer, stamped with its bucket) now, and the `Worker` that read
+// the join is gone (a keyed Aggregate's member-wise output is refused before a
+// Worker, ENC-1840); the point is unchanged.
 TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Aggregate","arity":2,"inputs":[
-      {"type":"Interval","ms":1000,
+      {"type":"BucketTime","ms":1000,
        "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"}},
-      {"type":"Listener","streamKey":"AAPL","field":"ask"}]},
-    "pipeline":[{"type":"Worker","fn":"last"}]
+      {"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"AAPL","field":"ask"},
+        {"type":"BucketTime","ms":1000,
+         "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"ask"}}]}]}
   })";
   store_.set("AAPL", "aa", 5.0);
 
@@ -985,7 +997,7 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
     EXPECT_NE(v, 99.0) << "the clock's own value entered the join";
   }
   EXPECT_TRUE(sawTimer)
-      << "the Interval input never fired: the head Listener's event time did "
+      << "the timer input never fired: the head Listener's event time did "
          "not reach it. " << render(vals);
 }
 
@@ -993,18 +1005,31 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 // still be clocked. The walk used to descend into the child, find the Listener
 // and call the whole input self-clocked — leaving the timer with no clock at
 // all, so it never fired (measured: 0 outputs over 10 one-second ticks).
+//
+// ENC-1854: the other input was a bare store read, which a window's output may
+// no longer sit beside (look-ahead); it is read under a timer of its own now.
+// And the child's own join may not pair the pulse's sample with a bare
+// Listener's values, so that Listener feeds a timer of its own — still a
+// Listener inside the Interval's child, which is what this pins.
+// ENC-1857: a join may no longer pair a value read at an Interval's pulse with
+// another window's output, so neither the inner join (pulse read beside an
+// Interval on bb's clock) nor the outer one (two Intervals) builds now. The
+// Listener sits in the timer's child through a Tee instead, its values scaled
+// out of the way, and the fan-in has the one input: still a Listener inside a
+// timer's child, which is what this pins. Without the head clock the
+// accessor (5.0) is never read.
 TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
-    "node":{"type":"Aggregate","arity":2,"inputs":[
+    "node":{"type":"Aggregate","arity":1,"inputs":[
       {"type":"Interval","ms":1000,
-       "child":{"type":"Aggregate","arity":2,"inputs":[
+       "child":{"type":"Tee","outputs":[
          {"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"},
-         {"type":"Listener","streamKey":"AAPL","field":"bb"}]}},
-      {"type":"AtomicAccessor","streamKey":"AAPL","field":"cc"}]}
+         {"type":"Chain","stages":[
+           {"type":"Listener","streamKey":"AAPL","field":"bb"},
+           {"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},100]}}]}]}}]}
   })";
   store_.set("AAPL", "aa", 5.0);
-  store_.set("AAPL", "cc", 7.0);
 
   rapidjson::Document d;
   d.Parse(kRequest);

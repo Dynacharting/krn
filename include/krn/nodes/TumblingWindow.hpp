@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,10 +37,21 @@ namespace krn {
 // authoring this node does not provide, and a heartbeat value that does reach
 // the window today is buffered and emitted under its own symbol like any other.
 //
-// A value older than the clock (out of order) does not move the clock; it is
-// buffered into the OPEN bucket, exactly as a value arriving late was buffered
-// into the open bucket under the wall clock. Re-keying late stragglers is not
-// this node's job (ENC-1762). A value with NO event time (0) is dropped, with
+// A VALUE OLDER THAN THE CLOCK (ENC-1823, chart-fill D-g: a closed bucket is
+// only logical) does not move the clock. It joins ITS OWN bucket: the open one
+// if that is where its event time lies, else the closed bucket it belongs to,
+// which is emitted again at once — that symbol's whole bucket, every value it
+// holds, under the bucket's own `bucketStartMs` (the Responder stamps it with
+// a strictly higher watermark, so the consumer's per-key merge replaces the
+// earlier emission). To do that the window KEEPS closed buckets, bounded by a
+// lateness span the tree declares on the node (`latenessMs`, default one
+// period; Nick, 2026-12-01): a value older than the latest event time seen
+// minus the lateness is dropped, warned once and counted (`lateDropped()`,
+// metric `window.late_dropped`) — it is never counted in the wrong bucket.
+// The rule is `eventtime::Lateness`. Within a bucket the values are kept in
+// EVENT-TIME order (arrival order among equal times), so a live bucket that
+// received a straggler holds exactly what a fill replaying L1 in event-time
+// order puts there. A value with NO event time (0) is dropped, with
 // one warning per window: it cannot be placed on the grid, and on a feed that
 // stamps no time at all buffering it would grow without bound (no bucket
 // would ever close).
@@ -55,30 +67,66 @@ namespace krn {
 // constant) to refuse unbounded map growth from pathological inputs.
 class TumblingWindow final : public INode {
 public:
+  // `lateness` < 0 means "one period" (the default).
   TumblingWindow(std::chrono::milliseconds period,
-                 std::shared_ptr<INode> downstream);
+                 std::shared_ptr<INode> downstream,
+                 std::chrono::milliseconds lateness = std::chrono::milliseconds(-1));
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
+  // ENC-1854: bucket N is handed on when a later bucket's value arrives.
+  bool withholdsValue() const noexcept override { return true; }
+
+  // Values dropped for being older than the lateness bound.
+  std::uint64_t lateDropped() const noexcept {
+    return lateDropped_.load(std::memory_order_relaxed);
+  }
+  // Closed buckets currently kept for late values (tests pin the bound).
+  std::size_t keptClosedBuckets() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    return closed_.size();
+  }
 
 private:
   static constexpr std::size_t MAX_SYMBOLS = 10000;
 
+  // One symbol's values in one bucket, in event-time order (`ts` and `keys`
+  // parallel to `vals`), and the latest event time among them.
+  //
+  // `keys` is the value's own upstream bucket key (`bucketStartMs`, 0 = none).
+  // A keyed value is a VIEW of that upstream bucket, and an upstream window
+  // re-emits a bucket when a straggler updates it (ENC-1823). So a keyed value
+  // REPLACES the earlier view of the same key instead of joining it — chart-fill
+  // D-g's per-key rule ("the newer view of a key wins") applied at a rollup, so
+  // a 1m → 5m chain counts a re-emitted minute once, as a fill does.
+  struct SymBucket {
+    std::vector<double>       vals;
+    std::vector<std::int64_t> ts;
+    std::vector<std::int64_t> keys;
+    std::int64_t              lastNs{0};
+    void insert(double x, std::int64_t et, std::int64_t key);
+  };
+  using Bucket = std::unordered_map<std::string, SymBucket>;
+
   const std::int64_t periodMs_;
   std::atomic<bool> stopping_{false};
   std::atomic<bool> warnedUntimed_{false};
+  std::atomic<bool> warnedLate_{false};
+  std::atomic<std::uint64_t> lateDropped_{0};
 
   // mx_ guards everything below. `downstream_` is guarded (not const) because
   // shutdown() drops it so the buffers and the downstream chain are released
   // promptly.
-  std::mutex mx_;
+  mutable std::mutex mx_;
   std::shared_ptr<INode> downstream_;
   eventtime::BucketClock clock_;
-  std::unordered_map<std::string, std::vector<double>> acc_;
-  // ENC-1760: per symbol, the latest event time among the values buffered in
-  // the open bucket — the event time the bucket's emit carries. Reset to 0 on
-  // close; kept (like `acc_`'s entry) so the next bucket allocates nothing.
-  std::unordered_map<std::string, std::int64_t> accEventNs_;
+  eventtime::Lateness late_;
+  // The open bucket. ENC-1760: each symbol's `lastNs` is the latest event time
+  // among its values — the event time the bucket's emit carries.
+  Bucket acc_;
+  // ENC-1823: the closed buckets that can still receive a late value, by
+  // bucket index. Bounded by the lateness span; pruned as the data advances.
+  std::map<std::int64_t, Bucket> closed_;
 };
 
 } // namespace krn

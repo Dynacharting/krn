@@ -161,11 +161,24 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 //
 // **0 means "no event time"** — an ingress that supplied none. The engine names no timestamp field and reads no
 // payload to find one: the connector that knows its feed hands the time over.
+//
+// `watermarkNs` (ENC-1762, SPEC specs/2026-12-01-chart-fill D-g, D-h) is how
+// far into the data the OUTPUT STREAM has seen when this value left it, in
+// epoch nanoseconds of event time. It is an output property, not a datum's:
+// no node sets or reads it. The `Responder` — the one point every output
+// passes — stamps it per (request, streamKey) just before sending, so a value
+// travelling inside the DAG always carries 0 here. The rule and its reasons
+// are on `nodes::Responder`. A consumer merges per key, and the record with
+// the higher watermark wins (D-g), so it never has to trust arrival order.
+//
+// **0 means "no watermark"** — the stream has never seen a value with event
+// time, so it has no position in the data to report.
 struct StreamValue {
   std::string symbol;
   ArgType value;
   std::int64_t bucketStartMs{0};
   std::int64_t eventTimeNs{0};
+  std::int64_t watermarkNs{0};
 };
 
 } // namespace krn

@@ -376,9 +376,38 @@ Server replies (the id field mirrors the input — `key` for int subs,
 `requestId` for string subs):
 ```json
 {"type": "subscribed", "key": 1}
+{"type": "subscribed", "key": 2, "keys": [{"name": "time", "dtype": "STREAM_KEY_DTYPE_INT64", "kind": "STREAM_KEY_KIND_ORDERED", "grid": {"int64Value": "60000000000"}, "eventTime": true, "encoding": {"form": "STREAM_KEY_ENCODING_FORM_FULL"}}]}
 {"type": "update",     "key": 1, "streamKey": "AAPL", "value": 187.34}
-{"type": "update",     "key": 2, "streamKey": "AAPL", "value": 187.34, "bucketStartMs": 1789879372000}
+{"type": "update",     "key": 2, "streamKey": "AAPL", "value": 187.34, "bucketStartMs": 1789879372000, "watermarkNs": 1789879372999000000}
 ```
+
+**`keys` on `subscribed` — the output's key dimensions (ENC-1763, chart-fill
+SPEC D-k).** Present only when the outputs carry keys. They are the keys the
+outputs **really carry, followed along the data path** (`krn/KeyFlow.hpp`):
+a node that buckets replaces the keys of what it receives with its own
+declaration (`engine::NodeTypeRegistry::declareOutputKeys`, a function of the
+node's JSON spec), so a 1-minute → 5-minute rollup reports the 5-minute key and
+a window followed by an `Interval` reports none; a node that neither buckets
+nor combines passes keys on; where branches merge into one output (`Tee`,
+`Switch`, `Pack`, `Aggregate`) they must agree. A keyed branch beside a
+keyless one (a raw `Listener`, a mid-chain `Listener`, an unbucketed field)
+yields outputs only some of which carry the key, because every merge stamps
+the arriving value's bucket; such an output reports no keys (it still builds
+and runs live, and is unfillable) — join a heartbeat upstream of the window to
+keep the key. Combinators register how keys pass through
+them (`declareKeyFlow`); a plugin's simple bucketing node needs only its
+declaration. The array is treaty's
+`[]dataplane.v1.StreamKey` in protojson's JSON mapping (enum names, camelCase,
+int64 as a decimal string), so the agent copies it into `StreamSchema.keys` as
+is. Merging branches with different keys — above all two different event-time
+keys — or a key that breaks treaty's per-key rules refuses the request at build
+(`{"type":"error","where":"build"}`, naming both branches and their grids)
+before any node is built.
+`TumblingWindow` and `BucketTime` declare `time`: ORDERED INT64 nanoseconds of
+event time, `eventTime: true`, grid = the period in ns, FULL encoding.
+`Interval` stamps no bucket and declares none. On `update` frames that key's
+value is `bucketStartMs × 1 000 000`, exact because every such grid is whole
+milliseconds.
 
 **`bucketStartMs` — the bar this value belongs to (ENC-1280).** Present only
 when the subscription's pipeline is bucketed by `TumblingWindow` or
@@ -396,11 +425,24 @@ else. Properties a consumer may rely on:
 - **absent, not `0`**, when the stream is not bucketed. `0` is the internal
   "no bucket identity" sentinel (`StreamValue::bucketStartMs`) and would read as
   a 1970 epoch on the wire, so the key is omitted instead. An un-bucketed
-  `update` frame therefore has exactly the four keys it always had.
+  `update` frame therefore has the four keys it always had, plus
+  `watermarkNs` when its stream carries event time.
+
+**`watermarkNs` — how far into the data the stream has seen (ENC-1762,
+chart-fill SPEC D-g, D-h).** Epoch nanoseconds of event time, a JSON integer.
+The `Responder` stamps it per `(request, streamKey)` as
+`max(latest event time sent on the stream, previous watermark + 1)`, so it is
+event time except inside a burst at one nanosecond, and it **strictly rises**
+on every frame of a stream. A consumer keeps, per bucket key, the frame with
+the higher watermark and never trusts arrival order: a bucket can be sent
+again — an `onUpdate` Pack emits on every field arrival, and an
+`onBucketClose` Pack re-emits a bucket a late straggler completes (a closed
+bucket is only logical). **Absent** while the stream has seen no event time.
 
 Delivery is lossy (see flow control below) and quiet buckets emit nothing, so a
-consumer must key off `bucketStartMs` rather than counting frames: bars arrive
-in increasing order but not necessarily consecutively. See
+consumer must key off `bucketStartMs` rather than counting frames: bars
+usually arrive in increasing order but not necessarily consecutively, and a
+straggler may re-send an older bar with a higher `watermarkNs`. See
 `specs/2026-09-20-timestamps-on-the-wire/SPEC.md` D7/D9/D10 for the downstream
 contract this feeds.
 

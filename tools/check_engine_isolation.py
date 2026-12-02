@@ -1004,6 +1004,9 @@ VOCAB_EXEMPT = {
                      "names its entries"),
     "level": ("word", "parseObKey's level.* token; the Logger's log level"),
     "agg": ("word", "parseObKey's .agg suffix; TreeBuilder's Aggregate local"),
+    "at": ("word", "parseObKey's at token; an indexed accessor, as in "
+                   "std::vector::at and the reference plugin's "
+                   "LogicalClock::at(n), which -O0 emits out of line (ENC-1828)"),
     "default": ("word", "MarketFieldMap's default profile name; a C++ "
                         "keyword, never an identifier"),
 }
@@ -2011,6 +2014,10 @@ def selftest_artifacts(failures: list[str], log: list[str]) -> int:
          "StringBuffer>::Level::Level()", None),
         ("clean-exempt-word", "krn::stats::mean(std::vector<double> const&)",
          None),
+        # ENC-1828: the reference plugin's accessor, as a Debug build's nm
+        # prints it.  Release inlines it, so only -O0 ever showed it.
+        ("clean-exempt-accessor",
+         "krn::synthetic::LogicalClock::at(unsigned long) const", None),
         ("clean-engine", "krn::Dispatcher::onTick(krn::Event const&)", None),
     )
     for name, sym, want in cases:

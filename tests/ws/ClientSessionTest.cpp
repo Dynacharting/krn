@@ -737,6 +737,75 @@ TEST(ClientSessionTest, BucketedPipelineStampsBucketStartMsOnTheWire) {
   stream.close(ws::close_code::normal, ec);
 }
 
+// ENC-1763 / chart-fill SPEC D-k — ACCEPTANCE. Subscribing to a time-bucketed
+// tree returns, in the `subscribed` ack, a key list with one event-time key and
+// its grid, in treaty StreamKey's JSON shape, for the agent to copy into
+// StreamSchema.keys.
+TEST(ClientSessionTest, BucketedSubscriptionAckReportsItsOneEventTimeKey) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  const std::string req =
+    R"({"type":"subscribe","requests":[{"id":"r-keys","streamKey":"KEYLIVE","field":"px",)"
+    R"("name":"bars","pipeline":[{"type":"TumblingWindow","periodMs":60000},)"
+    R"({"type":"VectorReducer","fn":"max"}]}]})";
+  stream.write(asio::buffer(req));
+
+  const std::string ack = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  EXPECT_EQ(ack,
+    R"({"type":"subscribed","requestId":"r-keys","name":"bars","keys":[)"
+    R"({"name":"time","dtype":"STREAM_KEY_DTYPE_INT64","kind":"STREAM_KEY_KIND_ORDERED",)"
+    R"("grid":{"int64Value":"60000000000"},"eventTime":true,)"
+    R"("encoding":{"form":"STREAM_KEY_ENCODING_FORM_FULL"}}]})");
+
+  rapidjson::Document d;
+  d.Parse(ack.c_str());
+  ASSERT_FALSE(d.HasParseError()) << ack;
+  ASSERT_TRUE(d.HasMember("keys") && d["keys"].IsArray()) << ack;
+  int eventTimeKeys = 0;
+  for (const auto& k : d["keys"].GetArray())
+    if (k.HasMember("eventTime") && k["eventTime"].GetBool()) ++eventTimeKeys;
+  EXPECT_EQ(eventTimeKeys, 1) << ack;
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// ENC-1763 — ACCEPTANCE. A tree whose output would carry two event-time keys
+// (branches on different grids merging into one Pack) is refused at build: an
+// error frame naming both branches, no ack, nothing subscribed.
+TEST(ClientSessionTest, TwoEventTimeKeysAreRefusedAtBuild) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  const std::string req =
+    R"({"type":"subscribe","requests":[{"id":"r-two","streamKey":"TWOKEY","field":"px",)"
+    R"("node":{"type":"Pack","fields":{)"
+    R"("a":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("b":{"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":300000},{"type":"VectorReducer","fn":"max"}]}}}}]})";
+  stream.write(asio::buffer(req));
+
+  const std::string frame = readFrameBounded(stream, std::chrono::seconds(2));
+  rapidjson::Document d;
+  d.Parse(frame.c_str());
+  ASSERT_FALSE(d.HasParseError()) << frame;
+  EXPECT_STREQ(d["type"].GetString(), "error") << frame;
+  EXPECT_STREQ(d["where"].GetString(), "build") << frame;
+  EXPECT_NE(std::string(d["message"].GetString()).find("two event-time output keys"),
+            std::string::npos) << frame;
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
 // The complement, and the compatibility guarantee: a subscription with no
 // bucketing declares no basis, so the key is ABSENT — not `0`, which would
 // read as a 1970 epoch. Un-bucketed update frames keep the exact four-key
@@ -772,6 +841,10 @@ TEST(ClientSessionTest, UnbucketedSubscriptionEmitsNoBucketStartMs) {
   ASSERT_FALSE(upd.HasParseError()) << updatePayload;
   EXPECT_FALSE(upd.HasMember("bucketStartMs"))
       << "an un-bucketed stream must declare no basis at all: " << updatePayload;
+  // ENC-1762: the tick carried no event time, so the stream has no position
+  // in the data and the frame carries no watermark — not a 0.
+  EXPECT_FALSE(upd.HasMember("watermarkNs"))
+      << "an untimed stream must report no watermark: " << updatePayload;
 
   beast::error_code ec;
   stream.close(ws::close_code::normal, ec);
@@ -917,6 +990,13 @@ TEST(ClientSessionTest, OnBucketCloseOhlcPutsExactlyOneBarPerBucketOnTheWire) {
     EXPECT_DOUBLE_EQ(v["l"].GetDouble(), expected[i].l) << updates[i];
     EXPECT_DOUBLE_EQ(v["c"].GetDouble(), expected[i].c) << updates[i];
     EXPECT_STREQ(upd["requestId"].GetString(), "bars");
+    // ENC-1762 / chart-fill SPEC D-h: every output carries a watermark, an
+    // exact integer of event-time ns — here the bar's last tick (bucket + 50
+    // ms), since nothing later went out on this stream first.
+    ASSERT_TRUE(upd.HasMember("watermarkNs") && upd["watermarkNs"].IsInt64())
+        << "the bar must carry its watermark as an exact integer: " << updates[i];
+    EXPECT_EQ(upd["watermarkNs"].GetInt64(), (expected[i].bucket + 50) * kMsNs)
+        << updates[i];
   }
 
   beast::error_code ec;
