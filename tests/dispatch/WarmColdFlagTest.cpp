@@ -41,6 +41,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -488,4 +490,88 @@ TEST_F(WarmColdFlag, WalkRefusesAValueDropperInATreeWithHistory) {
     d.Parse(req("[" + filter + "]").c_str());
     EXPECT_TRUE(engine::analyzeFill(d, util::Config{}).fillable());
   }
+}
+
+namespace {
+// Feeds ticks of the given event types (one px each) to a Listener on
+// "avgN"; returns each delivered value's warm bit. `afterFirst` runs after
+// the first tick (to register a computer late).
+std::vector<bool> avgWarmBits(const std::vector<std::string>& types,
+                              const std::function<void()>& afterFirst = {}) {
+  util::Config cfg;
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store, cfg);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  rapidjson::Document d;
+  d.Parse(R"({"key":1,"streamKey":"BTC","field":"avgN"})");
+  auto sink = std::make_shared<Sink>();
+  tree::BuiltChain chain = tree::buildForRequest(d, deps, sink);
+  for (std::size_t i = 0; i < types.size(); ++i) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px", priceAt(static_cast<std::int64_t>(i)), payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.type        = types[i];
+    ev.payload     = payload;
+    ev.eventTimeNs = (kT0Ms + static_cast<std::int64_t>(i) * 1'000) * kMsNs;
+    disp.onTick(ev);
+    if (i == 0 && afterFirst) afterFirst();
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  std::vector<bool> bits;
+  for (const Out& o : sink->out()) bits.push_back(o.warm);
+  return bits;
+}
+} // namespace
+
+// The review's case 1: a computer counts ITS OWN event type. On a stream that
+// interleaves another type, its k-th value (k from 0) had k ticks of its own
+// before it, whatever the stream's total: warm iff k >= kAvgN.
+TEST_F(WarmColdFlag, AComputersWarmUpCountsOnlyItsOwnEventType) {
+  registerAvg();
+  std::vector<std::string> types;
+  for (int i = 0; i < 300; ++i) types.push_back(i % 2 ? std::string(kAvgType) : "other");
+  const auto bits = avgWarmBits(types);
+  ASSERT_EQ(bits.size(), 150u);
+  for (std::size_t k = 0; k < bits.size(); ++k)
+    EXPECT_EQ(bits[k], k >= kAvgN) << "value " << k;
+}
+
+// The review's case 2: a computer registered after the Dispatcher's first
+// ingest is gated by its own declaration from its first value.
+TEST_F(WarmColdFlag, AComputerRegisteredLateIsGatedFromItsFirstValue) {
+  std::vector<std::string> types{"other"};
+  for (int i = 0; i < 120; ++i) types.push_back(kAvgType);
+  const auto bits = avgWarmBits(types, [this] { registerAvg(); });
+  ASSERT_EQ(bits.size(), 120u);
+  for (std::size_t k = 0; k < bits.size(); ++k)
+    EXPECT_EQ(bits[k], k >= kAvgN) << "value " << k;
+}
+
+// A computer that is never warm (it declares "all of it") gates only the keys
+// it writes: a pulled raw key still fills exactly.
+TEST_F(WarmColdFlag, ANeverWarmComputerDoesNotGateRawKeys) {
+  engine::HistoryDepth all{0, std::numeric_limits<std::uint64_t>::max()};
+  engine::EventComputerRegistry::registerFactory(
+      kAvgType, "warmcold.forever",
+      engine::EventComputerRegistry::Factory{
+          [](const util::Config&) { return std::make_unique<AvgComputer>(); }},
+      engine::ComponentFillFn{[all](const util::Config&) {
+        return engine::FillDeclaration::replayableWith(all).writingAsOf();
+      }});
+  gEventType = kAvgType;
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"latenessMs":0,
+              "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})";
+  const auto ts = every(7'000, 2'000);
+  const std::int64_t x0 = 100 * kMinMs;
+  // The pulled raw key is warm though the computer never is.
+  const auto live = replay(tree, ts, ts.front(), x0);
+  const auto fill = replay(tree, ts, x0 - kMinMs, x0);
+  EXPECT_TRUE(warmFrom(fill, x0));
+  EXPECT_EQ(view(fill.outs, x0, true), view(live.outs, x0, false));
 }
