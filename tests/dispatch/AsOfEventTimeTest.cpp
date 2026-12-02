@@ -305,7 +305,7 @@ TEST(AsOfEventTime, AnUndeclaredKeyKeepsItsLatestArrivalSlot) {
 // retains only the lookback span plus the newest version older than it.
 TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
   AtomicStore store;
-  store.declareLookback("BTC", "vol", 10 * kMsNs);
+  store.declareLookback("BTC", "vol", 1000 * kMsNs);
   store.setAt("BTC", "vol", 1.0, 100 * kMsNs);
   store.setAt("BTC", "vol", 3.0, 300 * kMsNs);
   store.setAt("BTC", "vol", 2.0, 200 * kMsNs);    // late
@@ -318,10 +318,10 @@ TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
   EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 2.5)
       << "get stays the latest arrival for every reader that asks no time";
 
-  // Far ahead: everything older than 1000ms - 10ms goes but the newest base.
-  store.setAt("BTC", "vol", 4.0, 1000 * kMsNs);
+  // Far ahead: everything older than 2000ms - 1000ms goes but the newest base.
+  store.setAt("BTC", "vol", 4.0, 2000 * kMsNs);
   EXPECT_EQ(store.versionCount("BTC", "vol"), 2u);
-  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 995 * kMsNs)), 3.0);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 1995 * kMsNs)), 3.0);
   // A reader lagging by more than the lookback gets the oldest kept version
   // (the documented limit), never silence.
   known = false;
