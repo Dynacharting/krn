@@ -853,3 +853,77 @@ TEST(TimerThroughRouter, AGroupSplitWhoseFactoryThrowsAtTheBindBindsNothing) {
   EXPECT_NO_THROW(deliver = split.bindAtClock(StreamValue{"", 0.0, 0, 7}));
   EXPECT_FALSE(deliver);
 }
+
+// ===== TEMP REVIEW PROBES (revert) =====
+namespace {
+void probe(const char* name, const char* json) {
+  const Replay r = replay(json);
+  std::string s = std::string("PROBE ") + name + ": ";
+  if (!r.buildError.empty()) {
+    s += "REFUSED [" + r.buildError.substr(0, 90) + "...] listeners=" +
+         std::to_string(r.listenersAfterRefusal);
+  } else {
+    s += "BUILT n=" + std::to_string(r.out.size()) + " :";
+    for (std::size_t i = 0; i < r.out.size() && i < 6; ++i) {
+      char b[96];
+      std::snprintf(b, sizeof b, " %.0f@%lld", r.out[i].value,
+        (long long)((r.out[i].eventTimeNs / kMsNs - kT0Ms) / kStepMs));
+      s += b;
+    }
+  }
+  std::printf("%s\n", s.c_str());
+}
+} // namespace
+#define AAP R"({"type":"AtomicAccessor","streamKey":"BTC","field":"px"})"
+#define AAQ R"({"type":"AtomicAccessor","streamKey":"BTC","field":"qty"})"
+#define EXV R"({"type":"Expr","expr":{"ref":"value"}})"
+#define BTP R"({"type":"BucketTime","ms":60000,"child":)" AAP "}"
+#define HDR R"({"key":1,"streamKey":"BTC","field":"px",)"
+TEST(ReviewProbe, All) {
+  // expected bars (no look-ahead): px 103 107 111..., qty 5003 5007 ...
+  probe("baseline_ok", HDR R"("node":)" BTP "}");
+  probe("packSiblingAA_ab", HDR R"("node":{"type":"Pack","fields":{"a":)" BTP R"(,"b":)" AAQ R"(}},
+     "pipeline":[{"type":"Expr","expr":{"ref":"b"}}]})");
+  probe("packSiblingAA_ba", HDR R"("node":{"type":"Pack","fields":{"b":)" AAQ R"(,"a":)" BTP R"(}},
+     "pipeline":[{"type":"Expr","expr":{"ref":"b"}}]})");
+  probe("packSiblingListener", HDR R"("node":{"type":"Pack","fields":{"b":{"type":"Listener","streamKey":"BTC","field":"qty"},"a":)" BTP R"(}},
+     "pipeline":[{"type":"Expr","expr":{"ref":"b"}}]})");
+  probe("aggSiblingAA", HDR R"("node":{"type":"Aggregate","arity":2,"inputs":[)" AAQ "," BTP R"(]},
+     "pipeline":[{"type":"Worker","fn":"min"}]})");
+  probe("letRefPackSibling", HDR R"("node":{"type":"Let","bindings":{"bar":)" BTP R"(},
+     "body":{"type":"Pack","fields":{"b":)" AAQ R"(,"a":{"type":"Ref","name":"bar"}}}},
+     "pipeline":[{"type":"Expr","expr":{"ref":"b"}}]})");
+  probe("timerChildPackListener", HDR R"("node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{"b":{"type":"Listener","streamKey":"BTC","field":"qty"},"a":)" AAP R"(}}},
+     "pipeline":[{"type":"Expr","expr":{"ref":"b"}}]})");
+  probe("letStageAfterTimer_prodReader", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,
+     {"type":"Let","bindings":{"q":)" AAQ R"(},"body":{"type":"Ref","name":"q"}}]}})");
+  probe("letStageAfterTimer_refThenReader", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},
+     {"type":"Let","bindings":{"q":)" EXV R"(},"body":{"type":"Ref","name":"q"}},)" AAQ R"(]}})");
+  probe("childlessTimer_LetProdPush_bodyRefReader", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},
+     {"type":"Let","bindings":{"q":)" EXV R"(},"body":{"type":"Tee","outputs":[)" AAP R"(,{"type":"Chain","stages":[{"type":"Ref","name":"q"},)" AAQ R"(]}]}}]}})");
+  probe("nestedLetInnerProdRefOuter", HDR R"("node":{"type":"Let","bindings":{"bar":)" BTP R"(},
+     "body":{"type":"Let","bindings":{"x":{"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" EXV R"(]}},
+       "body":{"type":"Chain","stages":[{"type":"Ref","name":"x"},)" AAQ R"(]}}}})");
+  probe("nestedLetBodyRefOuterInFanIn", HDR R"("node":{"type":"Let","bindings":{"bar":)" BTP R"(},
+     "body":{"type":"Chain","stages":[{"type":"Let","bindings":{"y":)" EXV R"(},
+       "body":{"type":"Aggregate","arity":1,"inputs":[{"type":"Ref","name":"bar"}]}},)" AAQ R"(]}}})");
+  probe("childlessTimerLetTwoConsumersBoundAndPushReader", HDR R"("node":{"type":"Let","bindings":{"bar":{"type":"BucketTime","ms":60000}},
+     "body":{"type":"Tee","outputs":[{"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" AAP R"(]},
+       {"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" EXV "," AAQ R"(]}]}}})");
+  probe("childlessTimerLetConsumerIsReaderDirect", HDR R"("node":{"type":"Chain","stages":[
+     {"type":"Let","bindings":{"bar":{"type":"BucketTime","ms":60000}},"body":{"type":"Ref","name":"bar"}},)" AAP "," EXV R"(]}})");
+  probe("childlessTimerLetConsumerReaderThenReader", HDR R"("node":{"type":"Chain","stages":[
+     {"type":"Let","bindings":{"bar":{"type":"BucketTime","ms":60000}},"body":{"type":"Ref","name":"bar"}},)" AAP "," AAQ R"(]}})");
+  probe("teeSiblingTimerAndReader_shouldBuild", HDR R"("node":{"type":"Tee","outputs":[)" BTP "," AAQ R"(]}})");
+  probe("readerAfterTimerViaSelfClockedSplitChild_shouldBuild", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,
+     {"type":"GroupSplit","child":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},)" AAQ R"(]}}]}})");
+  probe("splitChildTimerThenReaderOutside", HDR R"("node":{"type":"Chain","stages":[{"type":"GroupSplit","child":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"px"},)" BTP R"(]}},)" AAQ R"(]}})");
+  probe("intervalChildlessInTimerChildTee", HDR R"("node":{"type":"Chain","stages":[{"type":"Tee","outputs":[{"type":"BucketTime","ms":60000}]},)" AAP "," EXV "," AAQ R"(]}})");
+  probe("tumblingThenTimer", HDR R"("pipeline":[{"type":"TumblingWindow","ms":60000},{"type":"VectorReducer","fn":"last"},)" BTP "]}");
+  probe("tumblingInPackFieldThenReaderAfter", HDR R"("node":{"type":"Chain","stages":[{"type":"Pack","fields":{"w":{"type":"Chain","stages":[{"type":"TumblingWindow","ms":60000},{"type":"VectorReducer","fn":"last"}]}}},{"type":"Field","name":"w"},)" AAQ R"(]}})");
+  probe("switchAfterTimerReaderCase", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,{"type":"Switch","select":0,"cases":[)" AAQ R"(]}]}})");
+  probe("timerInSwitchCaseThenReader", HDR R"("node":{"type":"Chain","stages":[{"type":"Switch","select":0,"cases":[)" BTP R"(]},)" AAQ R"(]}})");
+  probe("filterWorkerFieldThenReader", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,{"type":"Filter","when":true},{"type":"Worker","fn":"min"},)" AAQ R"(]}})");
+  probe("packAfterTimerReaderInput", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,{"type":"Pack","fields":{"a":)" EXV R"(,"b":)" AAQ R"(}},{"type":"Field","name":"b"}]}})");
+  probe("childlessTimerPackBoundAndPushInputs_shouldBuild", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},{"type":"Pack","fields":{"a":)" EXV R"(,"b":)" AAQ R"(}},{"type":"Field","name":"b"}]}})");
+}
