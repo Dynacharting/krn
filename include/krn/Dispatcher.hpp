@@ -308,7 +308,8 @@ public:
   // before the write, and its span of event time), and cold again from any
   // later write by a computer that was not. ENC-1904: a computer that declares
   // its outputs per field (`FillDeclaration::outputsDeclared`) is judged, for
-  // a listed field, by that field's own warm-up. A stream or key past the tracking
+  // a listed field, by that field's own warm-up, and an unlisted field is
+  // never warm. A stream or key past the tracking
   // bounds (maxSymbols, maxFieldsPerSymbol) answers cold.
   bool derivedWarmAt(const std::string& symbol, const std::string& field,
                      std::int64_t eventTimeNs) const;

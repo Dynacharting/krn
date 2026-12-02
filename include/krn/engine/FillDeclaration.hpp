@@ -175,9 +175,17 @@ struct FillDeclaration {
   //     that reads none of them — a raw-only tree fills from the first record.
   //     The warm/cold bit (`StreamValue::warm`) of a value the computer
   //     notifies or writes under a listed field is judged by that field's
-  //     depth. A value under a field it did NOT list is judged by `depth`, so
-  //     a list that misses a field never makes a value warm early (the walk
-  //     plans nothing for it, and the region evaluator widens on the cold bit).
+  //     depth. A value under a field it did NOT list is a declaration defect
+  //     and is NEVER warm (undeclared means cold): the walk plans nothing for
+  //     it, the region evaluator widens on the cold bit until the data runs
+  //     out, and answers no data. A missing entry never makes a value warm.
+  //     `depth` is then unused.
+  //
+  // A listed field's depth is ALL the history its value needs, including the
+  // warm-up of any store key the computer reads to make it (an output built
+  // from another computer's SMA-200 needs that SMA's 200 records too). The
+  // engine cannot see that dependency, so the walk plans exactly what is
+  // declared here: a depth that omits an input's warm-up under-plans.
   //
   // A field listed twice takes the larger of its depths. An empty field name
   // is a declaration defect, refused by the walk.

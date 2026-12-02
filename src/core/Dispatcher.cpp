@@ -62,13 +62,15 @@ bool needMet(const engine::HistoryDepth& need, const std::optional<Count>& befor
 
 // ENC-1904: the warm bit of a value the running computer produces under
 // FIELD, inside this thread's ingest. A computer that declares its outputs per
-// field is judged by that field's own warm-up; a field it did not list, and a
-// computer that lists none, by its single per-computer depth (`warm`).
+// field is judged by that field's own warm-up, and a computer that lists none
+// by its single per-computer depth (`warm`). A field missing from a declared
+// list is a declaration defect: NEVER warm (undeclared means cold), so the
+// fill widens until its data runs out and answers no data, never a guess.
 bool ingestWarmFor(const std::string& field) {
   const auto* m = tlIngest.outputs;
   if (!m) return tlIngest.warm;
   auto it = m->find(field);
-  if (it == m->end()) return tlIngest.warm;
+  if (it == m->end()) return false;
   struct Before { std::uint64_t records; std::int64_t firstNs; };
   std::optional<Before> before;
   if (tlIngest.counted) before = Before{tlIngest.records, tlIngest.firstNs};
