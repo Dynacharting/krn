@@ -46,6 +46,7 @@ public:
   bool bindAdvancesClock() const noexcept override { return anyBoundBranchAdvancesClock_; }
   // ENC-1841: the clock's lookback reaches every branch it may bind.
   void declareAsOfLookback(std::int64_t lookbackNs) override;
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // Any branch may be handed the value, so any branch's answer.
   bool readsBehindClock() const noexcept override { return anyBranchReadsBehindClock_; }
   // ENC-1854: any branch may be handed the value, so only when all withhold it.

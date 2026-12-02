@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "krn/nodes/Switch.hpp"
 #include "krn/nodes/NodeEnv.hpp"
 #include "krn/util/Logger.hpp"
@@ -65,6 +66,19 @@ void Switch::declareAsOfLookback(std::int64_t lookbackNs) {
   }
   for (auto& b : branches)
     if (b && b->samplesAtClock()) b->declareAsOfLookback(lookbackNs);
+}
+
+std::int64_t Switch::asOfChangedUntil(std::int64_t sinceNs) {
+  std::vector<std::shared_ptr<INode>> branches;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    branches = cases_;
+    branches.push_back(default_);
+  }
+  std::int64_t until = sinceNs;
+  for (auto& b : branches)
+    if (b && b->samplesAtClock()) until = std::max(until, b->asOfChangedUntil(sinceNs));
+  return until;
 }
 
 std::function<void()> Switch::bindAtClock(const StreamValue& clock) {

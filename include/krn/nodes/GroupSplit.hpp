@@ -63,6 +63,7 @@ public:
   void declareAsOfLookback(std::int64_t lookbackNs) override {
     if (samplesAtClock()) lookbackNs_.store(lookbackNs, std::memory_order_release);
   }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // A materialize-only child is never handed the value, so it cannot read
   // behind it.
   bool readsBehindClock() const noexcept override {

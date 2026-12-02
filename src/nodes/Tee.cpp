@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "krn/nodes/Tee.hpp"
 
 #include <functional>
@@ -30,6 +31,18 @@ void Tee::declareAsOfLookback(std::int64_t lookbackNs) {
   }
   for (auto& o : outs)
     if (o && o->samplesAtClock()) o->declareAsOfLookback(lookbackNs);
+}
+
+std::int64_t Tee::asOfChangedUntil(std::int64_t sinceNs) {
+  std::vector<std::shared_ptr<INode>> outs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    outs = outputs_;
+  }
+  std::int64_t until = sinceNs;
+  for (auto& o : outs)
+    if (o && o->samplesAtClock()) until = std::max(until, o->asOfChangedUntil(sinceNs));
+  return until;
 }
 
 std::function<void()> Tee::bindAtClock(const StreamValue& clock) {
