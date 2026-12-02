@@ -204,7 +204,6 @@ void Dispatcher::unregisterListener(const std::string& symbol,
   } else {
     symIt->second = std::move(next);
   }
-  _listenerGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1900
 }
 
 // ENC-1900. See the header.
