@@ -321,3 +321,47 @@ TEST(ProbeENC1847, MemoryPerSymbol) {
   std::cout << "Pack 2 fields, " << syms << " symbols x 1000 keys: +" << (after - before) / 1024
             << " MiB (sizeof ArgValue=" << sizeof(ArgValue) << ", ArgType=" << sizeof(ArgType) << ")\n";
 }
+
+TEST(ProbeENC1847, PackOnUpdateKeyAndEventTimeDisagree) {
+  auto sink = std::make_shared<PSink>();
+  auto pack = std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
+                                     JoinBy::StreamKey, "", EmitPolicy::OnUpdate);
+  auto p0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 0);
+  auto p1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 1);
+  for (int k = 4; k <= 7; ++k) p1->onValue(pat(k, kT0Ms + k * kMinMs));   // event time inside own bucket
+  p0->onValue(pat(100, kT0Ms + 4 * kMinMs));                              // p's bucket 4 closes late (fill order)
+  int bad = 0;
+  for (auto& o : sink->out) {
+    const std::int64_t evMs = o.eventTimeNs / kMsNs;
+    const bool inside = evMs >= o.bucketStartMs && evMs < o.bucketStartMs + kMinMs;
+    std::cout << "key=+" << (o.bucketStartMs - kT0Ms) / kMinMs << "min eventTime=+"
+              << (evMs - kT0Ms) / 1000.0 << "s " << pshow(o.value) << (inside ? "" : "  <-- event time outside its key") << "\n";
+    bad += !inside;
+  }
+  EXPECT_EQ(bad, 0);
+}
+
+// Same tree as RollupAfterPackOnUpdate, fill order only, with the correct answer.
+TEST(ProbeENC1847, RollupAfterPackOnUpdateFillIsWrong) {
+  const std::string json =
+    std::string(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)"
+      R"({"type":"Pack","fields":{"p":)") + input("px", "last") + R"(,"q":)" + input("qty", "last") +
+    R"(}},{"type":"Field","name":"p"},)"
+    R"({"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},)"
+    R"({"type":"VectorReducer","fn":"sum"}]}})";
+  std::vector<PTick> fill = {
+    {4 * 60'000 + 1'000, {{"px", 100}, {"qty", 1}}},
+    {5 * 60'000 + 1'000, {{"qty", 2}}},
+    {6 * 60'000 + 1'000, {{"qty", 3}}},
+    {7 * 60'000 + 1'000, {{"qty", 4}}},
+    {8 * 60'000 + 1'000, {{"qty", 5}}},
+    {11 * 60'000 + 1'000, {{"qty", 6}}},
+    {11 * 60'000 + 2'000, {{"px", 1}}},
+    {16 * 60'000 + 1'000, {{"px", 1}, {"qty", 7}}},
+  };
+  auto f = prun(json, fill);
+  std::cout << "FILL rollup:\n" << dumpMap(f.merged());
+  // p's as-of value is 100 for keys 4..8; key 4 is in [0,5), keys 5..8 in [5,10).
+  EXPECT_EQ(f.merged().at(kT0Ms), "100");
+  EXPECT_EQ(f.merged().at(kT0Ms + 5 * kMinMs), "400");
+}
