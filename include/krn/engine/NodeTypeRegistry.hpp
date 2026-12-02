@@ -118,8 +118,9 @@ public:
   static void clear() {
     std::lock_guard lk(mx());
     map().clear();
-<<<<<<< HEAD
     fills().clear();
+    keyDecls().clear();
+    keyFlows().clear();
   }
 
   // ENC-1764 — declare whether `name` is replayable and its history depth.
@@ -150,19 +151,14 @@ public:
 private:
   static std::unordered_map<std::string, NodeFillFn>& fills() {
     static std::unordered_map<std::string, NodeFillFn> m;
-=======
-    keyDecls().clear();
-    keyFlows().clear();
+    return m;
   }
-
-private:
   static std::unordered_map<std::string, NodeKeyFlowFn>& keyFlows() {
     static std::unordered_map<std::string, NodeKeyFlowFn> m;
     return m;
   }
   static std::unordered_map<std::string, NodeOutputKeysFn>& keyDecls() {
     static std::unordered_map<std::string, NodeOutputKeysFn> m;
->>>>>>> origin/master
     return m;
   }
   static std::unordered_map<std::string, NodeBuilderFn>& map() {

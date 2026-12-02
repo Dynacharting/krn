@@ -148,8 +148,8 @@ void Worker::shutdown() noexcept {
 std::optional<bool> Worker::warmupSatisfied() const noexcept {
   std::lock_guard<std::mutex> lk(mx_);
   if (acc_.empty()) return false;
-  for (const auto& [sym, vec] : acc_)
-    if (vec.size() < MAX_ACC) return false;
+  for (const auto& [sym, a] : acc_)
+    if (a.vals.size() < MAX_ACC) return false;
   return true;
 }
 
