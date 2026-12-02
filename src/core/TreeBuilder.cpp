@@ -2428,6 +2428,9 @@ void registerBuiltinNodeTypes() {
         // ENC-1853: its clock drops what is older than its own lateness, so a
         // re-send from a window upstream must reach no further back than that.
         const std::int64_t ms = periodMsOf(v);
+        // ENC-1898: key flow runs before the builder, so refuse an over-limit
+        // period here, by name, before `ms * 1e6` can overflow.
+        refusePeriodTooLarge(ms, "BucketTime", "ms");
         KeyFlowContext::refuseShortLateness(in, v, ms * 1'000'000, "BucketTime", path);
         KeyFlowState pulse = ctx.declared(v, path);
         auto c = v.FindMember("child");
@@ -2558,8 +2561,9 @@ void registerBuiltinNodeTypes() {
          const std::string& path) {
         KeyFlowContext::refuseMemberwise(in, "TumblingWindow", path);
         const std::int64_t ms = periodMsOf(v);
+        refusePeriodTooLarge(ms, "TumblingWindow", "periodMs");   // ENC-1898, as BucketTime
         KeyFlowContext::refuseMisalignedRollup(in, ms * 1'000'000, "TumblingWindow", path);
-        KeyFlowContext::refuseShortLateness(in, v, std::int64_t{ms} * 1'000'000,
+        KeyFlowContext::refuseShortLateness(in, v, ms * 1'000'000,
                                             "TumblingWindow", path);   // ENC-1853
         return ctx.declared(v, path);
       });
