@@ -14,8 +14,10 @@
 #include "krn/TreeBuilder.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
+#include "krn/engine/EngineRegistries.hpp"
 #include "krn/engine/FillDeclaration.hpp"
 #include "krn/engine/Fillability.hpp"
+#include "krn/engine/IConnector.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
 #include "krn/nodes/Worker.hpp"
@@ -94,14 +96,15 @@ private:
   EventComputerRegistry::Table saved_;
 };
 
-// A provider namespace for one test, removed (with its declaration) after.
+// A provider namespace for one test, forgotten entirely (provider, declaration
+// and the record that it had one) after.
 class ScopedProvider {
 public:
   explicit ScopedProvider(std::string ns) : ns_(std::move(ns)) {
     AtomicProviderRegistry::registerNamespace(
         ns_, [](const std::string&, const std::string&) { return 1.0; });
   }
-  ~ScopedProvider() { AtomicProviderRegistry::unregisterNamespace(ns_); }
+  ~ScopedProvider() { AtomicProviderRegistry::forgetNamespaceForTest(ns_); }
   const std::string& ns() const { return ns_; }
 
 private:
@@ -195,8 +198,9 @@ TEST(FillabilityTest, DeclaringTheProviderIsTheOnlyDifference) {
   EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
   AtomicProviderRegistry::declareFill(provider.ns(), FillDeclaration::replayableWith());
   EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
-  // unregisterNamespace drops the declaration with the provider, so a later
-  // registration under the same name starts undeclared again.
+  // Registering the namespace again replaces the provider, and a replaced
+  // provider starts undeclared again (unregistering alone keeps the
+  // declaration — ENC-1874).
   AtomicProviderRegistry::unregisterNamespace(provider.ns());
   AtomicProviderRegistry::registerNamespace(
       provider.ns(), [](const std::string&, const std::string&) { return 0.0; });
@@ -789,3 +793,151 @@ TEST(FillabilityTest, CorpusVerdicts) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// ENC-1874 — a plugin's fill declarations hold for the life of its
+// registration, whatever its lifecycle does to the provider itself.
+//
+// `BookPlugin` is shaped like krn-common's MarketConnector (ENC-1769): its
+// `registerWith` registers a book provider declared NOT replayable, and its
+// `stop()` withdraws every provider with `AtomicProviderRegistry::clear()`.
+// The fill process registers plugins and never starts them; a live process
+// stops them at shutdown. Neither may make a book-derived tree fillable.
+namespace {
+
+class BookPlugin final : public krn::engine::IConnector {
+public:
+  explicit BookPlugin(std::string ns) : ns_(std::move(ns)) {}
+  std::string_view name() const override { return "fill.test.book"; }
+  void registerWith(krn::engine::EngineRegistries&) override {
+    AtomicProviderRegistry::registerNamespace(
+        ns_, [](const std::string&, const std::string&) { return 7.0; },
+        krn::engine::ComponentFillFn{[](const krn::util::Config&) {
+          return FillDeclaration::notReplayable("the book is rebuilt on replay")
+              .readingL1("mbo");
+        }});
+  }
+  void start() override {}
+  void stop() noexcept override {
+    try { AtomicProviderRegistry::clear(); } catch (...) {}
+  }
+
+private:
+  std::string ns_;
+};
+
+std::string bookTree(const std::string& ns) {
+  return R"({"streamKey":"S","field":"price",
+             "node":{"type":"AtomicAccessor","field":")" + ns + R"(.best.bid.price"}})";
+}
+
+// Exactly one refusal, naming the provider, carrying its declared reason.
+void expectBookRefused(const FillAnalysis& a, const std::string& ns,
+                       const char* when) {
+  ASSERT_FALSE(a.fillable()) << when;
+  ASSERT_EQ(a.refusals.size(), 1u) << when << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "atomic provider '" + ns + "'") << when;
+  EXPECT_EQ(a.refusals[0].path, "node") << when;
+  EXPECT_NE(a.refusals[0].reason.find("the book is rebuilt on replay"),
+            std::string::npos) << when << ": " << a.refusals[0].reason;
+}
+
+} // namespace
+
+TEST(FillabilityTest, BookTreeStaysUnfillableAfterThePluginStops) {
+  ScopedComputers computers;
+  const std::string ns = uniqueName("fillbook");
+  BookPlugin plugin(ns);
+  krn::engine::EngineRegistries regs{};
+  auto rq = parse(bookTree(ns));
+
+  plugin.registerWith(regs);                        // the fill process: never started
+  expectBookRefused(analyzeFill(rq, krn::util::Config{}), ns, "registered, never started");
+
+  plugin.stop();                                    // stopped without ever starting
+  expectBookRefused(analyzeFill(rq, krn::util::Config{}), ns, "never started, then stopped");
+
+  plugin.registerWith(regs);                        // the live process
+  plugin.start();
+  expectBookRefused(analyzeFill(rq, krn::util::Config{}), ns, "started");
+  plugin.stop();
+  expectBookRefused(analyzeFill(rq, krn::util::Config{}), ns, "started, then stopped");
+
+  AtomicProviderRegistry::unregisterNamespace(ns);  // a single withdrawal, too
+  expectBookRefused(analyzeFill(rq, krn::util::Config{}), ns, "unregistered");
+
+  AtomicProviderRegistry::forgetNamespaceForTest(ns);
+}
+
+// A missing declaration is never fillable: a provider that was registered
+// UNDECLARED and then withdrawn is still refused as undeclared, not read as a
+// raw dotted field.
+TEST(FillabilityTest, WithdrawnUndeclaredProviderStaysUndeclared) {
+  ScopedComputers computers;
+  const std::string ns = uniqueName("fillbook");
+  auto rq = parse(bookTree(ns));
+  AtomicProviderRegistry::registerNamespace(
+      ns, [](const std::string&, const std::string&) { return 1.0; });
+  AtomicProviderRegistry::clear();
+
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "atomic provider '" + ns + "'");
+  EXPECT_NE(a.refusals[0].reason.find("undeclared means unfillable"), std::string::npos)
+      << a.refusals[0].reason;
+
+  // Replacing a declared provider with an undeclared one, then stopping,
+  // lands in the same place (the replacement's declaration is the one that
+  // stands, and it has none).
+  AtomicProviderRegistry::registerNamespace(
+      ns, [](const std::string&, const std::string&) { return 1.0; },
+      krn::engine::ComponentFillFn{[](const krn::util::Config&) {
+        return FillDeclaration::replayableWith();
+      }});
+  AtomicProviderRegistry::registerNamespace(
+      ns, [](const std::string&, const std::string&) { return 2.0; });
+  AtomicProviderRegistry::unregisterNamespace(ns);
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
+
+  AtomicProviderRegistry::forgetNamespaceForTest(ns);
+}
+
+// A provider declared replayable but withdrawn resolves nothing on replay, so
+// it is refused and named too — and registering it again is the only
+// difference.
+TEST(FillabilityTest, WithdrawnReplayableProviderIsRefusedUntilRegisteredAgain) {
+  ScopedComputers computers;
+  const std::string ns = uniqueName("fillbook");
+  auto rq = parse(bookTree(ns));
+  auto fn = [](const std::string&, const std::string&) { return 1.0; };
+  AtomicProviderRegistry::registerNamespace(ns, fn,
+      krn::engine::ComponentFillFn{[](const krn::util::Config&) {
+        return FillDeclaration::replayableWith();
+      }});
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+
+  AtomicProviderRegistry::clear();
+  auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "atomic provider '" + ns + "'");
+  EXPECT_NE(a.refusals[0].reason.find("not registered"), std::string::npos)
+      << a.refusals[0].reason;
+
+  AtomicProviderRegistry::registerNamespace(ns, fn,
+      krn::engine::ComponentFillFn{[](const krn::util::Config&) {
+        return FillDeclaration::replayableWith();
+      }});
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+
+  AtomicProviderRegistry::forgetNamespaceForTest(ns);
+}
+
+// The control: a dotted key under a namespace that has never had a provider
+// and carries no declaration is a raw field, and stays fillable.
+TEST(FillabilityTest, DottedKeyOfANamespaceThatNeverHadAProviderIsRaw) {
+  ScopedComputers computers;
+  const std::string ns = uniqueName("fillraw");
+  auto rq = parse(bookTree(ns));
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  EXPECT_TRUE(a.fillable()) << describe(a);
+}
