@@ -569,13 +569,13 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
 }
 
 // The checked-in corpus, through the real walk with no computers registered.
-// Every entry gets an answer, and exactly one refusal kind when refused:
-//   * 23 read more than one stream (D-o);
-//   * 4 read a Dispatcher builtin (`mean`, `median`, …);
-//   * the other 245 are fillable.
-// Measured over the JSON independently of the walk (a Python pass over the
-// corpus with the 56 names `registerFunction` registers in
-// src/core/BuiltinFunctions.cpp); no entry falls in both refused groups.
+// Every entry gets an answer. Expected counts were measured over the JSON
+// independently of the walk (a Python pass that applies the same rules to the
+// corpus, with the 56 names `registerFunction` registers in
+// src/core/BuiltinFunctions.cpp). An entry can earn several kinds, so each
+// kind counts the entries that carry it:
+//   multi-stream (D-o) 23 · Dispatcher builtin 4 · Aggregate 52 ·
+//   chained history 133 · lazy builder over history 10 · fillable 82.
 TEST(FillabilityTest, CorpusVerdicts) {
   ScopedComputers computers;
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
@@ -586,24 +586,27 @@ TEST(FillabilityTest, CorpusVerdicts) {
   ASSERT_TRUE(corpus.IsArray());
   ASSERT_EQ(corpus.Size(), 272u);
 
-  int fillable = 0, multiStream = 0, builtin = 0;
+  int fillable = 0, multi = 0, builtin = 0, aggregate = 0, chained = 0, lazy = 0;
   for (const auto& e : corpus.GetArray()) {
     const auto a = analyzeFill(e["request"], krn::util::Config{});
     if (a.fillable()) { ++fillable; continue; }
-    ASSERT_EQ(a.refusals.size(), 1u)
-        << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
-    const auto& r = a.refusals[0];
-    if (r.culprit == "request" &&
-        r.reason.find("multi-symbol interleaving") != std::string::npos)
-      ++multiStream;
-    else if (r.culprit.rfind("Dispatcher builtin '", 0) == 0)
-      ++builtin;
-    else
-      ADD_FAILURE() << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
+    bool m = false, b = false, ag = false, c = false, l = false;
+    for (const auto& r : a.refusals) {
+      if (r.culprit == "request" && r.reason.find("multi-symbol") != std::string::npos) m = true;
+      else if (r.culprit.rfind("Dispatcher builtin '", 0) == 0) b = true;
+      else if (r.culprit == "node type 'Aggregate'") ag = true;
+      else if (r.reason.find("so does at least one other node") != std::string::npos) c = true;
+      else if (r.reason.find("builds its children lazily") != std::string::npos) l = true;
+      else ADD_FAILURE() << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
+    }
+    multi += m; builtin += b; aggregate += ag; chained += c; lazy += l;
   }
-  EXPECT_EQ(fillable, 245);
-  EXPECT_EQ(multiStream, 23);
+  EXPECT_EQ(fillable, 82);
+  EXPECT_EQ(multi, 23);
   EXPECT_EQ(builtin, 4);
+  EXPECT_EQ(aggregate, 52);
+  EXPECT_EQ(chained, 133);
+  EXPECT_EQ(lazy, 10);
 }
 
 } // namespace
