@@ -44,16 +44,86 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   buffered and emitted under its own symbol.
 - **The clock is the window's**, not each symbol's: a value of any symbol
   closes the open bucket for every symbol.
-- **A value older than the clock** does not move it; it is buffered into the
-  open bucket and stamped with it. The window never re-opens a closed bucket:
-  it keeps no closed bucket's contents. **So a straggler through a window is
-  counted in the wrong bucket** — live puts it in the open bucket, while a fill
-  replaying L1 in event-time order puts it in its own — and both views carry
-  the same watermark. Keying a late value to its own bucket is ENC-1823.
-  ENC-1762 changed only what is downstream: `Pack`'s `onBucketClose` no longer
-  refuses a set that completes an already-emitted bucket (reachable only when
-  every field re-delivers that bucket's stamp), and every output leaves the
-  `Responder` with a watermark (chart-fill SPEC D-g, D-h).
+- **A value older than the clock** does not move it; it joins **its own
+  bucket** (ENC-1823, chart-fill SPEC D-g: a closed bucket is only logical).
+  In the open bucket it is simply buffered. In a closed bucket it updates that
+  bucket, which is **emitted again at once** — that symbol's whole bucket,
+  every value it holds, under the bucket's own `bucketStartMs`. The
+  `Responder` stamps the re-emission with a strictly higher watermark, so the
+  consumer's per-key merge replaces the earlier view (D-h). Within a bucket the
+  values are kept in **event-time order** (arrival order among equal times), so
+  a live bucket that took a straggler holds exactly what a fill replaying L1 in
+  event-time order puts there — a candle's open included.
+- **Lateness is declared, and bounded** (`latenessMs`, default one period;
+  Nick, 2026-12-01). To re-emit a closed bucket the window keeps it. The bound
+  is in event time: with `latest` the newest event time the window has seen, a
+  value in a **closed** bucket older than `latest − latenessMs` is **dropped** — one `WARN` per node
+  and the counter `window.late_dropped` — and is **never counted in the open
+  bucket**; a closed bucket is kept only while a value inside the bound can
+  still reach it. No clock is involved: the bound moves with the data (D-f).
+  `latenessMs: 0` keeps no closed bucket; a value in the open bucket is never
+  late. A history fill recomputes from L1 in event-time order, has no
+  stragglers, and is unaffected by the bound — so a straggler dropped live stays
+  different from the fill for that bucket, by design.
+- **A rollup counts a re-emitted bucket once.** A value that carries an upstream
+  bucket key (`bucketStartMs`, e.g. a 1-minute window feeding a 5-minute one)
+  is a view of that key: it **replaces** the earlier view of the same key in
+  its bucket rather than joining it (D-g's per-key rule).
+- **A `Worker` counts a re-emitted bucket once, too** (ENC-1840). Its
+  accumulator keeps one entry per bucket key: a re-sent key replaces its entry
+  (a new one is placed in key order), and the Worker re-emits that key **and
+  every later key it holds**, since their running result changed with it. The
+  merged output then equals a run that saw only the newer copy. Unkeyed values
+  still append. The re-sends are bounded by the window's `latenessMs`. The
+  joins (`Pack`, `Aggregate`) pair by bucket key (below); every other node
+  keeps no state. `fn` still sees at most 1000 entries (`MAX_ACC`), the window
+  ending at each output's own entry; the Worker holds 2000 so it can recompute
+  those windows. A re-send more than 1000 entries back is dropped and counted
+  in `worker.late_dropped`, never miscounted.
+- **A join pairs a re-sent bucket with the other inputs' SAME bucket**
+  (ENC-1847). `Pack` and `Aggregate` keep each input's keyed values per bucket
+  key, so when one input re-sends a closed bucket its new value is joined with
+  the other inputs' values for that bucket — not with whatever they hold now.
+  A `Pack` with `emit: onBucketClose` re-emits the bucket once every field
+  holds a value for it; with `onUpdate`, the record for a key takes each
+  field's value *as of* that key (its value for the greatest key at or before
+  it, so a field that skipped a bucket is carried forward, as combineLatest
+  did), and a value for a key also re-emits the later keys whose record read
+  it — each at an event time inside its own key. A rollup window *below* a
+  join of windowed inputs is refused at build (ENC-1855): the inputs advance
+  separately, so one can carry the rollup's clock ahead of the other's re-send
+  by a gap nothing declares, and live would drop what a fill keeps. Roll up
+  inside each input, before the join. When every input's values arrive in key order across all inputs,
+  both policies behave exactly as before; when one input lags another (it
+  closes a bucket after another input has moved on), the lagging bucket is no
+  longer torn or lost but joined with the same bucket. An
+  `Aggregate` whose inputs are all keyed keeps one tuple per key and re-emits
+  it when any member is re-sent; a bucket one input never emits completes no
+  tuple. An `Aggregate` with an unkeyed input (a raw source beside a window)
+  keeps the old barrier: its output reports no keys, so it is unfillable. Each
+  join keeps the newest 1000 keys per stream (`MAX_KEYS`, the reach of a
+  `Worker`); a value for an older key is dropped and counted in
+  `pack.late_dropped` / `aggregate.late_dropped`, never joined with the wrong
+  bucket.
+- **A rollup's period must be a whole multiple of the upstream grid.** A
+  re-sent upstream bar carries the event time of its newest value, so with a
+  period that does not divide evenly (60 s into 30 s or 90 s) it can land in a
+  different bucket from its first copy and be counted twice. Such a
+  `TumblingWindow` is refused at build.
+- **Refused: several different values under one key into a per-key node.** An
+  `Aggregate` forwards a tuple member by member, all under one bucket key
+  (join-correctness SPEC Q5), and a multi-output `Tee` sends one input down
+  every branch, as does a `Let` binding to its `Ref`s, wherever two of them meet
+  again (a `Tee` or `Switch`; separate `Pack` fields do not), and a `Switch`
+  with two or more keyed cases where one buckets for itself (its own source or
+  its own window). Fed keyed
+  input (even through a mid-chain `Listener`), each gives several values under one key,
+  which a `Worker` or `TumblingWindow` cannot tell from a re-send. Such a tree
+  is refused at build, naming the `Aggregate`/`Tee`. Use `Pack` (one record
+  per bucket) instead, or roll up inside each input before the join (a window
+  below a join of windows is refused too, ENC-1855). The check is structural, so a
+  `Tee` whose branches can never both fire (two exclusive `Filter`s) is refused
+  too. The refusal can be lifted once Q5 delivers a tuple as one unit.
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
   `WARN` per window: it cannot be placed on the grid, and buffering it on a
   feed that stamps no time would grow without bound. **So a live source must
@@ -85,13 +155,18 @@ takes no `child` / `input` key.
 Keys:
 - **`periodMs`** (required, integer, > 0, ≤ 3,600,000) — boundary period
   in milliseconds. `ms` is accepted as an alias.
+- **`latenessMs`** (optional, integer, ≥ 0; default = the period) — how far
+  behind the newest event time a value may be and still update its own closed
+  bucket (ENC-1823). Anything that is not a non-negative integer is refused at
+  build, never defaulted. `BucketTime` takes the same key.
 
 ### Emit shape
 
 Each non-empty bucket produces one `StreamValue` whose `symbol` matches
 the upstream scalar's `streamKey` and whose `value` holds the variant
 alternative `std::vector<double>` containing the scalars accumulated
-during the closed window, in arrival order.
+during the closed window, in event-time order (arrival order among equal
+times; ENC-1823).
 
 Since ENC-1280 the emit also carries **`StreamValue::bucketStartMs`** — the
 epoch-ms start of the window it just closed (since ENC-1761, the event-time
@@ -158,15 +233,47 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   work per value is bounded whatever the timestamp jump. Flat bars across a
   quiet stretch come from joining a heartbeat source — gaps are data problems
   first.
-- Untimed values are dropped (one warning); a late value joins the open bucket
-  without moving its clock or its time backwards; a quiet final bucket stays
-  open.
+- Untimed values are dropped (one warning); a quiet final bucket stays open.
+- **A late value** (ENC-1823). On `BucketTime`, a value in a bucket the clock
+  has passed updates **that** bucket, never the open one: if it is the
+  bucket's latest event, the bucket's sample is now this value's, so the
+  bucket fires again at once under its own `bucketStartMs` (a pull child is
+  sampled then, from the store the Dispatcher just wrote this value into); if
+  a later event already sampled the bucket, its output is unchanged and
+  nothing fires. The bound is `latenessMs` on the node, exactly as for
+  `TumblingWindow` (default one period; older is dropped and counted in
+  `window.late_dropped`). A multi-field pull child reads the store as it is
+  when the straggler arrives, so its *other* fields may be newer than the
+  bucket — exact for the field the straggler carries. The store keeps values by
+  arrival, so a straggler's field that later ticks do not carry is also what
+  the **open** bucket's next sample reads (as before ENC-1823). `Interval` stamps no
+  bucket, so it has no key to re-emit under: there a late value still joins
+  the open bucket without moving its clock or its time backwards.
 
 A `BucketTime` pulse carries the `bucketStartMs` of its bucket; an `Interval`
 pulse carries none. Both carry the bucket's latest event time. `Interval`'s
 grid is epoch-aligned too: a start-relative grid would move with wherever a
 replay began. The cost of no look-ahead is one store read per value rather than
 per period. Neither owns a thread or needs a pool.
+
+**An `Interval`'s output may not be joined with another window's (ENC-1857).**
+A join (`Pack`, `Aggregate`) pairs window outputs by bucket key. With no key it
+can take an `Interval`'s value only as its latest, and which bucket that is
+depends on when the Interval's clock last moved. On another clock (an `Interval`
+behind its own `Listener`) it may already have closed bucket N+1 when the other
+window hands N on: look-ahead. On the same clock it is N or N-1 by input order.
+The build refuses such a join wherever the values meet. That includes a store read
+at an `Interval`'s pulse (a join inside its child) beside another window. Use
+`BucketTime` for every window input of the join, on one period. Values from one
+`Interval` only still build: a join inside its child that reads only the
+store, or two `Ref`s to one `Interval` binding. Two `Interval`s of one period
+on one clock are refused too, although they would pair correctly. The check
+cannot see that they share a clock, and on different clocks the same shape
+reads ahead. `Interval` stays unkeyed on purpose (ENC-1823): `BucketTime` is the
+keyed timer. Whether a window type is keyed is read from its output-key
+declaration. A plugin window that builds through `tree::pulseChildDeps` and
+`tree::markWindowHandsOut` is paired by key when it declares an event-time key,
+and treated as an `Interval` when it declares none.
 
 ### Resource caps
 

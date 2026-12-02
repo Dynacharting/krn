@@ -1,18 +1,20 @@
 #include "krn/nodes/BucketTime.hpp"
 #include "krn/nodes/EventTimeSampler.hpp"
 #include "krn/util/Logger.hpp"
+#include "krn/util/Metrics.hpp"
 
 #include <stdexcept>
 
 namespace krn {
 
 BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
-                       bool ownsChild)
+                       bool ownsChild, std::chrono::milliseconds lateness)
   : periodMs_(period.count()),
     child_(std::move(child)),
     childSamplesAtClock_(child_ && child_->samplesAtClock()),
     ownsChild_(ownsChild),
-    sampler_(periodMs_, /*stampBucket=*/true)
+    sampler_(periodMs_, /*stampBucket=*/true,
+             lateness.count() < 0 ? period.count() : lateness.count())
 {
   // A timer (or a clock hop binding one) on the bind path would be re-bound
   // on every value with only the latest bind kept: its pulses would be lost
@@ -41,7 +43,20 @@ std::function<void()> BucketTime::bindAtClock(const StreamValue& clock) {
   // has no handler of its own: the sampler never lets a child's bind throw
   // into onTick.
   std::string err;
-  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, err);
+  bool dropped = false;
+  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, err,
+                                 &dropped);
+  if (dropped) {
+    // ENC-1823: older than the declared lateness — it can no longer be placed
+    // in its own bucket, and it must never be counted in the open one.
+    lateDropped_.fetch_add(1, std::memory_order_relaxed);
+    krn::util::MetricRegistry::instance().increment("window.late_dropped");
+    if (!warnedLate_.exchange(true, std::memory_order_relaxed))
+      krn::util::logger().log(krn::util::LogLevel::Warn,
+        "BucketTime: dropping a value older than the declared lateness "
+        "(latenessMs); counted in window.late_dropped",
+        {{"symbol", clock.symbol}});
+  }
   if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
       "BucketTime::bindAtClock: child exception", {{"err", err}});

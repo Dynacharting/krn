@@ -33,10 +33,35 @@ public:
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
+  // ENC-1848 — A TEE IS A CLOCK HOP. See `INode::samplesAtClock`. `onValue`
+  // is a pure fan-out — it computes, buffers and drops nothing — so "sample as
+  // of this clock" means the same on either side of it, the condition
+  // `CompositeRoot` forwards a bind under. True when any output samples at the
+  // clock; `bindAtClock` binds those outputs NOW and defers `onValue` for the
+  // push outputs, in output order. Without it a timer (`BucketTime`,
+  // `Interval`) over a Tee deferred the Tee's whole `onValue` to the bucket's
+  // hand-out, by which time the Dispatcher had written the NEXT bucket's first
+  // tick: every bar read a value from after its own bucket (look-ahead,
+  // chart-fill D-f). Decided once, at construction; the outputs never change
+  // except to empty on shutdown.
+  bool samplesAtClock() const noexcept override { return anyOutputSamplesAtClock_; }
+  std::function<void()> bindAtClock(const StreamValue& clock) override;
+  // True when a bound output is itself a timer (or binds one): an enclosing
+  // timer must refuse it (ENC-1761).
+  bool bindAdvancesClock() const noexcept override { return anyBoundOutputAdvancesClock_; }
+  // ENC-1850: every output is handed the value, so any output's answer.
+  bool readsBehindClock() const noexcept override { return anyOutputReadsBehindClock_; }
+  // ENC-1854: every output is handed the value, so only when all withhold it.
+  bool withholdsValue() const noexcept override { return allOutputsWithhold_; }
+
   // Count of live outputs (test / introspection aid). Returns 0 after shutdown.
   std::size_t size() const noexcept;
 
 private:
+  bool anyOutputSamplesAtClock_{false};
+  bool anyBoundOutputAdvancesClock_{false};
+  bool anyOutputReadsBehindClock_{false};
+  bool allOutputsWithhold_{true};
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
   std::vector<std::shared_ptr<INode>> outputs_;
