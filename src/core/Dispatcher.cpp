@@ -41,6 +41,18 @@ public:
 private:
   IngestTime saved_;
 };
+
+// ENC-1839: whether a computer needing NEED is warm on a record with BEFORE
+// records of its type ahead of it (the first at BEFORE.firstNs), at eventTimeNs.
+template <class Count>
+bool needMet(const engine::HistoryDepth& need, const std::optional<Count>& before,
+             std::int64_t eventTimeNs) {
+  if (!before) return false;
+  if (before->records < need.count) return false;
+  if (need.spanNs <= 0) return true;
+  return eventTimeNs != 0 && before->firstNs != 0 &&
+         eventTimeNs - before->firstNs >= need.spanNs;
+}
 } // namespace
 
 void Dispatcher::addComputer(std::unique_ptr<engine::IEventComputer> c,
@@ -380,13 +392,14 @@ void Dispatcher::ingest(const std::string& symbol,
   // here to the end of the computer loops. Scoped to exactly those loops —
   // the fan-out below stamps its own values explicitly.
   std::optional<IngestTimeScope> timeScope;
-  timeScope.emplace(this, eventTimeNs, noteIngested(symbol, eventTimeNs));
+  timeScope.emplace(this, eventTimeNs, /*warm=*/false);
 
   // Per-type cache fed from EventComputerRegistry. First event of a given
   // type instantiates the registered factories; subsequent events reuse the
   // cached instances. Late-registered factories are picked up the first time
   // an event of their type arrives.
   std::vector<engine::IEventComputer*> typedComputers;
+  std::vector<engine::HistoryDepth> needs;   // ENC-1839, parallel
   {
     std::lock_guard<std::mutex> lk(_computerCacheMx);
     auto it = _computersByType.find(eventType);
@@ -397,7 +410,7 @@ void Dispatcher::ingest(const std::string& symbol,
       // instantiated (its keys stay unwritten) rather than leaking untimed
       // values into bars that are re-read as of event time.
       const bool asOfLive = _store && _store->hasLookbacks();
-      std::vector<std::unique_ptr<engine::IEventComputer>> fresh;
+      std::vector<TypedComputer> fresh;
       for (auto& c : engine::EventComputerRegistry::createAllDeclared(eventType, _cfg)) {
         if (asOfLive && !c.asOfWrites) {
           util::logger().log(util::LogLevel::Error,
@@ -408,20 +421,33 @@ void Dispatcher::ingest(const std::string& symbol,
             {{"eventType", eventType}});
           continue;
         }
-        fresh.push_back(std::move(c.computer));
+        fresh.push_back(TypedComputer{std::move(c.computer), c.depth});
       }
       it = _computersByType.emplace(eventType, std::move(fresh)).first;
     }
     typedComputers.reserve(it->second.size());
-    for (auto& c : it->second) typedComputers.push_back(c.get());
+    for (auto& c : it->second) {
+      typedComputers.push_back(c.computer.get());
+      needs.push_back(c.need);
+    }
   }
+  // ENC-1839: counted only where a computer will read it, so a stream with
+  // none pays nothing.
+  const auto before = typedComputers.empty()
+                        ? std::optional<TypeCount>{}
+                        : noteIngested(symbol, eventType, eventTimeNs);
   // NOTE (ENC-791/M11): compute() runs outside _computerCacheMx, so the same
   // cached instance can be entered concurrently by parallel ingress threads.
   // IEventComputer implementations must be concurrency-safe — see the contract
   // on Dispatcher::onTick() in the header.
-  for (auto* c : typedComputers) {
-    if (c) c->compute(symbol, fields, ctx);
+  for (std::size_t i = 0; i < typedComputers.size(); ++i) {
+    // ENC-1839: this computer's values (notified or written) are warm iff its
+    // own declared warm-up is met for this stream.
+    tlIngest.warm = needMet(needs[i], before, eventTimeNs);
+    if (auto* c = typedComputers[i]) c->compute(symbol, fields, ctx);
   }
+  // Direct computers (addComputer) declare nothing: their values are cold.
+  tlIngest.warm = false;
 
   // Computers added directly via addComputer() — kept for tests and code
   // paths that want to inject without the global registry. Snapshot the
@@ -675,47 +701,55 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   notifyListeners(symbol, field, value, t);
 }
 
-// ENC-1839 (chart-fill D-p, M4): what every registered event computer
-// declares it needs, summed — the same sum the fill walk plans. An undeclared
-// or throwing declaration needs everything: its values are never warm (the
-// walk refuses such a computer anyway; live ignores the bit).
-engine::HistoryDepth Dispatcher::computerWarmup() const {
-  engine::HistoryDepth sum;
-  for (const auto& c : engine::EventComputerRegistry::fillDeclarations()) {
-    engine::HistoryDepth d;
-    try {
-      if (c.fill) d = c.fill(_cfg).depth;
-      else d = {std::numeric_limits<std::int64_t>::max(),
-                std::numeric_limits<std::uint64_t>::max()};
-    } catch (...) {
-      d = {std::numeric_limits<std::int64_t>::max(),
-           std::numeric_limits<std::uint64_t>::max()};
-    }
-    sum += d;
+// ENC-1839 (chart-fill D-p, M4): what a computer's declared warm-up is
+// counted in: the records of ITS event type for the stream, before this one.
+std::optional<Dispatcher::TypeCount> Dispatcher::noteIngested(const std::string& symbol,
+                                                              const std::string& eventType,
+                                                              std::int64_t eventTimeNs) {
+  std::lock_guard<std::mutex> lk(_warmMx);
+  std::string k;
+  k.reserve(symbol.size() + 1 + eventType.size());
+  k.append(symbol).push_back('\x1f');
+  k.append(eventType);
+  auto it = _typeCounts.find(k);
+  if (it == _typeCounts.end()) {
+    // Bounded like the raw ledger: past it nothing is tracked (cold).
+    if (_typeCounts.size() >= _maxSymbols * 16) return std::nullopt;
+    it = _typeCounts.emplace(std::move(k), TypeCount{0, eventTimeNs}).first;
   }
-  return sum;
+  const TypeCount before = it->second;
+  ++it->second.records;
+  return before;
 }
 
-bool Dispatcher::noteIngested(const std::string& symbol, std::int64_t eventTimeNs) {
+void Dispatcher::noteComputerWrite(const std::string& symbol, const std::string& field,
+                                   std::int64_t eventTimeNs) {
+  const bool warm = (tlIngest.owner == this) && tlIngest.warm;
   std::lock_guard<std::mutex> lk(_warmMx);
-  if (!_warmNeed) _warmNeed = computerWarmup();
-  WarmState& w = _warm[symbol];
-  // Warm when the records BEFORE this one meet the declared count, and the
-  // stream's event time has run the declared span since its first record.
-  if (w.records == 0) w.firstNs = eventTimeNs;
-  const bool spanMet = _warmNeed->spanNs <= 0 ||
-      (eventTimeNs != 0 && w.firstNs != 0 && eventTimeNs - w.firstNs >= _warmNeed->spanNs);
-  const bool warm = w.records >= _warmNeed->count && spanMet;
-  if (warm && !w.warmSinceNs) w.warmSinceNs = eventTimeNs;
-  ++w.records;
-  return warm;
+  auto sit = _keyWarm.find(symbol);
+  if (sit == _keyWarm.end()) {
+    if (_keyWarm.size() >= _maxSymbols) { _keyWarmOverflow = true; return; }
+    sit = _keyWarm.emplace(symbol, std::unordered_map<std::string, KeyWarm>{}).first;
+  }
+  auto fit = sit->second.find(field);
+  if (fit == sit->second.end()) {
+    if (sit->second.size() >= _maxFieldsPerSymbol) { _keyWarmOverflow = true; return; }
+    fit = sit->second.emplace(field, KeyWarm{}).first;
+  }
+  KeyWarm& kw = fit->second;
+  if (!warm) kw.warmSinceNs.reset();   // a cold writer: cold from here
+  else if (!kw.warmSinceNs) kw.warmSinceNs = eventTimeNs;
 }
 
-bool Dispatcher::derivedWarmAt(const std::string& symbol, std::int64_t eventTimeNs) const {
+bool Dispatcher::derivedWarmAt(const std::string& symbol, const std::string& field,
+                               std::int64_t eventTimeNs) const {
   std::lock_guard<std::mutex> lk(_warmMx);
-  auto it = _warm.find(symbol);
-  if (it == _warm.end() || !it->second.warmSinceNs) return false;
-  return eventTimeNs >= *it->second.warmSinceNs;
+  auto sit = _keyWarm.find(symbol);
+  if (sit == _keyWarm.end()) return !_keyWarmOverflow;   // no computer wrote it: raw
+  auto fit = sit->second.find(field);
+  if (fit == sit->second.end()) return !_keyWarmOverflow;
+  const auto& w = fit->second.warmSinceNs;
+  return w && eventTimeNs >= *w;
 }
 
 void Dispatcher::notifyListeners(const std::string& symbol,
@@ -732,10 +766,11 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   if (targets.empty()) return;
 
   // ENC-1839: a computer's value is warm once the stream has ingested what
-  // every computer declares it needs (its warm-up count and span); before
-  // that it may be a partial-history value, e.g. an SMA of fewer ticks.
+  // THAT computer declares it needs (its count of records of its event type,
+  // its span); before that it may be a partial-history value, e.g. an SMA of
+  // fewer ticks. Outside an ingest, as warm as the key it names.
   const bool warm = (tlIngest.owner == this) ? tlIngest.warm
-                                             : derivedWarmAt(symbol, eventTimeNs);
+                                             : derivedWarmAt(symbol, field, eventTimeNs);
   StreamValue out{ symbol, value, 0, eventTimeNs, 0, {}, warm };
   for (auto& node : targets) {
     deliver(node, out);
