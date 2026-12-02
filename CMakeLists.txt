@@ -491,6 +491,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/DispatchTest.cpp
     tests/dispatch/EventTimePropagationTest.cpp
     tests/dispatch/EventTimeWindowReplayTest.cpp
+    tests/dispatch/DailyCandleReplayTest.cpp
     tests/dispatch/AsOfEventTimeTest.cpp
     tests/dispatch/AsOfBuiltinTest.cpp
     tests/dispatch/AsOfSharedBuiltinTest.cpp
