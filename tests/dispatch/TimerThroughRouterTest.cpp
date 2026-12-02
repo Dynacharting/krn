@@ -1311,3 +1311,8 @@ TEST(ScratchReview2, Shapes) {
   dump("FP6 window child Let{q: AA qty, body: Pack{a:Ref q,b:AA px}} (obc)", replay(req(R"({"type":"BucketTime","ms":60000,"child":{"type":"Let","bindings":{"q":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},"body":{"type":"Pack","fields":{"b":{"type":"Ref","name":"q"},"a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})", true).c_str()));
   dump("FP7 window child Pack{a: Switch[AA px], b: GroupSplit{AA qty}} (obc)", replay(req(R"({"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{"a":{"type":"Switch","select":0,"cases":[{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]},"b":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"qty"}}}}})", true).c_str()));
 }
+TEST(ScratchReview2, FpAlone) {
+  dump("FP1 alone Chain[Expr, BT{AA qty}]", replay(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[{"type":"Expr","expr":{"ref":"value"}},{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]}})"), 4);
+  dump("FP1c alone Chain[AA qty, BT childless]", replay(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},{"type":"BucketTime","ms":60000}]}})"), 4);
+  dump("FP1 as Pack, b first (obc)", replay(req(R"({"type":"Pack","fields":{"b":{"type":"Chain","stages":[{"type":"Expr","expr":{"ref":"value"}},{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},"a":)" + std::string(BTpx) + "}}", true).c_str()), 3);
+}
