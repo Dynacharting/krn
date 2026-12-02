@@ -28,13 +28,40 @@ Interval::Interval(std::chrono::milliseconds period, std::shared_ptr<INode> chil
   // The store keeps each read key's versions back to this clock's floor (the
   // open bar's last event; there is no lateness, so nothing older is ever
   // sampled again). A version it could not keep answers unknown, counted,
-  // never a later value (ENC-1871). No watcher: with no lateness there is no
-  // closed bar to re-send.
+  // never a later value (ENC-1871).
+  // ENC-1885: and watch what it reads, so a late write at or before the open
+  // bar's last event re-takes that bar's pending sample. With no lateness
+  // there is no closed bar to re-send (an unkeyed bar has nothing to replace
+  // under, SPEC M2 / §2.7 B2).
   if (childSamplesAtClock_) {
+    watcher_ = std::make_shared<eventtime::SampledWriteWatcher>(
+        [this](std::int64_t eventTimeNs) { onSampledWrite(eventTimeNs); });
     auto floor = std::make_shared<AsOfFloor>();
     sampler_.setFloor(floor);
-    child_->declareAsOfLookback(AsOfDemand{0, nullptr, std::move(floor)});
+    try {
+      child_->declareAsOfLookback(AsOfDemand{0, watcher_, std::move(floor)});
+    } catch (...) {
+      // A partial declaration may have handed the watcher to someone who keeps
+      // it strongly (GroupSplit, for children built later). This object never
+      // finishes constructing, so its destructor will not detach: do it here.
+      watcher_->detach();
+      throw;
+    }
   }
+}
+
+Interval::~Interval() {
+  if (watcher_) watcher_->detach();
+}
+
+// ENC-1885. On the writer's thread, the store's lock released.
+void Interval::onSampledWrite(std::int64_t eventTimeNs) {
+  if (stopping_.load(std::memory_order_acquire)) return;
+  std::string err;
+  sampler_.onSampledWrite(child_, eventTimeNs, err);
+  if (!err.empty())
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "Interval: child exception re-sampling for a late write", {{"err", err}});
 }
 
 // The clock advances HERE, on whichever thread delivers the value: the clock's
