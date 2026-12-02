@@ -9,12 +9,15 @@ namespace krn {
 Aggregate::Aggregate(std::size_t arity,
                      std::shared_ptr<INode> parent,
                      JoinBy by,
-                     std::string outStreamKey)
-  : arity_(arity), by_(by), outKey_(std::move(outStreamKey)),
+                     std::string outStreamKey,
+                     std::size_t maxKeys)
+  : maxKeys_(maxKeys), arity_(arity), by_(by), outKey_(std::move(outStreamKey)),
     parent_(std::move(parent))
 {
   if (arity_ == 0)
     throw std::invalid_argument("Aggregate: arity must be > 0");
+  if (maxKeys_ == 0)
+    throw std::invalid_argument("Aggregate: maxKeys must be positive");
 
   // ENC-1292 / SPEC section 5 Q6. A `by:"none"` join has no per-symbol
   // identity to emit under — that is the point of it — so it MUST be given
@@ -123,7 +126,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // than every kept key while the keys are full (it would be evicted the
       // moment it was inserted).
       late = (sb.horizon && bucket <= *sb.horizon) ||
-             (sb.byKey.size() >= MAX_KEYS && bucket < sb.byKey.begin()->first);
+             (sb.byKey.size() >= maxKeys_ && bucket < sb.byKey.begin()->first);
       if (!late) {
         // The barrier's slots still follow every value, so a join that turns
         // out to have an unkeyed input (below) starts from where it would.
@@ -145,7 +148,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         }
         // Bound the kept keys: the oldest goes, and a value for it or an
         // older key is too late from then on.
-        while (sb.byKey.size() > MAX_KEYS) {
+        while (sb.byKey.size() > maxKeys_) {
           sb.horizon = sb.byKey.begin()->first;
           sb.byKey.erase(sb.byKey.begin());
         }
@@ -175,7 +178,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
     if (!warnedLate_.exchange(true, std::memory_order_relaxed))
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "Aggregate: dropping a value for a bucket key older than every key it "
-        "keeps (more than MAX_KEYS keys back); counted in aggregate.late_dropped",
+        "keeps (past the declared lateness); counted in aggregate.late_dropped",
         {{"symbol", sv.symbol}});
     return;
   }

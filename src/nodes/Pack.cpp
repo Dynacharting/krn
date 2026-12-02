@@ -11,11 +11,15 @@ Pack::Pack(std::vector<std::string> names,
            std::shared_ptr<INode> downstream,
            JoinBy by,
            std::string outStreamKey,
-           EmitPolicy emit)
-  : names_(std::move(names)), by_(by), outKey_(std::move(outStreamKey)),
-    emit_(emit), downstream_(std::move(downstream)) {
+           EmitPolicy emit,
+           std::size_t maxKeys)
+  : maxKeys_(maxKeys), names_(std::move(names)), by_(by),
+    outKey_(std::move(outStreamKey)), emit_(emit),
+    downstream_(std::move(downstream)) {
   if (names_.empty())
     throw std::invalid_argument("Pack: at least one field required");
+  if (maxKeys_ == 0)
+    throw std::invalid_argument("Pack: maxKeys must be positive");
 
   // ENC-1292 / SPEC section 5 Q6 — same invariant as Aggregate's: a join that
   // ignores the symbol has no identity of its own and must be given one.
@@ -73,7 +77,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     // would be evicted the moment it was inserted.
     late = bucket != 0 &&
            ((st.horizon && bucket <= *st.horizon) ||
-            (st.keys.size() >= MAX_KEYS && bucket < *st.keys.begin()));
+            (st.keys.size() >= maxKeys_ && bucket < *st.keys.begin()));
     if (!late) {
       const bool seen = st.stamp[idx] != 0 || st.unkeyed[idx] ||
                         !st.byKey[idx].empty() || st.floor[idx];
@@ -166,7 +170,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
 
       // Bound the kept keys (ENC-1847). The oldest key goes; each field
       // keeps its value there as the as-of value of later keys it lacks.
-      while (st.keys.size() > MAX_KEYS) {
+      while (st.keys.size() > maxKeys_) {
         const std::int64_t oldest = *st.keys.begin();
         for (std::size_t i = 0; i < n; ++i) {
           auto f = st.byKey[i].find(oldest);
@@ -186,7 +190,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     if (!warnedLate_.exchange(true, std::memory_order_relaxed))
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "Pack: dropping a value for a bucket key older than every key it keeps "
-        "(more than MAX_KEYS keys back); counted in pack.late_dropped",
+        "(past the declared lateness); counted in pack.late_dropped",
         {{"symbol", sv.symbol}});
     return;
   }

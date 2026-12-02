@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include "krn/KeyFlow.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
@@ -109,7 +110,11 @@ public:
   Aggregate(std::size_t arity,
             std::shared_ptr<INode> parent,
             JoinBy by = JoinBy::StreamKey,
-            std::string outStreamKey = {});
+            std::string outStreamKey = {},
+            std::size_t maxKeys = kMaxHistoryKeys);
+
+  // ENC-1851: the bucket keys kept per join key.
+  std::size_t maxKeys() const noexcept { return maxKeys_; }
 
   // NOT a join member. A fan-in's data comes from its own declared `inputs`,
   // through the ports; a value arriving on the plain edge is an upstream
@@ -176,9 +181,9 @@ private:
   };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
-  // ENC-1847: bucket keys kept per join key — the reach of a re-send (the same
-  // reach as `Worker`'s MAX_ACC).
-  static constexpr std::size_t MAX_KEYS = 1000;
+  // ENC-1847 / ENC-1851: bucket keys kept per join key — the reach of a
+  // re-send, from the declared lateness upstream (at most kMaxHistoryKeys).
+  const std::size_t maxKeys_;
   std::atomic<bool> warnedLate_{false};
 
   const std::size_t arity_;

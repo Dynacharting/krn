@@ -11,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "krn/KeyFlow.hpp"
 #include "krn/nodes/EmitPolicy.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
@@ -84,16 +85,23 @@ public:
   //   * A field with no bucket key (a raw source) is carried as its latest
   //     value; an arriving value with no bucket key emits the latest record
   //     under no key, exactly as before.
-  //   * Bounded: per join key, the newest MAX_KEYS bucket keys are kept (the
-  //     same reach as `Worker`'s MAX_ACC). Upstream windows only re-send
-  //     within their declared `latenessMs`; a value for a key older than the
-  //     kept ones is dropped and counted in `pack.late_dropped`, never joined
+  //   * Bounded: per join key, the newest `maxKeys` bucket keys are kept.
+  //     Upstream windows only re-send within their declared `latenessMs`, so
+  //     the builder sets `maxKeys` from that lateness (ENC-1851: per grid,
+  //     ceil(latenessMs / period) + 1, summed — `KeyFlowContext::boundHistory`)
+  //     and refuses a tree that needs more than `kMaxHistoryKeys`. A value for
+  //     a key older than the kept ones can then only be one its window already
+  //     dropped; it is dropped and counted in `pack.late_dropped`, never joined
   //     with the wrong bucket.
   Pack(std::vector<std::string> names,
        std::shared_ptr<INode> downstream,
        JoinBy by = JoinBy::StreamKey,
        std::string outStreamKey = {},
-       EmitPolicy emit = EmitPolicy::OnUpdate);
+       EmitPolicy emit = EmitPolicy::OnUpdate,
+       std::size_t maxKeys = kMaxHistoryKeys);
+
+  // ENC-1851: the bucket keys kept per join key.
+  std::size_t maxKeys() const noexcept { return maxKeys_; }
 
   // Fan-in: fed via onPortValue() from the ports, never as a pipeline sink.
   void onValue(const StreamValue&) override {}
@@ -138,8 +146,9 @@ private:
                               std::optional<std::int64_t> k);
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
-  // ENC-1847: bucket keys kept per join key — the reach of a re-send.
-  static constexpr std::size_t MAX_KEYS = 1000;
+  // ENC-1847 / ENC-1851: bucket keys kept per join key — the reach of a
+  // re-send, from the declared lateness upstream (at most kMaxHistoryKeys).
+  const std::size_t maxKeys_;
   std::atomic<bool> warnedLate_{false};
 
   const std::vector<std::string> names_;
