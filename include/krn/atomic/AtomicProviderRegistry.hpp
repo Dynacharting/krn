@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <functional>
@@ -14,6 +15,45 @@ namespace krn {
 class AtomicProviderRegistry {
 public:
   using ProviderFn = std::function<double(const std::string& symbol, const std::string& fullKey)>;
+
+  // ENC-1844 (chart-fill SPEC M6, slice 4; D-g history = live). The AS-OF
+  // resolve: the provider's answer as of event time `asOfEventTimeNs` (ns
+  // since the epoch, always > 0). Optional; a namespace registered without
+  // one is read through its `ProviderFn` exactly as before, whatever the
+  // clock.
+  //
+  // WHEN IT IS CALLED. `AtomicAccessor` falls back to a provider when the
+  // store has no value for the key. It asks as of a time only when it reads
+  // the store as of a time — a bucketing clock (`BucketTime`, `Interval`)
+  // declared a lookback to it — and the clock's value is timed. The time is
+  // the clock's event time: a bar's own LAST event time, also when the bar is
+  // re-fired for a straggler (M12). Every other read (an untimed clock, a
+  // `Listener`-clocked accessor, the fill walk's warm-up probe) calls the
+  // `ProviderFn`.
+  //
+  // WHAT A PROVIDER OWES FOR LIVE = FILL (the plugin owner's job, D-e). The
+  // engine passes the time; it cannot check the answer. An as-of resolve
+  // must:
+  //  1. Answer from data at event times <= `asOfEventTimeNs` only, never a
+  //     later one, also when that data arrived late (D-f, no look-ahead). Two
+  //     events at the same time: the later arrival wins, as in the store.
+  //  2. Keep its history back at least as far as the reading clock's lateness
+  //     (M3): a re-fired bar asks as of a time that old. A time older than
+  //     anything kept is not answered with a newer state — throw, and the
+  //     read is empty (rule 3 of the store's `getAsOf`: unknown, never a
+  //     newer version).
+  //  3. Be a function of the data replayed only (D-o), so a fill built from
+  //     L1 gives the same answer — declared with `declareFill`.
+  // Known limit: a change to a provider's state re-fires no bar by itself.
+  // The store's timed writes reach the clock as watched versions (ENC-1869);
+  // a provider has no such path, so a bar re-reads a provider only when it is
+  // re-fired for another reason (its clock's straggler, a watched store key).
+  // A provider whose state can change at a past time without the clock's
+  // data carrying it is therefore not live = fill, and should not declare
+  // itself replayable.
+  using AsOfProviderFn = std::function<double(const std::string& symbol,
+                                              const std::string& fullKey,
+                                              std::int64_t asOfEventTimeNs)>;
 
   // Tag instance — registry methods are static, so this is purely a handle for
   // EngineRegistries to expose alongside the per-instance singletons.
@@ -34,7 +74,7 @@ public:
   // under it as a raw field: with no declaration it is refused as undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn) {
     std::lock_guard<std::mutex> lk(mx());
-    map()[ns] = std::move(fn);
+    map()[ns] = Provider{ std::move(fn), {} };
     fills().erase(ns);
     providerNamespaces().insert(ns);
   }
@@ -44,8 +84,19 @@ public:
   // the namespace undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn,
                                 engine::ComponentFillFn fill) {
+    registerNamespace(ns, std::move(fn), AsOfProviderFn{}, std::move(fill));
+  }
+
+  // ENC-1844 — register a provider with its as-of resolve (`AsOfProviderFn`,
+  // above) beside its latest-state `fn`, and its fill declaration, in one
+  // step. An empty `asOf` registers a provider with no as-of resolve; an
+  // empty `fill` leaves the namespace undeclared. Replacing a namespace
+  // replaces both functions: a re-registration without `asOf` has none.
+  static void registerNamespace(const std::string& ns, ProviderFn fn,
+                                AsOfProviderFn asOf,
+                                engine::ComponentFillFn fill = {}) {
     std::lock_guard<std::mutex> lk(mx());
-    map()[ns] = std::move(fn);
+    map()[ns] = Provider{ std::move(fn), std::move(asOf) };
     if (fill) fills()[ns] = std::move(fill);
     else      fills().erase(ns);
     providerNamespaces().insert(ns);
@@ -86,8 +137,9 @@ public:
   }
 
   // ENC-1764 — declare whether namespace `ns`'s provider is replayable and its
-  // history depth. A provider is read when a value is read, with no event time
-  // of its own (SPEC §2.4 item 1), so it is replayable only when data triggers
+  // history depth. A provider is read when a value is read (SPEC §2.4 item 1;
+  // since ENC-1844 as of the reading bar's event time when it registered an
+  // `AsOfProviderFn`), so it is replayable only when data triggers
   // the read and its value is a function of the data replayed (D-o). A
   // provider with no declaration makes every tree that reads it unfillable.
   static void declareFill(const std::string& ns, engine::ComponentFillFn fill) {
@@ -141,24 +193,22 @@ public:
   // Try to resolve and evaluate a key of the form "<ns>.<rest>"
   // Returns std::nullopt if no provider is found.
   static std::optional<double> tryResolve(const std::string& symbol, const std::string& key) {
-    auto dot = key.find('.');
-    if (dot == std::string::npos) return std::nullopt;
-    const std::string ns = key.substr(0, dot);
+    return resolve(symbol, key, 0);
+  }
 
-    // Copy the provider function under lock, then call outside lock
-    // to avoid blocking all concurrent resolves while one provider executes.
-    ProviderFn fn;
-    {
-      std::lock_guard<std::mutex> lk(mx());
-      auto it = map().find(ns);
-      if (it == map().end()) return std::nullopt;
-      fn = it->second;
-    }
-    try {
-      return fn(symbol, key);
-    } catch (...) {
-      return std::nullopt;
-    }
+  // ENC-1844 — resolve as of event time `asOfEventTimeNs`: through the
+  // namespace's `AsOfProviderFn` when it registered one and the time is set
+  // (> 0), otherwise exactly `tryResolve`. A throw from either is a miss.
+  static std::optional<double> tryResolveAsOf(const std::string& symbol, const std::string& key,
+                                              std::int64_t asOfEventTimeNs) {
+    return resolve(symbol, key, asOfEventTimeNs);
+  }
+
+  // ENC-1844 — true iff `ns`'s provider registered an as-of resolve.
+  static bool hasAsOf(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    auto it = map().find(ns);
+    return it != map().end() && static_cast<bool>(it->second.asOf);
   }
 
   // ENC-1575: a namespace a plugin declares PIPELINE-ONLY is written into the
@@ -229,6 +279,35 @@ public:
   }
 
 private:
+  struct Provider {
+    ProviderFn     fn;
+    AsOfProviderFn asOf;   // ENC-1844; empty = no as-of resolve
+  };
+
+  static std::optional<double> resolve(const std::string& symbol, const std::string& key,
+                                       std::int64_t asOfEventTimeNs) {
+    auto dot = key.find('.');
+    if (dot == std::string::npos) return std::nullopt;
+    const std::string ns = key.substr(0, dot);
+
+    // Copy the provider function under lock, then call outside lock
+    // to avoid blocking all concurrent resolves while one provider executes.
+    Provider p;
+    {
+      std::lock_guard<std::mutex> lk(mx());
+      auto it = map().find(ns);
+      if (it == map().end()) return std::nullopt;
+      p = it->second;
+    }
+    try {
+      if (asOfEventTimeNs > 0 && p.asOf) return p.asOf(symbol, key, asOfEventTimeNs);
+      if (!p.fn) return std::nullopt;
+      return p.fn(symbol, key);
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
   static std::unordered_set<std::string>& providerNamespaces() {
     static std::unordered_set<std::string> instance;
     return instance;
@@ -245,8 +324,8 @@ private:
     static std::unordered_set<std::string> instance;
     return instance;
   }
-  static std::unordered_map<std::string, ProviderFn>& map() {
-    static std::unordered_map<std::string, ProviderFn> instance;
+  static std::unordered_map<std::string, Provider>& map() {
+    static std::unordered_map<std::string, Provider> instance;
     return instance;
   }
   static std::mutex& mx() {

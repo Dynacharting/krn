@@ -201,7 +201,7 @@ All live under `include/krn/engine/`. Most are header-only static singletons wit
 | `EventTypeRegistry` | name → `EventSchema` (known fields, dispatchable flag) | Future validator integration |
 | `EventComputerRegistry` | event type → list of `IEventComputer` **factories** (not instances — each dispatcher gets a fresh set, for state isolation) | **Live** — `Dispatcher` calls `createAll(type)` on the first event of each type and caches the result per dispatcher |
 | `NodeTypeRegistry` | type name → `NodeBuilderFn(spec, defaultSymbol, Deps, downstream) → shared_ptr<INode>` | `TreeBuilder::buildOne` + `JsonValidator::validateNode` |
-| `AtomicProviderRegistry` | namespace (e.g. `"ob"`) → `double(symbol, fullKey)` | `AtomicAccessor` when a store lookup misses |
+| `AtomicProviderRegistry` | namespace (e.g. `"ob"`) → `double(symbol, fullKey)`, plus an optional as-of `double(symbol, fullKey, eventTimeNs)` (ENC-1844) | `AtomicAccessor` when a store lookup misses; as of the bar's last event time under a bucketing clock |
 | `FunctionMap` | fn name (e.g. `"mean"`) → `double(vector<double>)` | `TreeBuilder`'s worker builder |
 | `IngressRegistry` | kind (e.g. krn-common's `"market.feedserver"`, `"market.wsclient"`) → ingress factory | **Live (ENC-31)** — `krn_host` instantiates each `cfg.ingress[]` entry by kind |
 | `ProtocolIngressRegistry` | forum connector protocol → ingress kind (ENC-1574) | **Live** — `ConnectorsClient` maps each forum row; an unregistered protocol is logged and skipped |
