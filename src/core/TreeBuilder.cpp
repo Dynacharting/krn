@@ -1099,6 +1099,7 @@ public:
       if (!s) continue;
       if (s->readsBehindClock() || (i > 0 && s->samplesAtClock()))
         readsBehindClock_ = true;
+      if (s->withholdsValue()) withholdsValue_ = true;
     }
   }
 
@@ -1119,8 +1120,11 @@ public:
   // the store reads when its predecessor delivers, not at the clock — and so
   // does anything a later stage hands it on to. Decided at construction.
   bool readsBehindClock() const noexcept override { return readsBehindClock_; }
-  // ENC-1854: a value handed to the Chain is handed to its head.
-  bool withholdsValue() const noexcept override { return head_->withholdsValue(); }
+  // ENC-1854: a value handed to the Chain reaches its downstream only through
+  // every stage in turn, so it is withheld when any stage withholds it
+  // (`Chain[Expr, BucketTime{...}]`). A Listener in a later stage marks its
+  // own values; a stage after a window is handed only the window's output.
+  bool withholdsValue() const noexcept override { return withholdsValue_; }
 
   void shutdown() noexcept override {
     std::vector<std::shared_ptr<krn::INode>> stages;
@@ -1135,6 +1139,7 @@ public:
 private:
   const std::shared_ptr<krn::INode>        head_;
   bool                                     readsBehindClock_{false};
+  bool                                     withholdsValue_{false};
   std::mutex                               mx_;
   std::vector<std::shared_ptr<krn::INode>> stages_;   // upstream first
 };
@@ -1783,8 +1788,9 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 //   Worker, Expr, Filter, push: hand on, at once, what they are handed (a
 //   Field, VectorReducer  re-sent bucket keeps its own key); no mark, no
 //                         withholding — the conservative default.
-//   Chain                 pass-through; withholds iff its head does; a stage
-//                         feeding a withholding stage gets a dead handOut.
+//   Chain                 pass-through; withholds iff any stage does (each
+//                         feeds the next); a stage feeding a withholding stage
+//                         gets a dead handOut.
 //   Tee, Switch           pass-through; withhold iff every branch does.
 //   GroupSplit,           pass-through; withholds iff the probed child does
 //   SymbolSplit           (or the value is never delivered to it).

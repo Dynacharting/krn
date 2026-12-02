@@ -1257,3 +1257,18 @@ TEST(TimerBesideJoinInput, AListenerFeedingAWindowBesideAWindowStillBuilds) {
         {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()),
     1, {barAt}, true);
 }
+
+// Review round 2: a push stage BEFORE the window, as a join input. The clock
+// value reaches the input's downstream only through the window.
+TEST(TimerBesideJoinInput, APushStageBeforeAWindowBesideAWindowStillBuilds) {
+  expectNoLookAhead(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Chain","stages":[
+        {"type":"Expr","expr":{"ref":"value"}},
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()),
+    1, {barAt}, true);
+}
