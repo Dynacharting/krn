@@ -58,7 +58,8 @@ namespace krn::eventtime {
 // watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
 // value.
 // A value older than the bound is
-// dropped and counted. Without a bound (`Interval`, which stamps no bucket and
+// dropped and counted — on either path: a clock value older than the cutoff,
+// or a sampled write whose own bucket is older than every kept bar (ENC-1872). Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
 // before ENC-1823.
 class BucketSampler {

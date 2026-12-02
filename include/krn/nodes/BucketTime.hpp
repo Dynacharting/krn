@@ -45,6 +45,9 @@ namespace krn {
 // closed bars are delivered WITH THE CLOCK'S NEXT VALUE, not at once: a bar
 // corrected that way waits for the next clock tick, exactly as a quiet open
 // bar does. A feed that may go quiet joins a heartbeat source (D-f, P1).
+// Such a write whose own bucket is older than every kept bar cannot correct
+// that bar: it is counted in `lateDropped()` / `window.late_dropped` like a
+// clock value past the bound, once per value (ENC-1872).
 class BucketTime final : public INode {
 public:
   // `ownsChild`: the child is a subtree this node was built with (a JSON
@@ -80,6 +83,7 @@ private:
   // outlives nothing: the destructor detaches it before the sampler goes.
   class Watcher;
   void onSampledWrite(std::int64_t eventTimeNs);
+  void countLateDrop(const std::string& symbol);
   std::shared_ptr<Watcher> watcher_;
 
   const std::int64_t periodMs_;
