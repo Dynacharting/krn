@@ -618,6 +618,27 @@ TEST(TimerReaderLaterStage, AReaderAfterOneOfTwoRefsToATimerBindingIsRefused) {
           {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}]}}})"));
 }
 
+// A GroupSplit builds its child per key, at run time, where a refusal reaches
+// nobody: the probe build surfaces it at build time.
+TEST(TimerReaderLaterStage, AReaderAfterASplitOfTimersIsRefusedAtBuild) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"GroupSplit","child":
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerReaderLaterStage, ALaterStageReaderInsideASplitChildIsRefusedAtBuild) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}})"));
+}
+
 // A second timer after the first binds its reader at a clock the first one's
 // hand-out moves — late, too.
 TEST(TimerReaderLaterStage, ATimerReadingAfterATimerIsRefused) {
