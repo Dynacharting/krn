@@ -11,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/EmitPolicy.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
@@ -84,16 +85,24 @@ public:
   //   * A field with no bucket key (a raw source) is carried as its latest
   //     value; an arriving value with no bucket key emits the latest record
   //     under no key, exactly as before.
-  //   * Bounded: per join key, the newest MAX_KEYS bucket keys are kept (the
-  //     same reach as `Worker`'s MAX_ACC). Upstream windows only re-send
-  //     within their declared `latenessMs`; a value for a key older than the
-  //     kept ones is dropped and counted in `pack.late_dropped`, never joined
-  //     with the wrong bucket.
+  //   * Bounded (ENC-1851, krn/nodes/HistoryBound.hpp): a key is kept until
+  //     every field has moved past it by that field's declared reach
+  //     (`inputReachMs`, lateness + period, from its newest key), so no key a
+  //     field can still send — first time or re-sent — is evicted. A safety
+  //     cap of `kMaxHistoryKeys` keys remains for a slow or silent field; a
+  //     value for a key evicted either way is dropped and counted in
+  //     `pack.late_dropped`, never joined with the wrong bucket.
   Pack(std::vector<std::string> names,
        std::shared_ptr<INode> downstream,
        JoinBy by = JoinBy::StreamKey,
        std::string outStreamKey = {},
-       EmitPolicy emit = EmitPolicy::OnUpdate);
+       EmitPolicy emit = EmitPolicy::OnUpdate,
+       std::vector<std::int64_t> inputReachMs = {});
+
+  // ENC-1851: each field's reach (krn/nodes/HistoryBound.hpp).
+  const std::vector<std::int64_t>& inputReachMs() const noexcept { return reachMs_; }
+  // The bucket keys `joinKey` holds now.
+  std::size_t keptKeys(const std::string& joinKey) const;
 
   // Fan-in: fed via onPortValue() from the ports, never as a pipeline sink.
   void onValue(const StreamValue&) override {}
@@ -127,6 +136,8 @@ private:
     // at or before it is too late).
     std::set<std::int64_t> keys;
     std::optional<std::int64_t> horizon;
+    // ENC-1851: per field, the newest bucket key it has delivered.
+    std::vector<std::optional<std::int64_t>> frontier;
     // Per kept key, the newest event time any field brought for it: the
     // event time of a record re-emitted for that key.
     std::map<std::int64_t, std::int64_t> keyEventNs;
@@ -136,10 +147,13 @@ private:
   // rule); `k` = nullopt is the latest record (an unkeyed arrival).
   static const ArgValue* asOf(const SymState& st, std::size_t f,
                               std::optional<std::int64_t> k);
+  // ENC-1851: no field can still send key `k` (see HistoryBound.hpp).
+  bool everyFieldIsPast(const SymState& st, std::int64_t k) const;
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
-  // ENC-1847: bucket keys kept per join key — the reach of a re-send.
-  static constexpr std::size_t MAX_KEYS = 1000;
+  // ENC-1851: per field, its reach in ms (or kNeverKeyed / kReachUnknown).
+  // Empty: unknown for every field (only the safety cap evicts).
+  const std::vector<std::int64_t> reachMs_;
   std::atomic<bool> warnedLate_{false};
 
   const std::vector<std::string> names_;
