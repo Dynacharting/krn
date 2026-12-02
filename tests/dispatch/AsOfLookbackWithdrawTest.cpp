@@ -211,6 +211,20 @@ TEST(AsOfLookbackWithdraw, ASmallCapAndALateDeclaration) {
   EXPECT_EQ(store.lookbackNs("ETH", "oi"), -1);
 }
 
+// A withdrawal that re-prunes under a cap lowered since the last write counts
+// what the cap drops (review finding: it used to be dropped uncounted).
+TEST(AsOfLookbackWithdraw, AWithdrawalCountsWhatTheCapDrops) {
+  AtomicStore store;
+  store.declareLookback("BTC", "vol", 1'000'000 * kMsNs);
+  store.declareLookback("BTC", "vol", 500'000 * kMsNs);
+  for (int i = 1; i <= 50; ++i) store.setAt("BTC", "vol", double(i), i * kMsNs);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 50u);
+  store.setMaxAsOfVersions(10);
+  store.withdrawLookback("BTC", "vol", 1'000'000 * kMsNs);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 10u);
+  EXPECT_EQ(store.asOfVersionsDropped(), 40u);
+}
+
 // The accessor withdraws EVERY declaration it holds — one per clock that
 // bound it — and only once, however often it is shut down.
 TEST(AsOfLookbackWithdraw, AnAccessorWithdrawsEachDeclarationOnce) {
