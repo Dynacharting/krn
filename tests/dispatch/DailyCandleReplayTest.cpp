@@ -307,7 +307,10 @@ TEST(DailyCandleReplay, ATickLateWithinADayUpdatesItsOwnDailyBar) {
   ASSERT_EQ(newest.size(), 3u);
   std::size_t i = 0;
   for (const auto& [start, b] : newest) EXPECT_EQ(b, want[i++]) << "day " << i - 1;
-  EXPECT_GT(want[0].h, r.bars[0].h) << "the straggler is day 0's new high";
+  // The straggler is day 0's last tick, so it is the re-sent bar's close.
+  EXPECT_EQ(newest[kT0Ms].eventTimeNs, (kT0Ms + late) * kMsNs);
+  EXPECT_DOUBLE_EQ(newest[kT0Ms].c, priceAt(late));
+  EXPECT_NE(r.bars[0].c, priceAt(late));
 }
 
 // ─── The fill walk, and the bound that remains ─────────────────────────────

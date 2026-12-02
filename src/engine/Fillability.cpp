@@ -15,7 +15,6 @@
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
-#include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/Worker.hpp"
 #include "krn/util/Config.hpp"
@@ -41,11 +40,9 @@ std::string strMember(const rapidjson::Value& v, const char* k) {
 std::int64_t periodNs(const rapidjson::Value& v) {
   for (const char* k : {"ms", "periodMs"}) {
     auto it = v.FindMember(k);
-    // int64, as TreeBuilder's `periodMsOf` reads it (ENC-1898: a period is no
-    // longer capped at an hour, so it may exceed an int's range).
-    if (it != v.MemberEnd() && it->value.IsInt64()) {
-      const std::int64_t ms = it->value.GetInt64();
-      return ms > 0 && ms <= eventtime::kMaxPeriodMs ? ms * kNsPerMs : 0;
+    if (it != v.MemberEnd() && it->value.IsInt()) {
+      const int ms = it->value.GetInt();
+      return ms > 0 ? static_cast<std::int64_t>(ms) * kNsPerMs : 0;
     }
   }
   return 0;
