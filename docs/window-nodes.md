@@ -300,8 +300,10 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   rewrites after a late tick, so every kept later bar re-fires), and declares
   it (`FillDeclaration::asOfWrites`). While any registered computer does not,
   the Dispatcher refuses the pull child's lookback, so the tree does not build
-  (a `GroupSplit` child built later is refused and logged, and binds nothing):
-  refused, never approximated.
+  (a `GroupSplit` child built later is refused and logged, and binds nothing);
+  and while a lookback is live, a computer that does not is not instantiated
+  for a newly seen event type, and `addComputer` refuses it: refused, never
+  approximated.
   Limits of these slices: providers are still read latest-arrival
   (ENC-1844); pre-epoch event times are not covered. (A lookback lives as long as its declarer and a key's versions are
   capped: ENC-1870.)
