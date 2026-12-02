@@ -205,7 +205,8 @@ void KeyFlowContext::refuseMemberwise(const KeyFlowState& in, const std::string&
     "it when the bucket is re-sent (chart-fill SPEC D-g), so it cannot tell those "
     "values from a re-send and would drop all but the last. Refused rather than "
     "approximated (ENC-1840): join with Pack (one record per bucket) instead, or "
-    "move the bucketing below the join. Liftable once join-correctness SPEC Q5 "
+    "roll up inside each input, before the join (a window below a join of "
+    "windows is refused too, ENC-1855). Liftable once join-correctness SPEC Q5 "
     "delivers a tuple as one unit");
 }
 
@@ -409,7 +410,9 @@ void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
   // other's re-sends by a gap nothing declares. Reproduced: a sparse field's
   // straggler, inside its own window's lateness, is dropped here live while a
   // fill keeps it. A declared maximum gap between join inputs could lift this
-  // later; until then, refused.
+  // later; until then, refused. Structural, so it also refuses a Pack of two
+  // windows over ONE stream (no real gap): window once in a Let and read it
+  // through Refs instead, which is one origin and builds.
   if (!in.reach.empty()) {
     const char* why = in.perSymbolClocks
         ? "a GroupSplit whose child buckets, one window and one event-time clock per symbol"

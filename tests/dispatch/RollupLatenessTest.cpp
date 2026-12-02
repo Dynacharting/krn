@@ -278,7 +278,7 @@ TEST(RollupLateness, RawSourceMergedBesideTheReSendsIsRefused) {
 // ENC-1847 built on purpose): a rollup below a JOIN of windows is refused. The
 // join's inputs advance separately, so the rollup's clock can run ahead of a
 // re-sending input by a gap nothing declares. The live-vs-fill reproduction is
-// recorded at JoinReSentBucket.ARollupBelowAJoinOfWindowsIsRefused.
+// JoinReSentBucket.ARollupBelowAJoinOfWindowsDropsLiveWhatAFillKeeps.
 TEST(RollupLateness, RollupBelowAJoinOfWindowsIsRefused) {
   auto windowed = [](const char* field) {
     return std::string(R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":")") +
