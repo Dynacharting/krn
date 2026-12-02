@@ -178,9 +178,13 @@ void AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
       s.versions.begin(), s.versions.end(), eventTimeNs,
       [](std::int64_t t, const auto& v) { return t < v.first; });
   s.versions.emplace(pos, eventTimeNs, std::move(value));
+  prune(s);
+}
 
-  // Keep [newest - lookback, newest] and the newest version older than that
-  // (the value in force at the cutoff). Pops from the front: O(removed).
+// Keep [newest - lookback, newest] and the newest version older than that
+// (the value in force at the cutoff). Pops from the front: O(removed).
+void AtomicStore::prune(Slot& s) {
+  if (s.versions.empty()) return;
   const std::int64_t newest = s.versions.back().first;
   std::int64_t cutoff = 0;
   if (__builtin_sub_overflow(newest, s.lookbackNs, &cutoff)) return;   // keeps all
@@ -232,6 +236,46 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
   }
 }
 
+// ENC-1842. See the header.
+void AtomicStore::setDerivedAt(const std::string& streamKey, const std::string& field,
+                               const std::vector<std::pair<std::int64_t, ArgType>>& versions) {
+  if (versions.empty()) return;
+  WriterQueueTicket ticket(_writersQueued);
+  std::unique_lock lock(_mutex);
+  ticket.release();
+  Slot* s = slotForWrite(streamKey, field);
+  if (!s) return;
+  s->derived = true;
+  s->value = versions.back().second;
+  s->valueEventNs = versions.back().first;
+  if (s->lookbackNs < 0) return;   // undeclared: the one latest slot
+  for (const auto& [t, v] : versions) {
+    // Replace every version at exactly `t`: a recompute's value at `t` is the
+    // whole answer as of `t`, so keeping the older ones would only grow.
+    auto lo = std::lower_bound(s->versions.begin(), s->versions.end(), t,
+                               [](const auto& x, std::int64_t tt) { return x.first < tt; });
+    auto hi = std::upper_bound(lo, s->versions.end(), t,
+                               [](std::int64_t tt, const auto& x) { return tt < x.first; });
+    if (lo != hi) {
+      lo->second = v;
+      s->versions.erase(std::next(lo), hi);
+    } else {
+      s->versions.emplace(lo, t, v);
+    }
+  }
+  prune(*s);
+}
+
+std::vector<std::pair<std::string, std::int64_t>>
+AtomicStore::declaredLookbacks(const std::string& streamKey) const {
+  std::vector<std::pair<std::string, std::int64_t>> out;
+  std::shared_lock lock(_mutex);
+  auto it = _lookbacks.find(streamKey);
+  if (it == _lookbacks.end()) return out;
+  out.assign(it->second.begin(), it->second.end());
+  return out;
+}
+
 std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
                                             const std::string& field,
                                             std::int64_t eventTimeNs,
@@ -269,6 +313,8 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
   std::unique_lock lock(_mutex);
   ticket.release();
   auto [dIt, inserted] = _lookbacks[streamKey].try_emplace(field, lookbackNs);
+  if (inserted || lookbackNs > dIt->second)
+    _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
   if (!inserted) dIt->second = std::max(dIt->second, lookbackNs);   // never shrinks
   const std::int64_t declared = dIt->second;
   auto skIt = _data.find(streamKey);
@@ -301,6 +347,9 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   auto lo = std::lower_bound(v.begin(), v.end(), sinceNs,
                              [](const auto& x, std::int64_t t) { return x.first < t; });
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
+  // ENC-1842: a derived key's version at `sinceNs` was recomputed with every
+  // later one (a builtin over the history carries the change forward).
+  if (it->second.derived) return kForever;
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
                              [](std::int64_t t, const auto& x) { return t < x.first; });
   return hi == v.end() ? kForever : hi->first;
