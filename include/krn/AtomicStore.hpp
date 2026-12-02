@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -18,6 +19,16 @@
 #include <vector>
 
 namespace krn {
+
+// ENC-1869: told of a timed write to a key it watches (`AtomicStore::
+// watchVersions`). Called on the writer's thread AFTER the store's lock is
+// released, once per write call (a batch is one call) per distinct watcher,
+// so the watcher may read the store. Untimed writes are not reported.
+class AsOfWatcher {
+public:
+  virtual ~AsOfWatcher() = default;
+  virtual void onVersionWritten(std::int64_t eventTimeNs) = 0;
+};
 
 class AtomicStore {
 public:
@@ -103,6 +114,15 @@ public:
   void declareLookback(const std::string& streamKey, const std::string& field,
                        std::int64_t lookbackNs);
 
+  // ENC-1869: a clock that samples `(streamKey, field)` as of a time must hear
+  // about a write to it that it never sees as a clock value — a quote-only
+  // straggler under a trade clock, or another symbol's key. `watcher` is told
+  // the event time of every later timed write to the key (held weakly; a
+  // dead watcher is dropped). Registering the same watcher twice is a no-op.
+  // Like a declaration, a watch is never withdrawn while the watcher lives.
+  void watchVersions(const std::string& streamKey, const std::string& field,
+                     const std::shared_ptr<AsOfWatcher>& watcher);
+
   /// The end of the as-of range a timed write at `sinceNs` changed: the time
   /// of the key's next version after it, or INT64_MAX when none. `sinceNs`
   /// itself when the key holds no version at exactly `sinceNs` (nothing at
@@ -123,9 +143,12 @@ public:
   /// time non-zero) each REPLACE whatever version the key held at exactly that
   /// time; the last is the value `get` returns. An undeclared key keeps one
   /// slot (the last). Marks the key derived for `asOfChangedUntil`. Same cap
-  /// semantics as `set`.
+  /// semantics as `set`. Watchers (ENC-1869) are told `changedAtNs`, the
+  /// time of the change (0: the first version's time), which may be older
+  /// than the first version when the change lies below the lookback.
   void setDerivedAt(const std::string& streamKey, const std::string& field,
-                    const std::vector<std::pair<std::int64_t, ArgType>>& versions);
+                    const std::vector<std::pair<std::int64_t, ArgType>>& versions,
+                    std::int64_t changedAtNs = 0);
 
   /// Every key of `streamKey` that holds a declared lookback, with it. Small;
   /// the Dispatcher reads it only when `lookbackGeneration` moved.
@@ -252,6 +275,12 @@ private:
   Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
   static void write(Slot& s, ArgType value, std::int64_t eventTimeNs);
   static void prune(Slot& s);
+  // ENC-1869: under `_mutex`; appends the live watchers of `(streamKey,
+  // field)` to `out`, skipping ones already in it.
+  void collectWatchers(const std::string& streamKey, const std::string& field,
+                       std::vector<std::shared_ptr<AsOfWatcher>>& out);
+  static void notify(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
+                     std::int64_t eventTimeNs);
 
   mutable std::shared_mutex _mutex;
   // ENC-1340: writer-starvation guard. `std::shared_mutex` on libstdc++ is a
@@ -271,6 +300,10 @@ private:
   // `_mutex`.
   std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> _lookbacks;
   std::atomic<std::uint64_t> _lookbackGen{0};   // ENC-1842
+  // ENC-1869: watchers per key. Under `_mutex`. Empty in a tree with no
+  // bucketing clock, so the write path pays one `empty()` check.
+  std::unordered_map<std::string,
+      std::unordered_map<std::string, std::vector<std::weak_ptr<AsOfWatcher>>>> _watchers;
 
   // ENC-1627. Guarded by `_readsMutex` until `_readsSealed`; immutable after.
   mutable std::mutex _readsMutex;

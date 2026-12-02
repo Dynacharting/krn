@@ -493,7 +493,9 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/EventTimeWindowReplayTest.cpp
     tests/dispatch/AsOfEventTimeTest.cpp
     tests/dispatch/AsOfBuiltinTest.cpp
+    tests/dispatch/AsOfSampledWriteTest.cpp
     tests/dispatch/ReSentBucketReplayTest.cpp
+    tests/dispatch/BucketTimeReFireSampleTest.cpp
     tests/dispatch/JoinReSentBucketTest.cpp
     tests/dispatch/HistoryBoundByLatenessTest.cpp
     tests/dispatch/RollupLatenessTest.cpp
@@ -554,6 +556,7 @@ if (KRN_BUILD_TESTS)
     tests/treebuilder/FanInArityTest.cpp
     tests/treebuilder/FanInJoinKeyTest.cpp
     tests/treebuilder/GroupSplitChildRefusalTest.cpp
+    tests/treebuilder/GroupSplitElisionRefusalTest.cpp
     tests/treebuilder/LetBorrowedConsumerTest.cpp
     tests/treebuilder/OutputKeysTest.cpp
     tests/treebuilder/RecordTerminalTest.cpp

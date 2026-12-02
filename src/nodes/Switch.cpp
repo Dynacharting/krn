@@ -57,7 +57,7 @@ void Switch::onValue(const StreamValue& sv) {
 // pull branch is bound now, where the store is coherent with the clock; a push
 // branch's value travels with it, so its `onValue` is deferred with the clock.
 // ENC-1841: called once, at build, by a bucketing clock above this Switch.
-void Switch::declareAsOfLookback(std::int64_t lookbackNs) {
+void Switch::declareAsOfLookback(const AsOfDemand& demand) {
   std::vector<std::shared_ptr<INode>> branches;
   {
     std::lock_guard<std::mutex> lk(mx_);
@@ -65,7 +65,7 @@ void Switch::declareAsOfLookback(std::int64_t lookbackNs) {
     branches.push_back(default_);
   }
   for (auto& b : branches)
-    if (b && b->samplesAtClock()) b->declareAsOfLookback(lookbackNs);
+    if (b && b->samplesAtClock()) b->declareAsOfLookback(demand);
 }
 
 std::int64_t Switch::asOfChangedUntil(std::int64_t sinceNs) {

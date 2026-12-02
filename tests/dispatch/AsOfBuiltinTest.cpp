@@ -285,7 +285,7 @@ TEST(AsOfBuiltin, ADerivedWriteReplacesItsVersionsAndChangesEverythingAfter) {
 // clock saw the straggler before `vol`'s versions for it were written, and
 // minute 0 never re-fired.
 TEST(AsOfBuiltin, AClockOnAnEarlierFieldSeesThisTicksBuiltins) {
-  struct VTick { std::int64_t ms; double vol; };
+  struct VTick { std::int64_t ms; double vol; bool clock = true; };
   auto runTwo = [](const std::vector<VTick>& ticks) {
     util::Config cfg;
     cfg.atomicKeyNamespaceByField = true;
@@ -321,7 +321,7 @@ TEST(AsOfBuiltin, AClockOnAnEarlierFieldSeesThisTicksBuiltins) {
     for (const VTick& t : ticks) {
       auto payload = std::make_shared<rapidjson::Document>();
       payload->SetObject();
-      payload->AddMember("px", 1.0, payload->GetAllocator());
+      if (t.clock) payload->AddMember("px", 1.0, payload->GetAllocator());
       payload->AddMember("vol", t.vol, payload->GetAllocator());
       Event ev;
       ev.symbol = "BTC";
@@ -347,6 +347,19 @@ TEST(AsOfBuiltin, AClockOnAnEarlierFieldSeesThisTicksBuiltins) {
       << "the fill's own bar read the previous tick's vol.mean";
   ASSERT_EQ(l.size(), f.size());
   for (const auto& [k, m] : f) EXPECT_DOUBLE_EQ(l.at(k).value, m.value) << k;
+
+  // The same straggler WITHOUT the clock's field (ENC-1869's shape): the
+  // builtin's versions are written, the store's watcher re-samples minute 0,
+  // and the corrected bar rides the clock's next value.
+  std::vector<VTick> quiet = {{0, 10}, {30'000, 20}, {60'000, 30},
+                              {10'000, 100, false}, {65'000, 40}, {120'000, 50}};
+  std::vector<VTick> quietFill = quiet;
+  std::stable_sort(quietFill.begin(), quietFill.end(),
+                   [](const VTick& a, const VTick& b) { return a.ms < b.ms; });
+  const auto lq = runTwo(quiet);
+  const auto fq = runTwo(quietFill);
+  ASSERT_EQ(lq.size(), fq.size());
+  for (const auto& [k, m] : fq) EXPECT_DOUBLE_EQ(lq.at(k).value, m.value) << k;
 }
 
 // Review finding 1: with a lookback declared, an untimed stream (every tick

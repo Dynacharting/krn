@@ -399,6 +399,7 @@ private:
     std::vector<std::pair<std::int64_t, double>> entries;
     std::vector<double> window;
     std::size_t fromIdx{static_cast<std::size_t>(-1)};
+    std::int64_t changedAtNs{0};   // the straggler's own time (0: in order)
     bool timed{false};
   };
 

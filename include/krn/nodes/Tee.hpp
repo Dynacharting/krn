@@ -61,7 +61,7 @@ public:
   // timer must refuse it (ENC-1761).
   bool bindAdvancesClock() const noexcept override { return anyBoundOutputAdvancesClock_; }
   // ENC-1841: the clock's lookback reaches every output it binds.
-  void declareAsOfLookback(std::int64_t lookbackNs) override;
+  void declareAsOfLookback(const AsOfDemand& demand) override;
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // ENC-1850: every output is handed the value, so any output's answer.
   bool readsBehindClock() const noexcept override { return anyOutputReadsBehindClock_; }

@@ -503,6 +503,7 @@ void Dispatcher::ingest(const std::string& symbol,
         const std::size_t from = start >= _maxHistory ? start - _maxHistory : 0;
         view.entries.assign(e.begin() + static_cast<std::ptrdiff_t>(from), e.end());
         view.fromIdx = start - from;
+        view.changedAtNs = t;
       } else {
         view.entries.push_back(e.back());
       }
@@ -651,7 +652,7 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
   const std::int64_t lb =
       view.fromIdx == kNone ? -1 : _store->lookbackNs(symbol, storedKey);
   if (lb < 0) {
-    _store->setDerivedAt(symbol, storedKey, {{newest, ArgType{current}}});
+    _store->setDerivedAt(symbol, storedKey, {{newest, ArgType{current}}}, view.changedAtNs);
     return;
   }
   // Start at the change, or at the base the store keeps below its cutoff if
@@ -688,7 +689,8 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
       // As for the current value: a builtin that cannot answer writes nothing.
     }
   }
-  _store->setDerivedAt(symbol, storedKey, versions);
+  if (!versions.empty())
+    _store->setDerivedAt(symbol, storedKey, versions, view.changedAtNs);
 }
 
 void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,

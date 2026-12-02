@@ -20,6 +20,8 @@
 #include "krn/nodes/INode.hpp"
 #include "krn/util/Config.hpp"
 
+#include "../support/PerKeyFailNode.hpp"
+
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
@@ -181,23 +183,20 @@ TEST(BranchBuildUnwind, AFailedTeeInAGroupSplitChildIsRefusedAndLeavesNoSubscrip
     1u);
 }
 
-// The per-key path itself is still reachable by a child that builds in the
-// probe and fails only per key: with `storeWriteElision` on, the store's read
-// set is sealed by the first tick, and the per-key `AtomicAccessor` is built
-// after it (the probe declares its read on its own sandbox store). The Tee's
-// qty Listener is built before the accessor throws, so this is the old
-// per-tick leak shape. (That the child is not refused at build is a separate
-// gap — ENC-1867; this test pins only the unwind.)
+// The per-key path itself is reached by a child that builds in the probe and
+// fails only per key. No builtin shape does that any more (ENC-1863, ENC-1867
+// refuse them at build), so a test-only node does: `TestPerKeyFail` builds on
+// the probe's sandbox store and throws on the request's own. The Tee's qty
+// Listener is built before it throws, so this is the old per-tick leak shape.
 TEST(BranchBuildUnwind, AFailedPerKeyGroupSplitChildBuildLeavesNoSubscriptionPerTick) {
   constexpr const char* kBad = R"({
     "key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"GroupSplit","child":{"type":"Tee","outputs":[
       {"type":"Listener","field":"qty"},
-      {"type":"AtomicAccessor","field":"px"}]}}})";
-  util::Config cfg;
-  cfg.storeWriteElision = true;
+      {"type":"TestPerKeyFail"}]}}})";
   AtomicStore store;
-  Dispatcher  disp(nullptr, &store, cfg);
+  Dispatcher  disp(nullptr, &store);
+  const testsupport::PerKeyFail::Arm arm(&store, "");
   tree::BuiltChain c;
   const auto o = build(kBad, disp, store, &c);
   ASSERT_FALSE(o.threw) << "the probe builds this child; only the per-key build fails";
