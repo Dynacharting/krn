@@ -224,6 +224,12 @@ void expectExact(const Verdict& v, std::int64_t x0Ms) {
 void expectFirstAttemptColdAndWrong(const Verdict& v, std::int64_t x0Ms) {
   EXPECT_FALSE(warmFrom(v.first, x0Ms));
   EXPECT_GE(v.widenings, 1);
+  // The bit itself, not only the ledger, marks it: some output at or after x0
+  // is cold.
+  bool coldOutput = false;
+  for (const Out& o : v.first.outs)
+    if (o.at() >= kT0Ms + x0Ms && !o.warm) coldOutput = true;
+  EXPECT_TRUE(coldOutput) << "only the ledger saw the cold start";
   const auto live = view(v.live.outs, x0Ms, false);
   const auto first = view(v.first.outs, x0Ms, false);
   EXPECT_NE(first, live) << "the cold outputs equal live: this shape proves nothing";
