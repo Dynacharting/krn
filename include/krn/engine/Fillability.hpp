@@ -2,6 +2,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,10 @@ namespace krn::engine {
 //      the tree, the head Listener, every registered event computer, and every
 //      atomic provider a node reads. Undeclared means unfillable. A tree that
 //      reads more than one stream depends on multi-symbol interleaving and is
-//      refused (D-o). Each refusal names its culprit.
+//      refused (D-o). A tree that reads any key under a namespace a plugin
+//      marked not replayable (`AtomicProviderRegistry::markNotReplayable`,
+//      ENC-1865) is refused, naming that key prefix. Each refusal names its
+//      culprit.
 //   2. How much warm-up does it need? The declared depths, summed (D-p).
 //
 // It walks the request's JSON generically: every object with a string `type`
@@ -64,6 +68,21 @@ struct FillAnalysis {
   // edge (decision A, 2026-12-01). Buckets it cannot warm before the data runs
   // out are answered as no data (D-p, Nick 18:59Z).
   bool                      nodesReportWarmup { false };
+
+  // ENC-1865 — the union of the L1 sources (`FillDeclaration::l1Sources`)
+  // declared by every component the walk accepted: the nodes in the tree, the
+  // atomic providers it reads, and every registered event computer. Sorted,
+  // each name once. Computers run on every stream, so every registered
+  // computer's sources are in every tree's union.
+  //
+  // EMPTY means no accepted component named a source. It says nothing about
+  // which table to read: the engine does not know which L1 records feed a raw
+  // field, because the plugin's ingress decides that. What the planner does
+  // with any union is the planner's (ENC-1772), and so is D-i's rule: a tree
+  // that needs both trades and the book reads MBO only, and no tree reads both
+  // tables for one symbol and window. The walk only reports. Meaningful only
+  // when `fillable()`.
+  std::set<std::string>     l1Sources;
 
   std::vector<FillRefusal>  refusals;
 

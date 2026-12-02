@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -305,6 +306,182 @@ TEST(FillabilityTest, DispatcherBuiltinReadsAreRefused) {
   EXPECT_TRUE(analyzeFill(raw, cfg).fillable());
 }
 
+// ---------- ENC-1865: L1 sources, and non-replayable key prefixes ----------
+
+bool hasCulprit(const FillAnalysis& a, const std::string& culprit) {
+  for (const auto& r : a.refusals)
+    if (r.culprit == culprit) return true;
+  return false;
+}
+
+// A namespace marked not replayable for one test, unmarked after.
+class ScopedNotReplayable {
+public:
+  explicit ScopedNotReplayable(std::string ns, std::string why = "book state")
+      : ns_(std::move(ns)) {
+    EXPECT_TRUE(AtomicProviderRegistry::markNotReplayable(ns_, std::move(why)));
+  }
+  ~ScopedNotReplayable() { AtomicProviderRegistry::unmarkNotReplayable(ns_); }
+  const std::string& ns() const { return ns_; }
+
+private:
+  std::string ns_;
+};
+
+// A declaration carries its L1 sources, and the walk reports the union over
+// every component it accepted: computers (always), providers (only those the
+// tree reads) and nodes. Each name once, sorted.
+TEST(FillabilityTest, L1SourcesAreReportedAsTheUnion) {
+  ScopedComputers computers;
+  ScopedProvider  provider(uniqueName("fillns"));
+  AtomicProviderRegistry::declareFill(
+      provider.ns(), FillDeclaration::replayableWith().readingL1("mbo"));
+  registerComputer("test.trades.a", FillDeclaration::replayableWith().readingL1("trades"));
+  registerComputer("test.trades.b", FillDeclaration::replayableWith().readingL1("trades"));
+  const auto plugin = registerPluginNode();
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith());
+
+  // Reads the provider: trades from the computers, mbo from the provider.
+  auto rq = parse(acceptanceRequest(plugin, provider.ns()));
+  auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.l1Sources, (std::set<std::string>{"mbo", "trades"}));
+
+  // Does not read it: the provider's source is not in the union.
+  auto raw = parse(R"({"streamKey":"S","field":"price"})");
+  a = analyzeFill(raw, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.l1Sources, (std::set<std::string>{"trades"}));
+
+  // A node type may declare one too: the walk knows no component's kind.
+  const auto source = registerPluginNode();
+  NodeTypeRegistry::declareFill(source, FillDeclaration::replayableWith().readingL1("x-l1"));
+  auto withNode = parse(R"({"streamKey":"S","field":"price","node":{"type":")" +
+                        source + R"("}})");
+  a = analyzeFill(withNode, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.l1Sources, (std::set<std::string>{"trades", "x-l1"}));
+}
+
+// The default is EMPTY: a component that names no source adds none. Every
+// declaration the engine itself makes is a node's, and none names one.
+TEST(FillabilityTest, L1SourcesDefaultToNone) {
+  EXPECT_TRUE(FillDeclaration{}.l1Sources.empty());
+  EXPECT_TRUE(FillDeclaration::replayableWith().l1Sources.empty());
+
+  ScopedComputers computers;
+  registerComputer("test.nosource", FillDeclaration::replayableWith(depth(0, 3)));
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+      "node":{"type":"Interval","ms":1000,"child":{"type":"Expr","expr":{"ref":"value"}}},
+      "pipeline":[{"type":"Expr","expr":{"ref":"value"}}]})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_TRUE(a.l1Sources.empty());
+}
+
+// An empty source name is a declaration defect: refused and named.
+TEST(FillabilityTest, AnEmptyL1SourceNameIsRefused) {
+  ScopedComputers computers;
+  registerComputer("test.blank", FillDeclaration::replayableWith().readingL1(""));
+  auto rq = parse(R"({"streamKey":"S","field":"price"})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "event computer 'test.blank' for event type 'fill.test'");
+  EXPECT_NE(a.refusals[0].reason.find("empty L1 source"), std::string::npos);
+}
+
+// A tree reading a key under a namespace a plugin marked not replayable is
+// unfillable, and the refusal names the prefix and the reason — wherever the
+// read sits, whatever reads it, and even when a provider for the same
+// namespace declares itself replayable.
+TEST(FillabilityTest, ANotReplayablePrefixIsRefusedAndNamed) {
+  ScopedComputers computers;
+  ScopedNotReplayable mark(uniqueName("fillflow"), "rebuilt from empty on replay");
+  const std::string ns = mark.ns();
+  const std::string culprit = "key prefix '" + ns + "'";
+
+  // The head Listener.
+  auto head = parse(R"({"streamKey":"S","field":")" + ns + R"(.ofi"})");
+  auto a = analyzeFill(head, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, culprit);
+  EXPECT_EQ(a.refusals[0].path, "(head)");
+  EXPECT_NE(a.refusals[0].reason.find("'" + ns + ".ofi'"), std::string::npos);
+  EXPECT_NE(a.refusals[0].reason.find("rebuilt from empty on replay"), std::string::npos);
+
+  // Deep reads: a plugin node's unknown member, a Let binding, a split's
+  // child, a stage. Two reads of one prefix are one refusal.
+  const auto plugin = registerPluginNode();
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith());
+  const std::vector<std::pair<std::string, std::string>> deep = {
+    {R"("node":{"type":")" + plugin + R"(","wrapped":{"inner":
+        {"type":"AtomicAccessor","field":")" + ns + R"(.touch.bid.added"}}})",
+     "node.wrapped.inner"},
+    {R"("node":{"type":"Let","bindings":{"p":{"type":"Listener","field":")" + ns +
+        R"(.ofi.cum"}},"body":{"type":"Ref","name":"p"}})",
+     "node.bindings.p"},
+    {R"("node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + ns +
+        R"(.sweep.x"}})",
+     "node.child"},
+    {R"("pipeline":[{"type":"Expr","expr":{"ref":"value"}},
+                    {"type":"AtomicAccessor","field":")" + ns + R"(.meta.reordered"},
+                    {"type":"AtomicAccessor","field":")" + ns + R"(.ofi"}])",
+     "pipeline[1]"},
+  };
+  for (const auto& [body, path] : deep) {
+    auto rq = parse(R"({"streamKey":"S","field":"price",)" + body + "}");
+    a = analyzeFill(rq, krn::util::Config{});
+    EXPECT_FALSE(a.fillable()) << body;
+    int named = 0;
+    for (const auto& r : a.refusals)
+      if (r.culprit == culprit) {
+        ++named;
+        EXPECT_EQ(r.path, path) << body;
+      }
+    EXPECT_EQ(named, 1) << body << describe(a);
+  }
+
+  // The bare namespace, and a field-namespaced builtin over one of its keys:
+  // the prefix is what is named.
+  auto bare = parse(R"({"streamKey":"S","field":")" + ns + R"("})");
+  EXPECT_TRUE(hasCulprit(analyzeFill(bare, krn::util::Config{}), culprit));
+  krn::util::Config byField;
+  byField.atomicKeyNamespaceByField = true;
+  auto nsMean = parse(R"({"streamKey":"S","field":"price",
+      "node":{"type":"AtomicAccessor","field":")" + ns + R"(.ofi.mean"}})");
+  a = analyzeFill(nsMean, byField);
+  EXPECT_TRUE(hasCulprit(a, culprit)) << describe(a);
+
+  // The mark wins over a provider that declares itself replayable.
+  {
+    ScopedProvider provider(ns);
+    AtomicProviderRegistry::declareFill(ns, FillDeclaration::replayableWith());
+    a = analyzeFill(head, krn::util::Config{});
+    ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+    EXPECT_EQ(a.refusals[0].culprit, culprit);
+  }
+
+  // A whole namespace only: a longer one sharing its text is not under it.
+  auto longer = parse(R"({"streamKey":"S","field":")" + ns + R"(x.ofi"})");
+  EXPECT_TRUE(analyzeFill(longer, krn::util::Config{}).fillable());
+}
+
+// The control: unmarking the namespace is the only difference.
+TEST(FillabilityTest, UnmarkingThePrefixIsTheOnlyDifference) {
+  ScopedComputers computers;
+  const std::string ns = uniqueName("fillflow");
+  auto rq = parse(R"({"streamKey":"S","field":")" + ns + R"(.ofi"})");
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+  {
+    ScopedNotReplayable mark(ns);
+    EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
+  }
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+  // A namespace is one segment.
+  EXPECT_FALSE(AtomicProviderRegistry::markNotReplayable("", "x"));
+  EXPECT_FALSE(AtomicProviderRegistry::markNotReplayable(ns + ".sub", "x"));
+}
+
 // Each window costs one period; `periodMs` is read when `ms` is absent; only
 // the first of pipeline/stages is built, so only it is walked.
 TEST(FillabilityTest, WindowDepthsAndTheFirstPipelineArray) {
@@ -565,6 +742,8 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
     // Aggregate is the one builtin refused outright (interim, ENC-1839).
     EXPECT_EQ(fn(empty, krn::util::Config{}).replayable,
               std::string(t) != "Aggregate") << t;
+    // ENC-1865: a node reads keys, never an L1 table, so none names a source.
+    EXPECT_TRUE(fn(empty, krn::util::Config{}).l1Sources.empty()) << t;
   }
 }
 

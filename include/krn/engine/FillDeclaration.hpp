@@ -94,6 +94,26 @@ struct FillDeclaration {
   std::vector<std::string> reads   {};
   std::vector<std::string> streams {};
 
+  // ENC-1865 — the L1 sources the component reads, by name. Chart-fill SPEC
+  // D-i: the krn-data planner replays a tree from the UNION of these over
+  // every component the walk accepts (`FillAnalysis::l1Sources`), and it, not
+  // the engine, rules on a union it cannot serve (D-i: no tree reads both
+  // `trades` and the book for one symbol and window).
+  //
+  // The names are OPAQUE to the engine, which names no record type
+  // (ENC-1557): the planner knows them. Today it knows "trades" (the trades
+  // table) and "mbo" (the order book's raw MBO). A new L1 source is a new name
+  // here and in the planner, and no change in the engine.
+  //
+  // DEFAULT: EMPTY — "this component reads no L1 source itself". That is what
+  // every declaration the engine itself makes is: a node reads atomic keys and
+  // stream values, never an L1 table, and the sources behind those keys are
+  // declared by the computers and providers that write them. Defaulting to a
+  // source instead would assert a dependency nobody declared and steer the
+  // planner silently. A computer or provider that consumes L1 records must
+  // name its source; an empty name is refused by the walk.
+  std::vector<std::string> l1Sources {};
+
   static FillDeclaration replayableWith(HistoryDepth d = {}) {
     FillDeclaration f;
     f.replayable = true;
@@ -109,6 +129,13 @@ struct FillDeclaration {
     FillDeclaration f;
     f.replayable = false;
     f.reason     = std::move(why);
+    return f;
+  }
+
+  // A copy that also reads L1 source `source` (ENC-1865).
+  FillDeclaration readingL1(std::string source) const {
+    FillDeclaration f = *this;
+    f.l1Sources.push_back(std::move(source));
     return f;
   }
 };

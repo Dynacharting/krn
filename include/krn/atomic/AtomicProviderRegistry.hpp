@@ -140,7 +140,48 @@ public:
     return pipelineOnly().count(key.substr(0, dot)) > 0;
   }
 
+  // ENC-1865 — a namespace a plugin declares NOT REPLAYABLE without
+  // registering a provider for it: values it writes straight into the engine
+  // (the AtomicStore, `Dispatcher::notifyListeners`) from state that a replay
+  // would rebuild from empty. The fill walk refuses any tree that reads a key
+  // under it, naming the namespace and `reason` (chart-fill SPEC §2.4 item 1:
+  // refuse, never approximate). It wins over a provider's declaration for the
+  // same namespace. Independent of registerNamespace() and not cleared by
+  // clear(), like `markPipelineOnly`: a plugin's `stop()` clearing its
+  // providers does not make its state replayable.
+  //
+  // `ns` is a whole namespace (no '.'); returns false, and marks nothing, for
+  // an empty or dotted one. Marking again replaces the reason. Unlike
+  // `isPipelineOnlyKey`, the walk also counts the bare key `ns` (no '.') as
+  // under the namespace: that can only over-refuse, never miss a read.
+  //
+  // The mark must be made in `registerWith`, not `start()`, and whatever the
+  // plugin's runtime switches say: the fill process calls only `registerWith`.
+  static bool markNotReplayable(const std::string& ns, std::string reason) {
+    if (ns.empty() || ns.find('.') != std::string::npos) return false;
+    std::lock_guard<std::mutex> lk(mx());
+    notReplayable()[ns] = std::move(reason);
+    return true;
+  }
+
+  static bool unmarkNotReplayable(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    return notReplayable().erase(ns) > 0;
+  }
+
+  // The reason `ns` (a whole namespace) was marked not replayable, or nullopt.
+  static std::optional<std::string> notReplayableReason(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    auto it = notReplayable().find(ns);
+    if (it == notReplayable().end()) return std::nullopt;
+    return it->second;
+  }
+
 private:
+  static std::unordered_map<std::string, std::string>& notReplayable() {
+    static std::unordered_map<std::string, std::string> instance;
+    return instance;
+  }
   static std::unordered_map<std::string, engine::ComponentFillFn>& fills() {
     static std::unordered_map<std::string, engine::ComponentFillFn> instance;
     return instance;
