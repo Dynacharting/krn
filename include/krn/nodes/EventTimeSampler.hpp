@@ -107,6 +107,25 @@ public:
       // Forget every closed bucket that can no longer receive a value.
       const std::int64_t oldest = late_.oldestKept(periodMs_);
       closedLastNs_.erase(closedLastNs_.begin(), closedLastNs_.lower_bound(oldest));
+      // ENC-1871: and tell the store how far back this clock can still ask.
+      // Every sample from here on is as of an accepted straggler's time (at
+      // or after the cutoff), the open bar's last event (likewise), or a kept
+      // closed bar's last event — at or after the cutoff too, except the
+      // oldest kept bar's, which may lie before it in the cutoff's own
+      // bucket (a later bar's start is past the cutoff). That last event only
+      // grows, and a kept empty bar's first value is an accepted one, so the
+      // floor is monotone. Published after the erase, so it never passes a
+      // time this clock may still sample.
+      if (floor_) {
+        std::int64_t floorNs = late_.cutoffNs();
+        for (const auto& [idx, lastNs] : closedLastNs_) {
+          (void)idx;
+          if (lastNs == 0) continue;   // a kept bar with no data yet
+          floorNs = std::min(floorNs, lastNs);
+          break;                       // later bars' last events are later
+        }
+        floor_->advanceTo(floorNs);
+      }
     }
     bucketEventNs_ = std::max(bucketEventNs_, eventTimeNs);
     StreamValue pulse{"", 0.0,
@@ -174,6 +193,14 @@ public:
     if (droppedLate && bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
       *droppedLate = true;
     resample(child, eventTimeNs, /*ownIdx=*/std::nullopt, bindError);
+  }
+
+  // ENC-1871: the floor this sampler publishes to the store (see `AsOfFloor`):
+  // the start of the oldest bucket it may still re-send. Set once, before the
+  // first clock value; only a sampler with a lateness bound moves it.
+  void setFloor(std::shared_ptr<AsOfFloor> floor) noexcept {
+    std::lock_guard<std::mutex> lk(mx_);
+    floor_ = std::move(floor);
   }
 
   // How many re-sampled bars wait for the clock's next value (tests).
@@ -318,6 +345,7 @@ private:
   // ENC-1869: closed bars re-sampled and not yet delivered, by bucket index.
   // Delivered with the next clock value; bounded by the kept closed buckets.
   std::map<std::int64_t, std::function<void()>> refires_;
+  std::shared_ptr<AsOfFloor> floor_;   // ENC-1871; null: publishes none
   std::function<void()> pending_;   // the open bucket's latest sample
   std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
   bool stopped_{false};

@@ -373,9 +373,10 @@ private:
   // the newest entry's time, so it appends (its builtins are written untimed).
   //
   // It keeps the last `taHistoryMax` entries, and, when a clock reader
-  // declared a lookback on one of the builtin keys this field writes
-  // (`lookbackNs >= 0`), also every entry the versions inside that lookback
-  // need: those at or after `newest - lookbackNs` plus `taHistoryMax` before
+  // declared a lookback on one of the builtin keys this field writes, also
+  // every entry the versions inside its retention need (ENC-1871: back to the
+  // reading clock's floor, `AsOfRetention::cutoffNs`, bounded by the store's
+  // version cap plus one window): those at or after the cutoff plus `taHistoryMax` before
   // them. No time keeps more than `taHistoryMax` entries (an older one at the
   // same time is in no window again), so an untimed stream or one repeating
   // a time stays at `taHistoryMax`. Bounded like ENC-1841's raw versions:
@@ -387,7 +388,8 @@ private:
   struct FieldHistory {
     std::deque<std::pair<std::int64_t, double>> entries;
     std::uint64_t lookbackGen{~std::uint64_t{0}};   // store generation seen
-    std::int64_t  lookbackNs{-1};                  // widest of its keys'
+    // ENC-1871: what its keys keep, merged; floors are read live per tick.
+    AsOfRetention retention;
   };
 
   // A tick's view of one field's history, for the builtins. `entries` is a
@@ -427,8 +429,9 @@ private:
                             std::optional<double> current,
                             std::vector<std::shared_ptr<AsOfWatcher>>* deferred);
 
-  // The widest lookback declared on a builtin key `field` writes.
-  std::int64_t builtinLookbackNs(const std::string& symbol,
+  // The retention declared on the builtin keys `field` writes, merged
+  // (ENC-1871: the oldest cutoff of them all).
+  AsOfRetention builtinRetention(const std::string& symbol,
                                  const std::string& field) const;
 
   // Per-field history buffers per (symbol, field)

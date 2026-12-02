@@ -19,6 +19,10 @@ struct AsOfDemand {
   // Told of every timed write to a read key (`AtomicStore::watchVersions`).
   // May be null: then only the lookback is declared.
   std::shared_ptr<AsOfWatcher> watcher;
+  // ENC-1871: the clock's floor — the oldest time it may still sample as of.
+  // When set, a read key keeps its versions back to it (not `lookbackNs`
+  // behind the key's own newest). May be null: then `lookbackNs` rules.
+  std::shared_ptr<const AsOfFloor> floor;
 };
 
 class INode {
