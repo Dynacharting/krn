@@ -399,6 +399,30 @@ public:
   /// Diagnostic: the declared keys, sorted. A snapshot, like `snapshot()`.
   std::vector<std::pair<std::string, std::string>> readKeys() const;
 
+  // ── ENC-1900: READ INTEREST (chart-fill SPEC D-y) ─────────────────────────
+  //
+  // The store's half of "is this key read?": a declared pull read
+  // (`declareRead`) or a live lookback (`declareLookback`). The Dispatcher
+  // adds its Listeners; `engine::ComputeContext::isRead` /
+  // `readInterestGeneration` combine the two and are what a computer calls.
+
+  /// True when `(streamKey, field)` has a declared pull read or a live
+  /// lookback declaration. Two hash lookups, no copy: lock-free on the read
+  /// set once sealed, else under its mutex; the lookback lookup under a
+  /// shared lock.
+  bool isKeyRead(const std::string& streamKey, const std::string& field) const;
+
+  /// Moves whenever `isKeyRead` may have changed for some key: a NEW pull read
+  /// is declared (a repeat of a declared key, or a refused one, changes
+  /// nothing and does not move it), or a lookback is declared or withdrawn.
+  /// Never moves on a write. Lock-free. It is bumped AFTER the change is
+  /// visible, so a reader that loads it first and then asks `isKeyRead` either
+  /// sees the change or sees the generation move on its next load.
+  std::uint64_t readInterestGeneration() const noexcept {
+    return _readGen.load(std::memory_order_acquire) +
+           _lookbackGen.load(std::memory_order_acquire);
+  }
+
 private:
   // ENC-1841. `value` is what `get` returns: the latest arrival for an
   // undeclared or declared key alike: the latest ARRIVAL. `versions` is
@@ -501,6 +525,7 @@ private:
   mutable std::mutex _readsMutex;
   std::atomic<bool>  _readsSealed{false};
   std::unordered_map<std::string, std::unordered_set<std::string>> _reads;
+  std::atomic<std::uint64_t> _readGen{0};   // ENC-1900: bumped on a new pull read
 };
 
 } // namespace krn

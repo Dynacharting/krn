@@ -84,6 +84,35 @@ struct ComputeContext {
   // keep no versions for it. `cutoffNs(newest)` is the oldest time a reader
   // may still ask about (INT64_MIN: keep everything).
   AsOfRetention retention(const std::string& streamKey, const std::string& field) const;
+
+  // WHICH OUTPUTS ARE READ (ENC-1900, chart-fill SPEC D-y). A computer that
+  // can produce many keys may compute only the ones something reads. The
+  // engine reads a stored key in exactly three ways, and `isRead` is true when
+  // any of them holds for `(streamKey, field)`:
+  //
+  //   * a Listener is registered on it (push; `Dispatcher::hasListener`);
+  //   * a pull read of it is declared (`AtomicStore::declareRead`, which
+  //     every `AtomicAccessor` makes at build);
+  //   * a clock declared a lookback on it (`AtomicStore::declareLookback`).
+  //
+  // It is a per-key lookup with no copy, but do not call it per output per
+  // tick: keep a per-stream mask and re-derive it only when
+  // `readInterestGeneration()` differs from the value you derived it at. That
+  // moves on every register / unregister of a Listener, every NEW pull read,
+  // and every lookback declaration and withdrawal, and never on a tick; it is
+  // one or two atomic loads. LOAD THE GENERATION FIRST, then call `isRead`:
+  // each source bumps its counter after its change is visible, so a change
+  // racing the re-derive either shows in it or moves the generation again.
+  //
+  // A reader that appears mid-stream is seen at the next compute that checks
+  // the generation. A computer that pushes (`Dispatcher::notifyListeners`)
+  // can build readers by that push (a `GroupSplit` child on a pool-less
+  // Dispatcher), so it re-checks the generation after each push.
+  //
+  // Without a dispatcher the Listener half is absent (false, and a constant
+  // generation); without a store the store half is.
+  bool isRead(const std::string& streamKey, const std::string& field) const;
+  std::uint64_t readInterestGeneration() const noexcept;
 };
 
 // Computers materialize derived values (TA, aggregates, etc.) from an inbound
