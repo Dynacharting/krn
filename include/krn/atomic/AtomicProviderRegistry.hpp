@@ -92,9 +92,11 @@ public:
   // step. An empty `asOf` registers a provider with no as-of resolve; an
   // empty `fill` leaves the namespace undeclared. Replacing a namespace
   // replaces both functions: a re-registration without `asOf` has none.
+  // `fill` has no default on purpose: with one, `registerNamespace(ns, fn,
+  // {})` would be ambiguous with the fill overload above.
   static void registerNamespace(const std::string& ns, ProviderFn fn,
                                 AsOfProviderFn asOf,
-                                engine::ComponentFillFn fill = {}) {
+                                engine::ComponentFillFn fill) {
     std::lock_guard<std::mutex> lk(mx());
     map()[ns] = Provider{ std::move(fn), std::move(asOf) };
     if (fill) fills()[ns] = std::move(fill);
@@ -137,8 +139,9 @@ public:
   }
 
   // ENC-1764 — declare whether namespace `ns`'s provider is replayable and its
-  // history depth. A provider is read when a value is read, with no event time
-  // of its own (SPEC §2.4 item 1), so it is replayable only when data triggers
+  // history depth. A provider is read when a value is read (SPEC §2.4 item 1;
+  // since ENC-1844 as of the reading bar's event time when it registered an
+  // `AsOfProviderFn`), so it is replayable only when data triggers
   // the read and its value is a function of the data replayed (D-o). A
   // provider with no declaration makes every tree that reads it unfillable.
   static void declareFill(const std::string& ns, engine::ComponentFillFn fill) {
