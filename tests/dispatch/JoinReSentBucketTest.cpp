@@ -410,13 +410,13 @@ TEST(JoinReSentBucket, ARollupBelowAJoinOfWindowsIsRefused) {
       EXPECT_NE(err.find("ENC-1855"), std::string::npos) << err;
     }
   }
-  // Control: the same join with no window below it builds, and so does a
-  // rollup inside each input, before the join.
+  // Control: the same join with no window below it builds, and so does the
+  // rollup moved inside each input, before the join.
   EXPECT_EQ(buildError(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
                        pack + R"(,{"type":"Field","name":"p"}]}})"), "");
   EXPECT_EQ(buildError(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Pack","fields":{)"
                        R"("p":{"type":"Chain","stages":[)" P_INPUT R"(,{"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},{"type":"VectorReducer","fn":"sum"}]},)"
-                       R"("q":)" Q_INPUT R"(}}})"), "");
+                       R"("q":{"type":"Chain","stages":[)" Q_INPUT R"(,{"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},{"type":"VectorReducer","fn":"sum"}]}}}})"), "");
 }
 
 // Review finding (ENC-1847): a keyed tuple's values are consumed by the
