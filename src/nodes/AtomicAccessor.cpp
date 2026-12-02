@@ -55,15 +55,22 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   // bar never reads a newer one. Only when a bucketing clock declared a
   // lookback to this node; otherwise, or for an untimed clock, exactly `get`.
   bool known = false;
-  auto opt = asOf_.load(std::memory_order_acquire)
-                 ? store_->getAsOf(symbol_, field_, clock.eventTimeNs, &known)
-                 : store_->get(symbol_, field_);
+  const bool asOf = asOf_.load(std::memory_order_acquire);
+  auto opt = asOf ? store_->getAsOf(symbol_, field_, clock.eventTimeNs, &known)
+                  : store_->get(symbol_, field_);
 
   // If not found in the store, try connector-registered namespace providers.
   // A key the store HAS but that had no value yet at this time is an answer
   // ("nothing then"), not a miss: no provider may fill it in.
+  //
+  // ENC-1844: asked as of the same time the store was — the clock's event
+  // time, a bar's own last event, re-fires included — when the provider
+  // implements an as-of resolve. Otherwise (no as-of read, an untimed clock,
+  // or a provider without one) exactly `tryResolve`, as before.
   if (!opt.has_value() && !known) {
-    auto resolved = AtomicProviderRegistry::tryResolve(symbol_, field_);
+    auto resolved = asOf ? AtomicProviderRegistry::tryResolveAsOf(symbol_, field_,
+                                                                  clock.eventTimeNs)
+                         : AtomicProviderRegistry::tryResolve(symbol_, field_);
     if (resolved.has_value()) {
       opt = resolved.value();
     }

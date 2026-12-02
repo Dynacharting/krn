@@ -495,6 +495,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/AsOfBuiltinTest.cpp
     tests/dispatch/AsOfSharedBuiltinTest.cpp
     tests/dispatch/AsOfComputerTest.cpp
+    tests/dispatch/AsOfProviderTest.cpp
     tests/dispatch/AsOfSampledWriteTest.cpp
     tests/dispatch/AsOfLookbackWithdrawTest.cpp
     tests/dispatch/AsOfClockAnchoredTest.cpp

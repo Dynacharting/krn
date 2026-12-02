@@ -62,8 +62,9 @@ namespace krn {
 // a later value (ENC-1871). That covers what the store versions by event
 // time: raw fields, builtin atomics and (ENC-1843) computer-written keys — a
 // computer that does not write by event time is refused while an as-of reader
-// exists. Provider keys (`ob.*`, live state) still read the latest, as for
-// `BucketTime`, until ENC-1844.
+// exists. Provider keys (`ob.*`) are asked as of the same time when the
+// provider registered an as-of resolve (ENC-1844), as for `BucketTime`; a
+// provider without one still answers from its live state.
 //
 // A LATE WRITE TO A READ KEY RE-TAKES THE OPEN BAR (ENC-1885). The pull
 // child's keys are watched in the store (`AsOfDemand::watcher`), so a timed
@@ -79,12 +80,13 @@ namespace krn {
 // fill, never later. Use `BucketTime` (keyed, with a declared lateness) where
 // revisions matter.
 //
-// Until ENC-1844, a provider key (`ob.*`) read BESIDE a watched key (a `Tee`
-// child) is the one way a re-take can read later than the bar: the re-take
-// runs on the late writer's thread, and with two ingress threads the clock
-// symbol's next tick may already have moved the provider's live state. The
-// same window `BucketTime` has had since ENC-1869; versioning providers by
-// event time (ENC-1844) closes both.
+// A provider key (`ob.*`) read BESIDE a watched key (a `Tee` child) is asked
+// as of the bar's last event on a re-take too (ENC-1844): the re-take runs on
+// the late writer's thread, and with two ingress threads the clock symbol's
+// next tick may already have moved the provider's live state. That closes
+// the window for both timers (`BucketTime` had it since ENC-1869) for a
+// provider with an as-of resolve; one without still reads its live state
+// there. Pinned by AsOfProviderTest's re-take cases.
 //
 // ONE TIMER PER BIND PATH. A child that is itself a timer, or a join that binds
 // one, would be re-bound on every value with only the latest bind kept, losing

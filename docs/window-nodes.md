@@ -317,8 +317,14 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   and while a lookback is live, a computer that does not is not instantiated
   for a newly seen event type, and `addComputer` refuses it: refused, never
   approximated.
-  Limits of these slices: providers are still read latest-arrival
-  (ENC-1844); pre-epoch event times are not covered. (A lookback lives as long as its declarer and a key's versions are
+  **Atomic providers** (ENC-1844): a pull child that falls back to a
+  provider asks it as of the same time, the bar's last event time, re-fires
+  included, when the provider registered an as-of resolve
+  (`AtomicProviderRegistry::AsOfProviderFn`, whose header says what a provider
+  owes for live = fill). A provider without one is read from its live state,
+  as before, so a re-fired bar reads it as it is now. A change to a provider's
+  state re-fires no bar by itself.
+  Limits of these slices: pre-epoch event times are not covered. (A lookback lives as long as its declarer and a key's versions are
   capped: ENC-1870.)
   `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
