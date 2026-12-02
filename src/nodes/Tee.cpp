@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "krn/nodes/Tee.hpp"
 
 #include <functional>
@@ -21,6 +22,29 @@ Tee::Tee(std::vector<std::shared_ptr<INode>> outputs, Outputs ownership)
 // bound on the clock's thread, where the store is coherent with the clock; a
 // push output's value travels with it, so its `onValue` is deferred with the
 // clock value. The deliveries run in output order, as `onValue` would.
+// ENC-1841: called once, at build, by a bucketing clock above this Tee.
+void Tee::declareAsOfLookback(std::int64_t lookbackNs) {
+  std::vector<std::shared_ptr<INode>> outs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    outs = outputs_;
+  }
+  for (auto& o : outs)
+    if (o && o->samplesAtClock()) o->declareAsOfLookback(lookbackNs);
+}
+
+std::int64_t Tee::asOfChangedUntil(std::int64_t sinceNs) {
+  std::vector<std::shared_ptr<INode>> outs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    outs = outputs_;
+  }
+  std::int64_t until = sinceNs;
+  for (auto& o : outs)
+    if (o && o->samplesAtClock()) until = std::max(until, o->asOfChangedUntil(sinceNs));
+  return until;
+}
+
 std::function<void()> Tee::bindAtClock(const StreamValue& clock) {
   if (stopping_.load(std::memory_order_acquire)) return {};
   std::vector<std::shared_ptr<INode>> outs;

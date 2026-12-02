@@ -1,6 +1,8 @@
 // include/krn/nodes/INode.hpp
 #pragma once
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 
 #include "krn/StreamValue.hpp"
@@ -130,6 +132,26 @@ public:
   // child on its bind path (the build fails loudly instead of emitting nothing).
   virtual bool bindAdvancesClock() const noexcept { return false; }
 
+  // ENC-1841 (chart-fill D-g): a bucketing clock (`BucketTime`) samples its
+  // pull child as of event times reaching `lookbackNs` behind the newest it
+  // has seen — a late value re-fires its own bucket within the declared
+  // lateness. A node that reads a store at the clock keeps that much history
+  // (`AtomicAccessor` declares it on the `AtomicStore`); a pure clock hop
+  // forwards it to the targets it binds. Called once, at build, by the clock's
+  // constructor. Default: nothing to keep.
+  virtual void declareAsOfLookback(std::int64_t lookbackNs) { (void)lookbackNs; }
+
+  // ENC-1841: after a late value at `sinceNs`, the end of the event-time range
+  // in which this node's as-of sample may have changed — a bar whose last
+  // event is in [sinceNs, end) must be re-sampled, one at or after `end` reads
+  // the same as before. A store reader answers from the store; a clock hop
+  // answers the max over the targets it binds. Default: unknown, so forever
+  // (re-sample every later bar). Asked only of a node that samples at the
+  // clock, on the clock's thread.
+  virtual std::int64_t asOfChangedUntil(std::int64_t sinceNs) {
+    (void)sinceNs;
+    return std::numeric_limits<std::int64_t>::max();
+  }
   // ENC-1764 (chart-fill SPEC D-p, decision A): THE WARM-UP-SATISFIED CONTRACT.
   // A node whose fill declaration sets `reportsWarmup` cannot have its warm-up
   // planned from a span or a count — it holds state of unbounded age (a last
