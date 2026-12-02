@@ -904,8 +904,10 @@ constexpr const char* kBarExpr =
   R"("pipeline":[{"type":"Expr","expr":{"op":"add","args":[)"
   R"({"op":"mul","args":[{"ref":"a"},10000]},{"ref":"b"}]}}])";
 
-std::string withBar(const std::string& head) {
-  return head + "," + kBarExpr + "}";
+// `request` is a whole request; the bar expression is added as its pipeline.
+std::string withBar(const std::string& request) {
+  const auto close = request.find_last_of('}');
+  return request.substr(0, close) + "," + kBarExpr + "}";
 }
 
 } // namespace
@@ -916,7 +918,7 @@ TEST(TimerBesideJoinInput, TheTicketShapeIsRefused) {
     "node":{"type":"Pack","fields":{
       "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
       "a":{"type":"BucketTime","ms":60000,"child":
-        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}})").c_str()));
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()));
 }
 
 TEST(TimerBesideJoinInput, TheOtherFieldOrderIsRefusedToo) {

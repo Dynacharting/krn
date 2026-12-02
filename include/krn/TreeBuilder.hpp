@@ -23,8 +23,6 @@ class Dispatcher;
 
 namespace tree {
 
-  struct HandOut;   // ENC-1854, below
-
   // Build-time scope for let-bindings (ENC-647). A `Let` node installs a scope
   // while building its body; each `Ref` resolves the binding name against the
   // scope chain and registers its downstream as a consumer. After the body is
@@ -45,53 +43,6 @@ namespace tree {
     // is built with them, since its value travels to those consumers.
     struct ConsumerReads { bool reads{false}; bool afterReads{false}; };
     std::map<std::string, std::vector<ConsumerReads>> consumerReads;
-    // ENC-1854: for each consumer above, in the same order, the `Deps::handOut`
-    // its `Ref` was built with. The binding's producer feeds them all.
-    std::map<std::string, std::vector<std::shared_ptr<HandOut>>> consumerHandOut;
-  };
-
-  // ENC-1854 / chart-fill SPEC D-f (no look-ahead) — WHEN a value reaches the
-  // downstream it was built into, relative to the clock that sampled it.
-  //
-  // A window node (`BucketTime`, `Interval`, `TumblingWindow`) samples bucket
-  // N as of N's last value and hands it on only when a LATER value — the next
-  // bucket's first — moves its clock. Everything else in the registry hands
-  // on at the clock that produced the value. So a value reaching a fan-in's
-  // input port is either LATE (a window is on its path: it belongs to an
-  // earlier time than the clock delivering it) or CURRENT (it belongs to the
-  // clock delivering it — a store read taken now, a Listener's value, the
-  // clock value itself).
-  //
-  // A join that pairs the two pairs bucket N with a value from after N: the
-  // current input was read at, or after, the clock that closed N. That is
-  // look-ahead whatever the inputs' order, so `buildForRequest` refuses such
-  // a join. The census of every registered type is in TreeBuilder.cpp.
-  //
-  // A window builder marks the `handOut` of the `Deps` it was built with; a
-  // fan-in gives each input a fresh one that feeds its own (a join over a
-  // late input hands on late); a `Let` gives each producer one that feeds its
-  // `Ref`s'. Every other builder copies `Deps`, so a new pass-through or push
-  // type needs no change. A new type that DELAYS its output past the clock
-  // that produced it must call `markLate` on `deps.handOut`.
-  struct HandOut {
-    bool late{false};
-    std::vector<std::shared_ptr<HandOut>> feeds;   // reached by this one's values
-    void markLate() {
-      if (late) return;
-      late = true;
-      for (auto& f : feeds) if (f) f->markLate();
-    }
-  };
-
-  // ENC-1854: the fan-ins of one build, checked once every `Let` producer is
-  // built (a producer is built after the body holding its `Ref`s, so an input
-  // that is only a `Ref` is not known to be late until then).
-  struct JoinCensus {
-    struct Join {
-      std::string type;
-      std::vector<std::pair<std::string, std::shared_ptr<HandOut>>> inputs;
-    };
-    std::vector<Join> joins;
   };
 
   // Dependencies needed to build a tree
@@ -170,13 +121,6 @@ namespace tree {
     // waiting after it. Callers leave both false.
     bool downstreamReads      { false };
     bool afterDownstreamReads { false };
-
-    // ENC-1854 — see `HandOut` and `JoinCensus` above. `handOut` describes
-    // the downstream this node is built into; `joins` collects the fan-ins
-    // for one check at the end of the build (`buildForRequest`, or the
-    // outermost `Let` when a caller builds without one). Both may be null.
-    std::shared_ptr<HandOut>    handOut;
-    std::shared_ptr<JoinCensus> joins;
   };
 
   // Result of buildForRequest – head plus the downstream chain.
