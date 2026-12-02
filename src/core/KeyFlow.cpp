@@ -195,6 +195,20 @@ KeyFlowState KeyFlowContext::flow(const rapidjson::Value& spec,
   return in;                       // neither buckets nor combines
 }
 
+void KeyFlowContext::refuseNonTimeKeys(const KeyFlowState& in, const std::string& type,
+                                       const std::string& path) {
+  for (const auto& k : in.mayKeys) {
+    if (k.eventTime) continue;
+    throw std::runtime_error(
+      "buildForRequest: " + type + " at " + path + " receives values keyed on '" +
+      k.name + "', which is not the event-time key. " + type + " keys its state by "
+      "the event-time bucket alone and its outputs carry no other key, so the "
+      "update frame could never carry '" + k.name + "' (ENC-1834, chart-fill SPEC "
+      "D-m). Refused rather than paired by the wrong key: bucket on '" + k.name +
+      "' after the " + type + ", not before it");
+  }
+}
+
 void KeyFlowContext::refuseMemberwise(const KeyFlowState& in, const std::string& type,
                                       const std::string& path) {
   if (in.memberwiseAt.empty()) return;
