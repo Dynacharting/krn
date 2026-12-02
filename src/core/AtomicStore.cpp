@@ -157,6 +157,7 @@ AtomicStore::Slot* AtomicStore::slotForWrite(FieldMap& fm, const std::string& st
 // A NEW slot's `value` is default-constructed and `versions` empty; both are
 // overwritten here, so neither is ever read before its first write.
 void AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
+  s.valueEventNs = eventTimeNs;
   if (s.lookbackNs < 0) {          // undeclared: the latest arrival, as always
     s.value = std::move(value);
     return;
@@ -279,10 +280,30 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
     // An existing value becomes the base, in force until a timed version
     // (its event time was never kept — the documented mid-stream limit).
     s.versions.clear();
-    s.versions.emplace_back(kUntimed, s.value);
-    s.pruned = false;
+    s.versions.emplace_back(s.valueEventNs != 0 ? s.valueEventNs : kUntimed, s.value);
+    // Whatever preceded it was never kept: a reader asking for an earlier
+    // time gets this oldest kept version, as after pruning.
+    s.pruned = s.valueEventNs != 0;
   }
   s.lookbackNs = declared;
+}
+
+std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
+                                           const std::string& field,
+                                           std::int64_t sinceNs) const {
+  constexpr std::int64_t kForever = std::numeric_limits<std::int64_t>::max();
+  std::shared_lock lock(_mutex);
+  auto skIt = _data.find(streamKey);
+  if (skIt == _data.end()) return kForever;
+  auto it = skIt->second.find(field);
+  if (it == skIt->second.end() || it->second.lookbackNs < 0) return kForever;
+  const auto& v = it->second.versions;
+  auto lo = std::lower_bound(v.begin(), v.end(), sinceNs,
+                             [](const auto& x, std::int64_t t) { return x.first < t; });
+  if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
+  auto hi = std::upper_bound(lo, v.end(), sinceNs,
+                             [](std::int64_t t, const auto& x) { return t < x.first; });
+  return hi == v.end() ? kForever : hi->first;
 }
 
 std::int64_t AtomicStore::lookbackNs(const std::string& streamKey,
