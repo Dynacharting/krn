@@ -21,6 +21,20 @@ Interval::Interval(std::chrono::milliseconds period, std::shared_ptr<INode> chil
     throw std::invalid_argument("Interval: its child is sampled at the clock but is "
       "itself an event-time timer (Interval/BucketTime, directly or through a "
       "join's input) — nest one timer only; bucket once");
+  // ENC-1883 (chart-fill D-f no look-ahead, D-g history = live): every sample
+  // is taken as of the open bar's last event time, so the pull child reads as
+  // of it (`AtomicStore::getAsOf`), not the latest arrival — a field that runs
+  // ahead of this clock (another symbol's) is never read ahead of the bar.
+  // The store keeps each read key's versions back to this clock's floor (the
+  // open bar's last event; there is no lateness, so nothing older is ever
+  // sampled again). A version it could not keep answers unknown, counted,
+  // never a later value (ENC-1871). No watcher: with no lateness there is no
+  // closed bar to re-send.
+  if (childSamplesAtClock_) {
+    auto floor = std::make_shared<AsOfFloor>();
+    sampler_.setFloor(floor);
+    child_->declareAsOfLookback(AsOfDemand{0, nullptr, std::move(floor)});
+  }
 }
 
 // The clock advances HERE, on whichever thread delivers the value: the clock's
