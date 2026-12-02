@@ -60,11 +60,31 @@ namespace krn {
 // since with no lateness nothing older is sampled again. A version the store
 // could not keep answers unknown (counted, `store.asof_unknown_reads`), never
 // a later value (ENC-1871). That covers what the store versions by event
-// time: raw fields and builtin atomics. Computer-written keys (untimed) and
-// provider keys (`ob.*`, live state) still read the latest, as for
-// `BucketTime`, until ENC-1843 / ENC-1844. There is no watcher: a timed write
-// at or before the open bar's last event that arrives AFTER that bar's last
-// sample is not re-sampled into it (it reads earlier than a fill, never later).
+// time: raw fields, builtin atomics and (ENC-1843) computer-written keys — a
+// computer that does not write by event time is refused while an as-of reader
+// exists. Provider keys (`ob.*`, live state) still read the latest, as for
+// `BucketTime`, until ENC-1844.
+//
+// A LATE WRITE TO A READ KEY RE-TAKES THE OPEN BAR (ENC-1885). The pull
+// child's keys are watched in the store (`AsOfDemand::watcher`), so a timed
+// write at or before the open bar's last event that arrives after that bar's
+// last sample — another symbol's key on a second feed connection, say — re-takes
+// the open bar's pending sample as of its last event, as a fill replaying in
+// event-time order would have read it. It moves no clock and fires nothing.
+// There is NO lateness and NO re-send of a closed bar (SPEC §2.7 B2 refuses
+// `latenessMs` here): an `Interval` pulse is unkeyed (M2, ENC-1857), so a
+// re-sent bar would have no key to replace under and would be counted twice
+// downstream. THE KNOWN LIMIT: a write that arrives after its bar has CLOSED
+// leaves that bar with the earlier value it was sent with — earlier than a
+// fill, never later. Use `BucketTime` (keyed, with a declared lateness) where
+// revisions matter.
+//
+// Until ENC-1844, a provider key (`ob.*`) read BESIDE a watched key (a `Tee`
+// child) is the one way a re-take can read later than the bar: the re-take
+// runs on the late writer's thread, and with two ingress threads the clock
+// symbol's next tick may already have moved the provider's live state. The
+// same window `BucketTime` has had since ENC-1869; versioning providers by
+// event time (ENC-1844) closes both.
 //
 // ONE TIMER PER BIND PATH. A child that is itself a timer, or a join that binds
 // one, would be re-bound on every value with only the latest bind kept, losing
@@ -87,7 +107,14 @@ public:
   // ENC-1854: a value only moves the clock; a bucket is handed on later.
   bool withholdsValue() const noexcept override { return true; }
 
+  ~Interval() override;
+
 private:
+  // ENC-1885: the store's handle on this clock (held weakly there); the
+  // destructor detaches it before the sampler goes.
+  void onSampledWrite(std::int64_t eventTimeNs);
+  std::shared_ptr<eventtime::SampledWriteWatcher> watcher_;
+
   const std::int64_t periodMs_;
   const std::shared_ptr<INode> child_;
   const bool childSamplesAtClock_;

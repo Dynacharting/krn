@@ -53,7 +53,7 @@ namespace krn::eventtime {
 // every later kept closed bucket fire again, oldest first, each sampled as of
 // its own last event, and the open bucket's pending sample is re-taken as of
 // its own (see `onLate`). Raw fields and builtin atomics so far (ENC-1841,
-// ENC-1842); computer and provider keys follow in ENC-1843, ENC-1844. A late write to a sampled key that
+// ENC-1842) and computer keys (ENC-1843); provider keys follow in ENC-1844. A late write to a sampled key that
 // never reaches the clock takes the same re-sample through the store's
 // watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
 // value.
@@ -61,7 +61,31 @@ namespace krn::eventtime {
 // dropped and counted — on either path: a clock value older than the cutoff,
 // or a sampled write whose own bucket is older than every kept bar (ENC-1872). Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
-// before ENC-1823.
+// before ENC-1823, and a late sampled write re-takes only the open bar's
+// pending sample (ENC-1885): no closed bar is kept or re-sent.
+
+// ENC-1869 / ENC-1885: a timer's handle in the store, which holds it weakly
+// and calls it on the writer's thread with its own lock released. The owner
+// detaches it in its destructor (and on a failed construction); `detach()`
+// takes the same lock as a call, so it waits out a call in flight and no call
+// starts after it. One copy for `BucketTime` and `Interval`.
+class SampledWriteWatcher final : public AsOfWatcher {
+public:
+  explicit SampledWriteWatcher(std::function<void(std::int64_t)> onWrite)
+    : onWrite_(std::move(onWrite)) {}
+  void onVersionWritten(std::int64_t eventTimeNs) override {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (onWrite_) onWrite_(eventTimeNs);
+  }
+  void detach() noexcept {
+    std::lock_guard<std::mutex> lk(mx_);
+    onWrite_ = nullptr;
+  }
+private:
+  std::mutex mx_;
+  std::function<void(std::int64_t)> onWrite_;
+};
+
 class BucketSampler {
 public:
   // `latenessMs < 0`: no lateness handling (a late value joins the open
@@ -186,6 +210,15 @@ public:
   // bar is gone), not the clock path's time cutoff: a write into a kept bar
   // older than the cutoff still corrects that bar, so it is no drop.
   //
+  // ENC-1885: with no lateness (`Interval`) no closed bar is kept, so only the
+  // open bar's pending sample is re-taken, as of its last event — the write's
+  // own bucket may be the open one or an older one, and either way a fill
+  // would have read it before sampling the open bar. Nothing is dropped or
+  // counted: a write after its bar has CLOSED is the known limit (that bar
+  // keeps the earlier value it was sent with, never a later one; an unkeyed
+  // bar cannot be re-sent, SPEC M2 / §2.7 B2 — use `BucketTime` where
+  // revisions matter).
+  //
   // Each path counts its own drop: a straggler that carries the clock's field
   // too, and reaches the node both ways past the bound, counts once per path.
   // A per-value dedupe would need the tick's identity on both paths; keyed on
@@ -193,11 +226,14 @@ public:
   // another (a strand hop, two ingress threads), so there is none.
   void onSampledWrite(const std::shared_ptr<INode>& child, std::int64_t eventTimeNs,
                       std::string& bindError, bool* droppedLate = nullptr) {
-    if (!child || eventTimeNs == 0 || periodMs_ <= 0 || !keepsLate_) return;
+    if (!child || eventTimeNs == 0 || periodMs_ <= 0) return;
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_ || !clock_.started || eventTimeNs > bucketEventNs_) return;
-    if (droppedLate && bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
+    if (keepsLate_ && droppedLate &&
+        bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
       *droppedLate = true;
+    // Without lateness `closedLastNs_` is empty: `resample` re-takes the open
+    // bar's pending sample only (ENC-1885).
     resample(child, eventTimeNs, /*ownIdx=*/std::nullopt, bindError);
   }
 
