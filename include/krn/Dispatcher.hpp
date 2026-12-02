@@ -300,6 +300,14 @@ public:
                        double value,
                        std::int64_t eventTimeNs);
 
+  // ENC-1839 (chart-fill D-p, M4): true when a value DERIVED by the event
+  // computers for `symbol` at `eventTimeNs` is warm — the stream had by then
+  // ingested every computer's declared warm-up (their summed count of records
+  // before it, and span of event time). Raw values are always warm; this is
+  // for what computers write (notifyListeners, the store keys an
+  // AtomicAccessor reads). False for a stream not yet seen.
+  bool derivedWarmAt(const std::string& symbol, std::int64_t eventTimeNs) const;
+
 private:
   // ENC-1486. THE ingress body — the whole of what used to be the tail of
   // `onTick`, with every JSON read replaced by a `FieldSource` call. Both
@@ -518,6 +526,21 @@ private:
   // `asOfWrites`, for the lookback gate's message. Same lock.
   std::vector<std::string> _directNotAsOf;
   mutable std::shared_mutex _computersMutex;
+
+  // ENC-1839: per stream, how many records were ingested, the first one's
+  // event time, and the event time from which computer-derived values are
+  // warm. `_warmNeed` is the computers' summed declared warm-up, read once.
+  struct WarmState {
+    std::uint64_t               records{0};
+    std::int64_t                firstNs{0};
+    std::optional<std::int64_t> warmSinceNs;
+  };
+  mutable std::mutex                          _warmMx;
+  std::unordered_map<std::string, WarmState>  _warm;
+  std::optional<engine::HistoryDepth>         _warmNeed;
+  engine::HistoryDepth computerWarmup() const;
+  // Records one ingested record; returns whether values derived from it are warm.
+  bool noteIngested(const std::string& symbol, std::int64_t eventTimeNs);
   // ENC-1843: the store's lookback gate holds this weakly, so a gate that
   // outlives this Dispatcher (the store usually does) does nothing, and the
   // destructor never has to touch a store that may already be gone. The gate

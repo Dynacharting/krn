@@ -101,7 +101,8 @@ std::function<void()> BucketTime::bindAtClock(const StreamValue& clock) {
   // into onTick.
   std::string err;
   bool dropped = false;
-  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, clock.warm, err,
+  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs,
+                                 clock.warm, err,
                                  &dropped);
   // ENC-1823: older than the declared lateness — it can no longer be placed
   // in its own bucket, and it must never be counted in the open one.
