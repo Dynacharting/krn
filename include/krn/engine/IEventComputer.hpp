@@ -79,10 +79,12 @@ struct ComputeContext {
   void setVersions(const std::string& streamKey, const std::string& field,
                    const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions) const;
 
-  // How far back from its newest version a reader keeps `(streamKey, field)`
-  // (the widest live lookback), or -1 when no reader declared one (then only
-  // the latest value is read, and a computer need keep no versions for it).
-  std::int64_t lookbackNs(const std::string& streamKey, const std::string& field) const;
+  // How far back the store keeps `(streamKey, field)`'s versions (ENC-1871:
+  // back to the reading clock's floor). Not `declared()` when no reader
+  // declared one: then only the latest value is read, and a computer need
+  // keep no versions for it. `cutoffNs(newest)` is the oldest time a reader
+  // may still ask about (INT64_MIN: keep everything).
+  AsOfRetention retention(const std::string& streamKey, const std::string& field) const;
 };
 
 // Computers materialize derived values (TA, aggregates, etc.) from an inbound

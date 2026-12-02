@@ -5,11 +5,8 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
-<<<<<<< HEAD
 #include <functional>
-=======
 #include <limits>
->>>>>>> origin/master
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -203,25 +200,17 @@ public:
                                  std::int64_t eventTimeNs,
                                  bool* keyExists = nullptr) const;
 
-<<<<<<< HEAD
-  /// Keep versions of `(streamKey, field)` back `lookbackNs` (>= 0) from its
-  /// newest. The widest live declaration wins. May precede the key's first
-  /// write. A key that already holds a value keeps it as its base version.
-  /// Every call is one reference; pair it with `withdrawLookback`.
-  /// Throws what a lookback gate throws (below), having declared nothing.
-=======
   /// Keep versions of `(streamKey, field)` back to `floor` (ENC-1871: the
   /// reading clock's oldest re-sendable time) or, with no floor, back
   /// `lookbackNs` (>= 0) from its newest. The oldest cutoff of the live
   /// declarations wins. May precede the key's first write. A key that already
   /// holds a value keeps it as its base version. Every call is one reference;
   /// pair it with `withdrawLookback` (same arguments).
->>>>>>> origin/master
+  /// Throws what a lookback gate throws (below), having declared nothing.
   void declareLookback(const std::string& streamKey, const std::string& field,
                        std::int64_t lookbackNs,
                        std::shared_ptr<const AsOfFloor> floor = nullptr);
 
-<<<<<<< HEAD
   // ENC-1843: LOOKBACK GATES. A declared lookback means a clock re-reads bars
   // as of their event time; that is exact only if every writer of the store
   // writes by event time. The raw fields and builtins are (ENC-1841/1842); an
@@ -240,16 +229,10 @@ public:
   /// ENC-1843: true while any lookback declaration is live (on any key).
   bool hasLookbacks() const;
 
-  /// ENC-1870: drop ONE earlier `declareLookback(streamKey, field, lookbackNs)`.
-  /// The key keeps the widest declaration still live (pruned to it now); with
-  /// none left it collapses to the single latest-arrival slot. Withdrawing a
-  /// declaration that was never made is a no-op.
-=======
   /// ENC-1870: drop ONE earlier `declareLookback(streamKey, field, lookbackNs,
   /// floor)`. The key keeps the declarations still live (pruned to them now);
   /// with none left it collapses to the single latest-arrival slot.
   /// Withdrawing a declaration that was never made is a no-op.
->>>>>>> origin/master
   void withdrawLookback(const std::string& streamKey, const std::string& field,
                         std::int64_t lookbackNs,
                         const std::shared_ptr<const AsOfFloor>& floor = nullptr);
@@ -326,9 +309,8 @@ public:
     return _lookbackGen.load(std::memory_order_acquire);
   }
 
-  /// The declared lookback (-1 when none; a computer sizes its own history by
-  /// it, ENC-1843) and, a diagnostic for tests, how many versions a key holds
-  /// (1 for an undeclared key that has a value).
+  /// Diagnostics for tests: the declared lookback (-1 when none) and how many
+  /// versions a key holds (1 for an undeclared key that has a value).
   std::int64_t lookbackNs(const std::string& streamKey, const std::string& field) const;
   std::size_t versionCount(const std::string& streamKey, const std::string& field) const;
 
