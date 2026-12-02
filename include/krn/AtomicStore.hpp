@@ -71,7 +71,9 @@ public:
   // A clock driven by a stream that lags the key's own writer by more than the
   // lookback reads the oldest kept version, which may be newer than it asked
   // for (never nothing). (2) A key that already held a value when it was
-  // declared keeps that value as an untimed base, in force at every time.
+  // declared keeps that value as its base version at the value's own event
+  // time (every write records it); an untimed value is in force at every
+  // time. Older history than that value was never kept.
 
   /// Timed write: `value` in force from `eventTimeNs`. Event time 0 means
   /// untimed (see `set`). Same cap semantics as `set`.
@@ -99,6 +101,15 @@ public:
   /// base version.
   void declareLookback(const std::string& streamKey, const std::string& field,
                        std::int64_t lookbackNs);
+
+  /// The end of the as-of range a timed write at `sinceNs` changed: the time
+  /// of the key's next version after it, or INT64_MAX when none. `sinceNs`
+  /// itself when the key holds no version at exactly `sinceNs` (nothing at
+  /// that time changed it). INT64_MAX for an undeclared or missing key
+  /// (unknown, so conservative). A bucketing clock re-fires only the bars
+  /// whose last event falls in [sinceNs, end).
+  std::int64_t asOfChangedUntil(const std::string& streamKey, const std::string& field,
+                                std::int64_t sinceNs) const;
 
   /// Diagnostics for tests: the declared lookback (-1 when none) and how many
   /// versions a key holds (1 for an undeclared key that has a value).
@@ -200,6 +211,9 @@ private:
     ArgType      value;
     std::int64_t lookbackNs{-1};
     bool         pruned{false};
+    // The event time of `value` (0: untimed), kept for every key so that a
+    // later declaration turns the value it finds into a timed base version.
+    std::int64_t valueEventNs{0};
     std::deque<std::pair<std::int64_t, ArgType>> versions;
   };
   using FieldMap = std::unordered_map<std::string, Slot>;

@@ -34,6 +34,11 @@ public:
     store_->declareLookback(symbol_, field_, lookbackNs);
     asOf_.store(true, std::memory_order_release);
   }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
+    if (!store_ || !asOf_.load(std::memory_order_acquire))
+      return std::numeric_limits<std::int64_t>::max();
+    return store_->asOfChangedUntil(symbol_, field_, sinceNs);
+  }
   // ENC-1764: warmed up once its key has a value — the store's last value of
   // a field may be arbitrarily old, so no span or count can plan it.
   std::optional<bool> warmupSatisfied() const noexcept override;

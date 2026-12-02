@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "krn/nodes/GroupSplit.hpp"
 #include "krn/util/Logger.hpp"
 
@@ -89,6 +90,21 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
     child = it->second;
   }
   return child;
+}
+
+// ENC-1841: the max over the children built so far (a key with no child has
+// nothing to re-sample).
+std::int64_t GroupSplit::asOfChangedUntil(std::int64_t sinceNs) {
+  std::vector<std::shared_ptr<INode>> kids;
+  {
+    std::shared_lock lk(mx_);
+    kids.reserve(children_.size());
+    for (auto& [_, c] : children_) kids.push_back(c);
+  }
+  std::int64_t until = sinceNs;
+  for (auto& c : kids)
+    if (c && c->samplesAtClock()) until = std::max(until, c->asOfChangedUntil(sinceNs));
+  return until;
 }
 
 void GroupSplit::shutdown() noexcept {

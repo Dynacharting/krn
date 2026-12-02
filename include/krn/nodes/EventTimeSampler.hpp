@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <exception>
@@ -165,35 +166,51 @@ private:
 
     // ENC-1841 (chart-fill D-g, Nick's option B): a pull child samples each
     // bar AS OF the bar's last event time. A value at `eventTimeNs` changes
-    // that answer for EVERY bar whose last event is at or after it — its own
-    // bucket (even when an even later event sampled it), every later kept
-    // closed bucket, and the open one — exactly as a fill replaying in
-    // event-time order would have seen it before sampling them. So each of
-    // those closed buckets fires again, oldest first, sampled now as of its
-    // own last event; the open bucket's pending sample is re-taken as of its
-    // own. A bar whose fields the value did not touch re-fires unchanged,
-    // which the consumer's per-key merge absorbs (D-g: identical overlap is
-    // harmless). The work is bounded by the closed buckets kept, i.e. by the
-    // lateness span.
-    std::vector<std::function<void()>> steps;
+    // that answer for bars whose last event is at or after it — up to the
+    // child's next version of what it reads (`INode::asOfChangedUntil`; a
+    // child that cannot tell says "forever") — exactly as a fill replaying
+    // in event-time order would have seen it before sampling them. So each
+    // kept closed bucket whose last event is in that range fires again,
+    // oldest first, sampled now as of its own last event (its own bucket also
+    // when this value is its newest event, as under ENC-1823); the open
+    // bucket's pending sample is re-taken as of its own last event. A bar
+    // that re-fires unchanged is absorbed by the consumer's per-key merge (D-g:
+    // identical overlap is harmless). The work is bounded by the closed
+    // buckets kept, i.e. by the lateness span. Each bind is isolated: one
+    // that throws is reported and the rest still run.
+    std::int64_t until = std::numeric_limits<std::int64_t>::max();
     try {
-      for (auto it = closedLastNs_.find(idx); it != closedLastNs_.end(); ++it) {
-        if (it->second == 0 || it->second < eventTimeNs) continue;
-        StreamValue pulse{"", 0.0,
-                          stampBucket_ ? bucketStartMs(it->first, periodMs_) : 0,
-                          it->second};
-        if (auto d = child->bindAtClock(pulse)) steps.push_back(std::move(d));
-      }
-      if (clock_.started && bucketEventNs_ != 0) {
-        StreamValue open{"", 0.0,
-                         stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
-                         bucketEventNs_};
-        pending_ = child->bindAtClock(open);
-      }
+      until = child->asOfChangedUntil(eventTimeNs);
     } catch (const std::exception& ex) {
       bindError = ex.what();
     } catch (...) {
       bindError = "unknown exception";
+    }
+    std::vector<std::function<void()>> steps;
+    auto bindOne = [&](const StreamValue& pulse) -> std::function<void()> {
+      try {
+        return child->bindAtClock(pulse);
+      } catch (const std::exception& ex) {
+        bindError = ex.what();
+      } catch (...) {
+        bindError = "unknown exception";
+      }
+      return {};
+    };
+    for (auto it = closedLastNs_.find(idx); it != closedLastNs_.end(); ++it) {
+      const std::int64_t lastNs = it->second;
+      if (lastNs == 0 || lastNs < eventTimeNs) continue;
+      const bool changed = lastNs < until || (it->first == idx && newestOfItsBucket);
+      if (!changed) continue;
+      StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(it->first, periodMs_) : 0,
+                        lastNs};
+      if (auto d = bindOne(pulse)) steps.push_back(std::move(d));
+    }
+    if (clock_.started && bucketEventNs_ != 0) {
+      StreamValue open{"", 0.0,
+                       stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
+                       bucketEventNs_};
+      pending_ = bindOne(open);
     }
     if (steps.empty()) return {};
     if (steps.size() == 1) return std::move(steps.front());

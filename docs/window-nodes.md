@@ -243,14 +243,20 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   nothing fires. The bound is `latenessMs` on the node, exactly as for
   `TumblingWindow` (default one period; older is dropped and counted in
   `window.late_dropped`). **Every sample reads each field as of the bucket's
-  own last event time** (ENC-1841, Nick's ruling 2026-12-01): `BucketTime`
-  declares its lateness as a lookback on its pull child, and the `AtomicStore`
-  keeps that key's raw-field versions by event time for that long. So a
-  straggler's field never reaches the **open** bucket unless it is that field's
-  newest by event time (as in the fill), and a re-fired bucket never reads a
-  field written after it. Slice 1 covers raw fields; builtin atomics,
-  `IEventComputer` writes and providers are still read latest-arrival
-  (ENC-1842, ENC-1843, ENC-1844). `Interval` stamps no
+  own last event time** (ENC-1841, Nick's ruling 2026-12-01: live equals the
+  fill). `BucketTime` declares its lateness as a lookback on its pull child,
+  and the `AtomicStore` keeps that key's raw-field versions by event time for
+  that long. A straggler changes the as-of answer of every bar whose last event
+  lies between it and the key's next version, so for a pull child **each of
+  those kept bars re-fires**, oldest first (its own bucket also when it is that
+  bucket's newest event), and the open bucket's pending sample is re-taken. A
+  push child keeps ENC-1823's rule. Limits of this first slice: builtin
+  atomics, `IEventComputer` writes and providers are still read latest-arrival
+  (ENC-1842, ENC-1843, ENC-1844); a straggler that carries the sampled field
+  but not the clock's field reaches no clock, so it re-fires nothing; a
+  lookback is never withdrawn and its versions are bounded only by tick rate
+  × lateness (ENC-1869, ENC-1870); pre-epoch event times are not covered.
+  `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.
 

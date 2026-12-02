@@ -68,7 +68,9 @@ struct Merged {
 };
 
 // Per bucket key, the view with the higher watermark.
-std::map<std::int64_t, Merged> run(const char* json, const std::vector<Tick>& ticks) {
+std::map<std::int64_t, Merged> run(const char* json, const std::vector<Tick>& ticks,
+                                   std::size_t buildAfter = 0,
+                                   std::size_t* sends = nullptr) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
   tree::Deps deps;
@@ -76,7 +78,8 @@ std::map<std::int64_t, Merged> run(const char* json, const std::vector<Tick>& ti
   deps.dispatcher = &disp;
   std::map<std::int64_t, Merged> merged;
   auto responder = std::make_shared<nodes::Responder>(
-      [&merged](const server::RequestKey&, const StreamValue& sv) {
+      [&merged, sends](const server::RequestKey&, const StreamValue& sv) {
+        if (sends) ++*sends;
         const double* d = std::get_if<double>(&sv.value);
         auto it = merged.find(sv.bucketStartMs);
         if (it == merged.end() || sv.watermarkNs > it->second.watermarkNs)
@@ -86,8 +89,11 @@ std::map<std::int64_t, Merged> run(const char* json, const std::vector<Tick>& ti
   rapidjson::Document d;
   d.Parse(json);
   EXPECT_FALSE(d.HasParseError()) << json;
-  auto chain = tree::buildForRequest(d, deps, responder);
-  for (const auto& t : ticks) {
+  tree::BuiltChain chain;
+  for (std::size_t i = 0; i <= ticks.size(); ++i) {
+    if (i == buildAfter) chain = tree::buildForRequest(d, deps, responder);
+    if (i == ticks.size()) break;
+    const Tick& t = ticks[i];
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     payload->AddMember("px", t.px, payload->GetAllocator());
@@ -381,4 +387,47 @@ TEST(AsOfEventTime, TheLookbackReachesReadersThroughATeeAndAGroupSplit) {
       << "the key's child got the lookback when it was built";
   overTee.shutdown();
   overSplit.shutdown();
+}
+
+// Review 2, finding 1: a tree built mid-stream. The value the store already
+// holds keeps its own event time as the base version, so an older straggler
+// arriving after the subscription does not outrank it.
+TEST(AsOfEventTime, ASubscriptionMidStreamKeepsTheExistingValuesEventTime) {
+  const std::vector<Tick> live = {
+    {30'000, 11, 2.0},                         // before the tree is built
+    {60'000, 20, std::nullopt},
+    {10'000, 5, 99.0},                         // straggler, inside the lateness
+    {65'000, 21, std::nullopt},
+    {120'000, 30, std::nullopt}};
+  const auto l = run(kVolBars, live, /*buildAfter=*/1);
+  const auto f = run(kVolBars, inEventTimeOrder(live));
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 2.0);
+  ASSERT_TRUE(l.count(kT0Ms + kMinMs));
+  EXPECT_EQ(l.at(kT0Ms + kMinMs).value, 2.0) << "the straggler's 99 outranked 2";
+}
+
+// Review 2, finding 3: a straggler re-fires only the bars whose as-of answer
+// it can change. A day of minutes, vol written every minute, one straggler
+// carrying vol into minute 0: only minute 0 changes, so (lateness one day)
+// live sends minute 0 once more and nothing else — not 1439 re-fires.
+TEST(AsOfEventTime, AStragglerReFiresOnlyTheBarsItChanges) {
+  constexpr const char* kDay = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"latenessMs":86400000,
+            "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"vol"}}
+  })";
+  std::vector<Tick> inOrder;
+  for (int m = 0; m < 1440; ++m)
+    inOrder.push_back({m * kMinMs + 40'000, 100.0 + m, double(m)});
+  std::vector<Tick> live = inOrder;
+  live.push_back({50'000, 1.0, 77.0});          // minute 0's newest vol, a day late
+  live.push_back({1440 * kMinMs + 1'000, 1.0, std::nullopt});
+  inOrder.push_back(live[live.size() - 2]);
+  inOrder.push_back(live.back());
+  std::size_t liveSends = 0, fillSends = 0;
+  const auto l = run(kDay, live, 0, &liveSends);
+  const auto f = run(kDay, inEventTimeOrder(inOrder), 0, &fillSends);
+  EXPECT_EQ(f.at(kT0Ms).value, 77.0);
+  expectLiveEqualsFill(l, f);
+  EXPECT_EQ(liveSends, fillSends + 1) << "only minute 0 is sent again";
 }
