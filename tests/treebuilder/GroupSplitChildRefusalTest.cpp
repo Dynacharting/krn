@@ -215,7 +215,7 @@ std::vector<Case> census() {
     {"E_BucketTime_no_ms",   R"({"type":"BucketTime","child":)" + kAA + "}",
      "positive 'ms' required"},
     {"E_Interval_ms_too_large",
-     R"({"type":"Interval","ms":3600001,"child":)" + kAA + "}", "exceeds maximum"},
+     R"({"type":"Interval","ms":4000000000001,"child":)" + kAA + "}", "exceeds maximum"},
     {"E_Expr_malformed",     R"({"type":"Expr","expr":{"op":"nope"}})", ""},
     {"E_Chain_empty",        R"({"type":"Chain","stages":[]})", "must not be empty"},
     {"E_AtomicAccessor_no_field", R"({"type":"AtomicAccessor"})", "missing 'field'"},
