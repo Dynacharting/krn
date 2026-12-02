@@ -2074,6 +2074,23 @@ private:
 // a placeholder in for a blank one (below) so a child that reads its key from
 // the split is not refused for having none. The sandbox (its own store, a
 // pool-less Dispatcher, no strand) is not an input any builder refuses on.
+//
+// ENC-1867 (chart-fill SPEC §2.7, D-o): ONE CHILD BUILDS IN THE PROBE AND
+// NEVER PER KEY — a pull read under store-write elision. The eliding
+// Dispatcher seals the store's read set on its first tick, and a per-key child
+// is built when its key's first value arrives, which is after that tick: its
+// `AtomicAccessor` asks to declare a read on a sealed set and throws, every
+// key, while the probe declares on its own sandbox store, which nothing seals.
+// So a child that declared ANY pull read in the probe refuses the split when
+// the request's Dispatcher elides (or the store is already sealed). The test is
+// the probe store's read set, not a list of node types: whatever declares a
+// read — `AtomicAccessor`, a plugin node — declares it there. A split nested
+// in the child is caught by its own probe, because the sandbox Dispatcher
+// carries the request's elision setting (it never ticks, so the setting
+// changes nothing else). Refused even when every key the data will bring was
+// already declared: which keys arrive is the data's, not the build's, and a
+// tree that builds or not by what the feed sends first is not one build
+// (D-o: refuse, never approximate).
 krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpec,
                                             const std::string&          defaultStreamKey,
                                             const krn::tree::Deps&      deps,
