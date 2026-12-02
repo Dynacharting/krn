@@ -57,7 +57,33 @@ public:
   // code paths that want a computer without going through
   // EventComputerRegistry. Connectors should prefer the registry path so the
   // dispatcher's per-type cache picks them up automatically.
-  void addComputer(std::unique_ptr<engine::IEventComputer> computer);
+  //
+  // ENC-1843: `asOfWrites` is this computer's `FillDeclaration::asOfWrites`
+  // (it writes only through `ComputeContext::setAt` / `setVersions`). A
+  // computer added without it makes this Dispatcher refuse every as-of
+  // lookback (see `refuseNotAsOfComputers`); added while a lookback is
+  // live, it is refused itself (throws std::logic_error).
+  void addComputer(std::unique_ptr<engine::IEventComputer> computer,
+                   bool asOfWrites = false);
+
+  // ENC-1843 (chart-fill SPEC M6, D-g history = live). A clock that re-reads
+  // bars as of their event time (`BucketTime` over a pull child) declares a
+  // lookback on each key it reads. That is exact only while every computer
+  // that can write the store writes by event time. So this Dispatcher installs
+  // this as its store's lookback gate (`AtomicStore::addLookbackGate`): it
+  // throws, refusing the declaration and with it the tree's build, while any
+  // computer it can run — every factory in `EventComputerRegistry` (a computer
+  // may write any field of any stream, as the fill walk also assumes) and
+  // every `addComputer` one — does not declare `asOfWrites`. Undeclared counts
+  // as not. The message names each culprit. Refused, never approximated.
+  // The other direction is refused too: while a lookback is live, a computer
+  // that does not declare it is not instantiated for a newly seen event type
+  // (a factory registered after the build; logged at Error) and is refused
+  // by `addComputer`. A `GroupSplit` under the clock builds its per-key
+  // children later, so there the refusal is per key at run time (logged; the
+  // key binds nothing), not at build.
+  void refuseNotAsOfComputers(const std::string& streamKey,
+                              const std::string& field) const;
 
   void registerListener(const std::string& symbol,
                         const std::string& field,
@@ -373,9 +399,10 @@ private:
   // the newest entry's time, so it appends (its builtins are written untimed).
   //
   // It keeps the last `taHistoryMax` entries, and, when a clock reader
-  // declared a lookback on one of the builtin keys this field writes
-  // (`lookbackNs >= 0`), also every entry the versions inside that lookback
-  // need: those at or after `newest - lookbackNs` plus `taHistoryMax` before
+  // declared a lookback on one of the builtin keys this field writes, also
+  // every entry the versions inside its retention need (ENC-1871: back to the
+  // reading clock's floor, `AsOfRetention::cutoffNs`, bounded by the store's
+  // version cap plus one window): those at or after the cutoff plus `taHistoryMax` before
   // them. No time keeps more than `taHistoryMax` entries (an older one at the
   // same time is in no window again), so an untimed stream or one repeating
   // a time stays at `taHistoryMax`. Bounded like ENC-1841's raw versions:
@@ -398,7 +425,8 @@ private:
   struct FieldHistory {
     std::deque<HistEntry> entries;
     std::uint64_t lookbackGen{~std::uint64_t{0}};   // store generation seen
-    std::int64_t  lookbackNs{-1};                  // widest of its keys'
+    // ENC-1871: what its keys keep, merged; floors are read live per tick.
+    AsOfRetention retention;
   };
 
   // A tick's view of one field's history, for the builtins. `entries` is a
@@ -439,8 +467,9 @@ private:
                             std::optional<double> current,
                             std::vector<std::shared_ptr<AsOfWatcher>>* deferred);
 
-  // The widest lookback declared on a builtin key `field` writes.
-  std::int64_t builtinLookbackNs(const std::string& symbol,
+  // The retention declared on the builtin keys `field` writes, merged
+  // (ENC-1871: the oldest cutoff of them all).
+  AsOfRetention builtinRetention(const std::string& symbol,
                                  const std::string& field) const;
 
   // Per-field history buffers per (symbol, field)
@@ -485,7 +514,17 @@ private:
   // onTick() iterating (ENC-791/M8). Reads dominate, so a shared_mutex; onTick
   // snapshots the raw pointers under a shared lock and computes outside it.
   std::vector<std::unique_ptr<engine::IEventComputer>> _computers;
+  // ENC-1843: the event types of `_computers` entries added without
+  // `asOfWrites`, for the lookback gate's message. Same lock.
+  std::vector<std::string> _directNotAsOf;
   mutable std::shared_mutex _computersMutex;
+  // ENC-1843: the store's lookback gate holds this weakly, so a gate that
+  // outlives this Dispatcher (the store usually does) does nothing, and the
+  // destructor never has to touch a store that may already be gone. The gate
+  // is never removed: a dead one stays in the store, inert. Like every other
+  // use of a Dispatcher, a build must not overlap its destruction.
+  struct GateSelf { const Dispatcher* d; };
+  std::shared_ptr<GateSelf> _gateSelf;
 
   // Per-type cache of computers built from EventComputerRegistry. Populated
   // lazily on first event of a given type — every `onTick` for an unseen

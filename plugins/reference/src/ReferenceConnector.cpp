@@ -1,6 +1,8 @@
 #include "krn/reference/ReferenceConnector.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -34,9 +36,13 @@ void ReferenceConnector::registerWith(engine::EngineRegistries& reg) {
   }
   // Validate the logical clock before anything is registered (ENC-1803).
   (void)LogicalClock::make(_opts.originNs, _opts.tickMs, "ReferenceConnector");
-  reg.computers->registerFactory(std::string(ReferenceComputer::kEventType), [] {
-    return std::make_unique<ReferenceComputer>();
-  });
+  // ENC-1843: declared, so a host running it can re-read bars as of event
+  // time. Its sums run from the stream's first event, so a replay needs all
+  // of the stream before the region (the count saturates: "all of it").
+  reg.computers->registerFactory(std::string(ReferenceComputer::kEventType),
+    "reference.sums", [] { return std::make_unique<ReferenceComputer>(); },
+    engine::FillDeclaration::replayableWith(engine::HistoryDepth{
+        0, std::numeric_limits<std::uint64_t>::max()}).writingAsOf());
   AtomicProviderRegistry::markPipelineOnly(std::string(kPipelineOnlyNamespace));
   registerProtocols(reg);
   _timer = std::make_unique<boost::asio::steady_timer>(*reg.io);

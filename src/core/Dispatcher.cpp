@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,13 +40,63 @@ private:
 };
 } // namespace
 
-void Dispatcher::addComputer(std::unique_ptr<engine::IEventComputer> c) {
+void Dispatcher::addComputer(std::unique_ptr<engine::IEventComputer> c,
+                             bool asOfWrites) {
   if (!c) return;
+  std::string type(c->eventType());
+  // ENC-1843: the gate's other half for a computer added after a clock
+  // declared its as-of lookback (the gate never saw it). A setup-time call:
+  // it is not ordered against a concurrent build's declaration.
+  if (!asOfWrites && _store && _store->hasLookbacks())
+    throw std::logic_error(
+        "Dispatcher::addComputer: a computer for event type '" + type +
+        "' that does not write by event time (asOfWrites) is refused while a "
+        "clock here re-reads bars as of event time (chart-fill SPEC M6, ENC-1843)");
   // Guard the append: onTick() may be iterating _computers from an ingress
   // thread. Without the lock this is a data race plus a potential
   // iterator-invalidating realloc (ENC-791/M8).
   std::unique_lock<std::shared_mutex> lock(_computersMutex);
+  if (!asOfWrites) _directNotAsOf.reserve(_directNotAsOf.size() + 1);
   _computers.push_back(std::move(c));
+  if (!asOfWrites) _directNotAsOf.push_back(std::move(type));
+}
+
+void Dispatcher::refuseNotAsOfComputers(const std::string& streamKey,
+                                        const std::string& field) const {
+  std::vector<std::string> culprits;
+  for (const auto& c : engine::EventComputerRegistry::fillDeclarations()) {
+    const std::string who =
+        (c.name.empty() ? "event computer #" + std::to_string(c.index) + " (unnamed)"
+                        : "event computer '" + c.name + "'") +
+        " for event type '" + c.eventType + "'";
+    if (!c.fill) {
+      culprits.push_back(who + " (undeclared)");
+      continue;
+    }
+    try {
+      if (!c.fill(_cfg).asOfWrites) culprits.push_back(who);
+    } catch (const std::exception& ex) {
+      culprits.push_back(who + " (its declaration threw: " + ex.what() + ")");
+    } catch (...) {
+      culprits.push_back(who + " (its declaration threw)");
+    }
+  }
+  {
+    std::shared_lock<std::shared_mutex> lock(_computersMutex);
+    for (const auto& type : _directNotAsOf)
+      culprits.push_back("an addComputer() computer for event type '" + type + "'");
+  }
+  if (culprits.empty()) return;
+  std::string list;
+  for (const auto& c : culprits) list += (list.empty() ? "" : "; ") + c;
+  throw std::runtime_error(
+      "as-of read of '" + field + "' on '" + streamKey + "' refused: a clock here "
+      "re-reads bars as of their event time, and " + list +
+      (culprits.size() == 1 ? " does" : " do") +
+      " not declare that it writes the store by event time "
+      "(FillDeclaration::asOfWrites), so a bar re-read after a late tick could "
+      "differ from the fill; refused, never approximated (chart-fill SPEC M6, "
+      "ENC-1843)");
 }
 
 Dispatcher::Dispatcher(rt::ThreadPool* threadPool,
@@ -57,7 +108,16 @@ Dispatcher::Dispatcher(rt::ThreadPool* threadPool,
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
   , _maxFieldsPerSymbol(static_cast<std::size_t>(std::max(1, cfg.maxFieldsPerSymbol)))
-{}
+  , _gateSelf(std::make_shared<GateSelf>(GateSelf{this}))
+{
+  // ENC-1843: see `refuseNotAsOfComputers`.
+  if (_store) {
+    std::weak_ptr<GateSelf> weak = _gateSelf;
+    _store->addLookbackGate(this, [weak](const std::string& sk, const std::string& f) {
+      if (auto self = weak.lock()) self->d->refuseNotAsOfComputers(sk, f);
+    });
+  }
+}
 
 // ENC-1634 — COPY-ON-WRITE. See `_listeners` in the header. A writer never
 // mutates a published map: it copies the symbol's current one, edits the copy
@@ -308,7 +368,11 @@ void Dispatcher::ingest(const std::string& symbol,
     }
   }
 
-  engine::ComputeContext ctx{ _store, this, _threadPool, eventTimeNs };
+  // ENC-1843: a computer's timed writes (`ctx.setAt` / `setVersions`) add
+  // their watchers to this tick's deferred set, told once below with the raw
+  // fields' and builtins'.
+  engine::ComputeContext ctx{ _store, this, _threadPool, eventTimeNs,
+                              &deferredWatchers };
   // ENC-1760: dates every synchronous `notifyListeners` a computer makes from
   // here to the end of the computer loops. Scoped to exactly those loops —
   // the fan-out below stamps its own values explicitly.
@@ -324,7 +388,25 @@ void Dispatcher::ingest(const std::string& symbol,
     std::lock_guard<std::mutex> lk(_computerCacheMx);
     auto it = _computersByType.find(eventType);
     if (it == _computersByType.end()) {
-      auto fresh = engine::EventComputerRegistry::createAll(eventType, _cfg);
+      // ENC-1843: the other half of the lookback gate. A factory registered
+      // after a clock declared its as-of lookback was never seen by the gate,
+      // so one that does not write by event time is refused HERE: it is not
+      // instantiated (its keys stay unwritten) rather than leaking untimed
+      // values into bars that are re-read as of event time.
+      const bool asOfLive = _store && _store->hasLookbacks();
+      std::vector<std::unique_ptr<engine::IEventComputer>> fresh;
+      for (auto& c : engine::EventComputerRegistry::createAllDeclared(eventType, _cfg)) {
+        if (asOfLive && !c.asOfWrites) {
+          util::logger().log(util::LogLevel::Error,
+            "Dispatcher: event computer refused — it does not declare "
+            "FillDeclaration::asOfWrites and a clock here re-reads bars as of "
+            "event time; it will not run on this Dispatcher (chart-fill SPEC M6, "
+            "ENC-1843)",
+            {{"eventType", eventType}});
+          continue;
+        }
+        fresh.push_back(std::move(c.computer));
+      }
       it = _computersByType.emplace(eventType, std::move(fresh)).first;
     }
     typedComputers.reserve(it->second.size());
@@ -429,7 +511,7 @@ void Dispatcher::ingest(const std::string& symbol,
       }
       auto& fh = symFields[field];
       if (fh.lookbackGen != gen) {
-        fh.lookbackNs  = builtinLookbackNs(symbol, field);
+        fh.retention   = builtinRetention(symbol, field);
         fh.lookbackGen = gen;
       }
       auto& e = fh.entries;
@@ -463,14 +545,21 @@ void Dispatcher::ingest(const std::string& symbol,
         }
       }
 
-      // Trim: the last `_maxHistory` entries, and with a lookback the
-      // `_maxHistory` entries before the first one inside it.
-      std::int64_t cutoff = 0;
-      const bool keepSpan = fh.lookbackNs >= 0 &&
-          !__builtin_sub_overflow(e.back().first, fh.lookbackNs, &cutoff);
-      const bool keepAll  = fh.lookbackNs >= 0 && !keepSpan;   // overflow: keep
-      while (e.size() > _maxHistory && !keepAll) {
-        if (keepSpan) {
+      // Trim: the last `_maxHistory` entries, and with a declared key the
+      // `_maxHistory` entries before the first one inside its retention —
+      // ENC-1871: measured from the READING CLOCK's floor (`AsOfRetention`),
+      // not from this field's newest entry, which may run ahead of it.
+      // `keepAll` (a clock that has seen no data yet) is still bounded: past
+      // the store's version cap plus one window, the oldest goes, as the
+      // store's own cap drops (and counts) the versions it would have fed.
+      const bool declared = fh.retention.declared();
+      const std::int64_t cutoff = declared ? fh.retention.cutoffNs(e.back().first) : 0;
+      const bool keepAll  = declared && cutoff == std::numeric_limits<std::int64_t>::min();
+      const bool keepSpan = declared && !keepAll;
+      const std::size_t hardCap = !declared ? 0
+          : (_store ? _store->maxAsOfVersions() : kMaxAsOfVersions) + _maxHistory;
+      while (e.size() > _maxHistory && (!keepAll || e.size() > hardCap)) {
+        if (keepSpan && e.size() <= hardCap) {
           const auto firstIn = std::lower_bound(
               e.begin(), e.end(), cutoff,
               [](const auto& v, std::int64_t x) { return v.first < x; });
@@ -621,14 +710,14 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
 
 // ENC-1842. The widest lookback a clock reader declared on a store key this
 // field's builtins write: `<fn>` (flat) or `<field>.<fn>` (namespaced).
-std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
-                                           const std::string& field) const {
-  if (!_store) return -1;
+AsOfRetention Dispatcher::builtinRetention(const std::string& symbol,
+                                          const std::string& field) const {
+  if (!_store) return {};
   const bool nsByField = _cfg.atomicKeyNamespaceByField;
   const std::string prefix = field + ".";
   auto& fmap = FunctionMap::instance();
-  std::int64_t widest = -1;
-  for (const auto& [key, lb] : _store->declaredLookbacks(symbol)) {
+  AsOfRetention widest;
+  for (const auto& [key, kept] : _store->declaredLookbacks(symbol)) {
     std::string fn;
     if (nsByField) {
       if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0)
@@ -642,7 +731,7 @@ std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
       isBuiltin = static_cast<bool>(fmap.getFunction(fn));
     } catch (const std::exception&) {   // not a builtin: a raw or computer key
     }
-    if (isBuiltin) widest = std::max(widest, lb);
+    if (isBuiltin) widest.merge(kept);
   }
   return widest;
 }
@@ -665,9 +754,9 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
   const auto& e = view.entries;
   const std::int64_t newest = e.back().first;
   constexpr std::size_t kNone = static_cast<std::size_t>(-1);
-  const std::int64_t lb =
-      view.fromIdx == kNone ? -1 : _store->lookbackNs(symbol, storedKey);
-  if (lb < 0) {
+  const AsOfRetention kept =
+      view.fromIdx == kNone ? AsOfRetention{} : _store->retention(symbol, storedKey);
+  if (!kept.declared()) {
     // A current value that threw writes nothing, as before.
     if (current)
       _store->setDerivedAt(symbol, storedKey, {{newest, value(current)}},
@@ -677,8 +766,10 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
   // Start at the change, or at the base the store keeps below its cutoff if
   // that is later (anything older is pruned on write).
   std::size_t start = view.fromIdx;
-  std::int64_t cutoff = 0;
-  if (!__builtin_sub_overflow(newest, lb, &cutoff)) {
+  // ENC-1871: the cutoff the store prunes this key to (its reading clock's
+  // floor); INT64_MIN keeps everything.
+  const std::int64_t cutoff = kept.cutoffNs(newest);
+  if (cutoff != std::numeric_limits<std::int64_t>::min()) {
     auto firstIn = std::lower_bound(
         e.begin(), e.end(), cutoff,
         [](const auto& v, std::int64_t x) { return v.first < x; });

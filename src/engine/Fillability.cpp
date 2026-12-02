@@ -290,6 +290,18 @@ struct Walk {
                (d.reason.empty() ? std::string() : ": " + d.reason));
         continue;
       }
+      // ENC-1843 (chart-fill SPEC M6, D-g history = live): the fill replays
+      // in event-time order, so a computer that writes by arrival is exact in
+      // the fill and not in live, where a late tick would leave its bar
+      // different from the fill's. Refused, never approximated.
+      if (!d.asOfWrites) {
+        refuse(culprit, "",
+               "it does not declare that it writes the store by event time "
+               "(FillDeclaration::asOfWrites: ComputeContext::setAt / "
+               "setVersions), so a live bar that took a late tick would differ "
+               "from the fill (chart-fill SPEC M6, ENC-1843)");
+        continue;
+      }
       if (!addL1Sources(d, culprit, "")) continue;
       planned += d.depth;
     }

@@ -53,7 +53,7 @@ namespace krn::eventtime {
 // every later kept closed bucket fire again, oldest first, each sampled as of
 // its own last event, and the open bucket's pending sample is re-taken as of
 // its own (see `onLate`). Raw fields and builtin atomics so far (ENC-1841,
-// ENC-1842); computer and provider keys follow in ENC-1843, ENC-1844. A late write to a sampled key that
+// ENC-1842) and computer keys (ENC-1843); provider keys follow in ENC-1844. A late write to a sampled key that
 // never reaches the clock takes the same re-sample through the store's
 // watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
 // value.
@@ -61,7 +61,31 @@ namespace krn::eventtime {
 // dropped and counted — on either path: a clock value older than the cutoff,
 // or a sampled write whose own bucket is older than every kept bar (ENC-1872). Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
-// before ENC-1823.
+// before ENC-1823, and a late sampled write re-takes only the open bar's
+// pending sample (ENC-1885): no closed bar is kept or re-sent.
+
+// ENC-1869 / ENC-1885: a timer's handle in the store, which holds it weakly
+// and calls it on the writer's thread with its own lock released. The owner
+// detaches it in its destructor (and on a failed construction); `detach()`
+// takes the same lock as a call, so it waits out a call in flight and no call
+// starts after it. One copy for `BucketTime` and `Interval`.
+class SampledWriteWatcher final : public AsOfWatcher {
+public:
+  explicit SampledWriteWatcher(std::function<void(std::int64_t)> onWrite)
+    : onWrite_(std::move(onWrite)) {}
+  void onVersionWritten(std::int64_t eventTimeNs) override {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (onWrite_) onWrite_(eventTimeNs);
+  }
+  void detach() noexcept {
+    std::lock_guard<std::mutex> lk(mx_);
+    onWrite_ = nullptr;
+  }
+private:
+  std::mutex mx_;
+  std::function<void(std::int64_t)> onWrite_;
+};
+
 class BucketSampler {
 public:
   // `latenessMs < 0`: no lateness handling (a late value joins the open
@@ -107,8 +131,33 @@ public:
       // Forget every closed bucket that can no longer receive a value.
       const std::int64_t oldest = late_.oldestKept(periodMs_);
       closedLastNs_.erase(closedLastNs_.begin(), closedLastNs_.lower_bound(oldest));
+      // ENC-1871: and tell the store how far back this clock can still ask.
+      // Every sample from here on is as of an accepted straggler's time (at
+      // or after the cutoff), the open bar's last event (likewise), or a kept
+      // closed bar's last event — at or after the cutoff too, except the
+      // oldest kept bar's, which may lie before it in the cutoff's own
+      // bucket (a later bar's start is past the cutoff). That last event only
+      // grows, and a kept empty bar's first value is an accepted one, so the
+      // floor is monotone. Published after the erase, so it never passes a
+      // time this clock may still sample.
+      if (floor_) {
+        std::int64_t floorNs = late_.cutoffNs();
+        for (const auto& [idx, lastNs] : closedLastNs_) {
+          (void)idx;
+          if (lastNs == 0) continue;   // a kept bar with no data yet
+          floorNs = std::min(floorNs, lastNs);
+          break;                       // later bars' last events are later
+        }
+        floor_->advanceTo(floorNs);
+      }
     }
     bucketEventNs_ = std::max(bucketEventNs_, eventTimeNs);
+    // ENC-1883: with no lateness (`Interval`) every sample from here on is as
+    // of the open bar's last event or a later bar's: a value older than the
+    // clock joins the open bar without moving its last event, and a new bar's
+    // last event is past the old one's. So that last event is the floor, and
+    // it only grows. Published before the bind, which reads as of it exactly.
+    if (floor_ && !keepsLate_) floor_->advanceTo(bucketEventNs_);
     StreamValue pulse{"", 0.0,
                       stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
                       bucketEventNs_};
@@ -161,6 +210,15 @@ public:
   // bar is gone), not the clock path's time cutoff: a write into a kept bar
   // older than the cutoff still corrects that bar, so it is no drop.
   //
+  // ENC-1885: with no lateness (`Interval`) no closed bar is kept, so only the
+  // open bar's pending sample is re-taken, as of its last event — the write's
+  // own bucket may be the open one or an older one, and either way a fill
+  // would have read it before sampling the open bar. Nothing is dropped or
+  // counted: a write after its bar has CLOSED is the known limit (that bar
+  // keeps the earlier value it was sent with, never a later one; an unkeyed
+  // bar cannot be re-sent, SPEC M2 / §2.7 B2 — use `BucketTime` where
+  // revisions matter).
+  //
   // Each path counts its own drop: a straggler that carries the clock's field
   // too, and reaches the node both ways past the bound, counts once per path.
   // A per-value dedupe would need the tick's identity on both paths; keyed on
@@ -168,12 +226,25 @@ public:
   // another (a strand hop, two ingress threads), so there is none.
   void onSampledWrite(const std::shared_ptr<INode>& child, std::int64_t eventTimeNs,
                       std::string& bindError, bool* droppedLate = nullptr) {
-    if (!child || eventTimeNs == 0 || periodMs_ <= 0 || !keepsLate_) return;
+    if (!child || eventTimeNs == 0 || periodMs_ <= 0) return;
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_ || !clock_.started || eventTimeNs > bucketEventNs_) return;
-    if (droppedLate && bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
+    if (keepsLate_ && droppedLate &&
+        bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
       *droppedLate = true;
+    // Without lateness `closedLastNs_` is empty: `resample` re-takes the open
+    // bar's pending sample only (ENC-1885).
     resample(child, eventTimeNs, /*ownIdx=*/std::nullopt, bindError);
+  }
+
+  // ENC-1871: the floor this sampler publishes to the store (see `AsOfFloor`):
+  // the start of the oldest bucket it may still re-send. Set once, before the
+  // first clock value. With a lateness bound it is that cutoff (lowered to the
+  // oldest kept bar's last event); without one (`Interval`, ENC-1883) it is
+  // the open bar's last event.
+  void setFloor(std::shared_ptr<AsOfFloor> floor) noexcept {
+    std::lock_guard<std::mutex> lk(mx_);
+    floor_ = std::move(floor);
   }
 
   // How many re-sampled bars wait for the clock's next value (tests).
@@ -318,6 +389,7 @@ private:
   // ENC-1869: closed bars re-sampled and not yet delivered, by bucket index.
   // Delivered with the next clock value; bounded by the kept closed buckets.
   std::map<std::int64_t, std::function<void()>> refires_;
+  std::shared_ptr<AsOfFloor> floor_;   // ENC-1871; null: publishes none
   std::function<void()> pending_;   // the open bucket's latest sample
   std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
   bool stopped_{false};
