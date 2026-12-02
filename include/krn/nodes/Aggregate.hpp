@@ -69,10 +69,12 @@ namespace krn {
 //     straggler merges to what a fill computes. A bucket that one input never
 //     emits completes no tuple (gaps are data problems first). Per join key
 //     the newest MAX_KEYS keys are kept; a value for an older key is dropped
-//     and counted in `aggregate.late_dropped`. Values with no bucket key keep
-//     the barrier above. A join mixing keyed and unkeyed inputs is refused at
-//     build (TreeBuilder's Aggregate key flow), since an unkeyed value has no
-//     bucket to pair with.
+//     and counted in `aggregate.late_dropped`. This holds while every input's
+//     latest value is keyed. A join with an input whose values carry no
+//     bucket key (a raw source beside a window) keeps the barrier above,
+//     unchanged: an unkeyed value has no bucket to pair with, and such a
+//     join's output is reported with no keys (ENC-1763), so it is unfillable
+//     and there is no fill for it to match.
 //
 // WHAT THIS DELIBERATELY DOES NOT CHANGE (SPEC section 5 Q5, still open). A
 // completed tuple is still forwarded MEMBER BY MEMBER — one `onValue` per
@@ -168,6 +170,9 @@ private:
     // the newest key evicted (a value at or before it is too late).
     std::map<std::int64_t, Tuple> byKey;
     std::optional<std::int64_t>   horizon;
+    // Per input: its latest value carried no bucket key. While any does,
+    // the join is the barrier above.
+    std::vector<bool>             unkeyedPort;
   };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;

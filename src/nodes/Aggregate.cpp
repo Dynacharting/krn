@@ -108,13 +108,21 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         return;
       }
       it->second.slots.resize(arity_);
+      it->second.unkeyedPort.resize(arity_, false);
     }
 
     auto& sb = it->second;
     const std::int64_t bucket = sv.bucketStartMs;
-    if (bucket != 0) {
-      // ENC-1847 — keyed: the tuple for THIS bucket key, kept once complete
-      // so a re-sent bucket updates and re-emits its own tuple.
+    sb.unkeyedPort[portIndex] = (bucket == 0);
+    bool anyUnkeyed = false;
+    for (bool u : sb.unkeyedPort) anyUnkeyed = anyUnkeyed || u;
+    if (!anyUnkeyed) {
+      // ENC-1847 — every input keyed: the tuple for THIS bucket key, kept
+      // once complete so a re-sent bucket updates and re-emits its own tuple.
+      // The barrier's slots still follow every value, so a join that turns
+      // out to have an unkeyed input (below) starts from where it would have.
+      if (!sb.slots[portIndex].has_value()) ++sb.filled;
+      sb.slots[portIndex] = sv.value;
       late = sb.horizon && bucket <= *sb.horizon;
       if (!late) {
         auto& t = sb.byKey[bucket];
@@ -134,6 +142,9 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         }
       }
     } else {
+      // An input whose latest value carries no bucket key: the barrier,
+      // exactly as before ENC-1847. Such a join's output is not reliably
+      // keyed (it reports no keys), so there is no fill for it to match.
       if (!sb.slots[portIndex].has_value()) ++sb.filled;
       sb.slots[portIndex] = sv.value;        // last-value-wins within the tuple
 
