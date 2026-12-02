@@ -272,3 +272,65 @@ TEST(ReviewProbe, FuzzLiveEqualsFill) {
   printf("live==fill: %d runs, %d mismatching\n", runs, bad);
   EXPECT_EQ(bad, 0) << firstBad;
 }
+
+#include <thread>
+#include <mutex>
+// P6: two ingress threads (BTC clock, ETH key running ahead), concurrent.
+TEST(ReviewProbe, ConcurrentIngressNoLookAhead) {
+  int totalLA = 0; std::string firstLA; std::size_t emits = 0; std::uint64_t unk = 0;
+  for (int iter = 0; iter < 40; ++iter) {
+    AtomicStore store;
+    if (iter % 2) store.setMaxAsOfVersions(50);
+    Dispatcher disp(nullptr, &store);
+    tree::Deps deps; deps.store = &store; deps.dispatcher = &disp;
+    std::mutex m; Res r;
+    auto resp = std::make_shared<nodes::Responder>(
+        [&](const server::RequestKey&, const StreamValue& sv) {
+          std::lock_guard<std::mutex> lk(m);
+          const double* d = std::get_if<double>(&sv.value);
+          r.emits.push_back({sv.bucketStartMs, sv.eventTimeNs, d ? *d : -1.0});
+        }, server::RequestKey{1});
+    const std::string field = (iter % 4 < 2) ? "vol" : "max";
+    std::vector<tree::BuiltChain> chains;
+    std::vector<std::string> js = {bucketJson("BucketTime", "ETH", field, 30'000)};
+    js.push_back(R"({"key":2,"streamKey":"ETH","field":"vol"})");
+    auto sink = std::make_shared<nodes::Responder>(
+        [](const server::RequestKey&, const StreamValue&) {}, server::RequestKey{2});
+    for (std::size_t i = 0; i < js.size(); ++i) {
+      rapidjson::Document d; d.Parse(js[i].c_str());
+      chains.push_back(tree::buildForRequest(d, deps, i == 0 ? resp : sink));
+    }
+    auto send = [&](const std::string& sym, const std::string& f, std::int64_t ms, double v) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      rapidjson::Value k(f.c_str(), payload->GetAllocator());
+      payload->AddMember(k, rapidjson::Value(v), payload->GetAllocator());
+      Event ev; ev.symbol = sym; ev.payload = payload; ev.eventTimeNs = (kT0Ms + ms) * kMsNs;
+      disp.onTick(ev);
+    };
+    std::thread te([&] {
+      std::mt19937_64 rng(iter * 7 + 1);
+      for (std::int64_t ms = 1; ms < 900'000; ms += 2 * (50 + rng() % 400)) {
+        std::int64_t t = ms;
+        if (rng() % 6 == 0) t = std::max<std::int64_t>(1, ms - static_cast<std::int64_t>(rng() % 200'000)) | 1;
+        send("ETH", "vol", t, double(t));
+      }
+    });
+    std::thread tb([&] {
+      std::mt19937_64 rng(iter * 13 + 3);
+      for (std::int64_t ms = 0; ms < 600'000; ms += 2 * (100 + rng() % 2000)) {
+        std::int64_t t = ms;
+        if (rng() % 4 == 0) t = std::max<std::int64_t>(0, ms - static_cast<std::int64_t>(rng() % 40'000)) & ~1LL;
+        send("BTC", "px", t, 1.0);
+      }
+      send("BTC", "px", 2'000'000, 1.0);
+    });
+    te.join(); tb.join();
+    for (auto& c : chains) { for (auto& n : c.keepAlive) if (n) n->shutdown(); if (c.head) c.head->shutdown(); }
+    std::string f; int la = countLookAhead(r, kT0Ms, &f);
+    if (la && firstLA.empty()) firstLA = "iter " + std::to_string(iter) + ": " + f;
+    totalLA += la; emits += r.emits.size(); unk += store.asOfUnknownReads();
+  }
+  printf("concurrent: emits=%zu lookahead=%d unknown=%llu\n", emits, totalLA, (unsigned long long)unk);
+  EXPECT_EQ(totalLA, 0) << firstLA;
+}
