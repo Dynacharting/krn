@@ -131,11 +131,26 @@ public:
   // (false when undeclared, or when the declaration throws for `cfg`).
   // ENC-1839: and its declared warm-up depth; an undeclared or throwing
   // declaration needs "all of it" (the maximum), so its values never warm.
+  // ENC-1904: and, when it declares its outputs per field
+  // (`FillDeclaration::outputsDeclared`), each listed field's own depth (the
+  // larger, for a field listed twice). Null when it does not: `depth` then
+  // judges every value, as it judges a field missing from the map.
+  using OutputNeeds = std::unordered_map<std::string, HistoryDepth>;
   struct Created {
-    std::unique_ptr<IEventComputer> computer;
-    bool                            asOfWrites { false };
-    HistoryDepth                    depth {};
+    std::unique_ptr<IEventComputer>    computer;
+    bool                               asOfWrites { false };
+    HistoryDepth                       depth {};
+    std::shared_ptr<const OutputNeeds> outputs {};
   };
+  static std::shared_ptr<const OutputNeeds> outputNeedsOf(const FillDeclaration& d) {
+    if (!d.outputsDeclared) return nullptr;
+    auto m = std::make_shared<OutputNeeds>();
+    for (const auto& o : d.outputDepths) {
+      auto [it, fresh] = m->emplace(o.field, o.depth);
+      if (!fresh) it->second = HistoryDepth::larger(it->second, o.depth);
+    }
+    return m;
+  }
   static std::vector<Created>
   createAllDeclared(std::string_view eventType, const util::Config& cfg) {
     std::vector<Entry> entries;
@@ -153,16 +168,21 @@ public:
       bool asOf = false;
       HistoryDepth depth{std::numeric_limits<std::int64_t>::max(),
                          std::numeric_limits<std::uint64_t>::max()};
+      std::shared_ptr<const OutputNeeds> outputs;
       if (e.fill) {
         try {
           const FillDeclaration d = e.fill(cfg);
-          asOf  = d.asOfWrites;
-          depth = d.depth;
+          asOf    = d.asOfWrites;
+          depth   = d.depth;
+          outputs = outputNeedsOf(d);
         } catch (...) {
           asOf = false;
+          depth = HistoryDepth{std::numeric_limits<std::int64_t>::max(),
+                               std::numeric_limits<std::uint64_t>::max()};
+          outputs.reset();
         }
       }
-      out.push_back(Created{std::move(c), asOf, depth});
+      out.push_back(Created{std::move(c), asOf, depth, std::move(outputs)});
     }
     return out;
   }

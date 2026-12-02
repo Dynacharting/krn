@@ -572,6 +572,8 @@ private:
   struct TypedComputer {
     std::unique_ptr<engine::IEventComputer> computer;
     engine::HistoryDepth                    need;
+    // ENC-1904: per output field, when the computer declares its outputs.
+    std::shared_ptr<const engine::EventComputerRegistry::OutputNeeds> outputs;
   };
   std::unordered_map<std::string, std::vector<TypedComputer>>
                                           _computersByType;

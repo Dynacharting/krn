@@ -27,6 +27,12 @@ struct IngestTime {
   const Dispatcher* owner  { nullptr };
   std::int64_t      timeNs { 0 };
   bool              warm   { false };   // ENC-1839: the computers' warm-up is met
+  // ENC-1904: the running computer's per-field warm-up (null: `warm` judges
+  // every field), and the record count it is judged against.
+  const engine::EventComputerRegistry::OutputNeeds* outputs { nullptr };
+  bool              counted   { false };
+  std::uint64_t     records   { 0 };
+  std::int64_t      firstNs   { 0 };
 };
 thread_local IngestTime tlIngest{};
 
@@ -52,6 +58,21 @@ bool needMet(const engine::HistoryDepth& need, const std::optional<Count>& befor
   if (need.spanNs <= 0) return true;
   return eventTimeNs != 0 && before->firstNs != 0 &&
          eventTimeNs - before->firstNs >= need.spanNs;
+}
+
+// ENC-1904: the warm bit of a value the running computer produces under
+// FIELD, inside this thread's ingest. A computer that declares its outputs per
+// field is judged by that field's own warm-up; a field it did not list, and a
+// computer that lists none, by its single per-computer depth (`warm`).
+bool ingestWarmFor(const std::string& field) {
+  const auto* m = tlIngest.outputs;
+  if (!m) return tlIngest.warm;
+  auto it = m->find(field);
+  if (it == m->end()) return tlIngest.warm;
+  struct Before { std::uint64_t records; std::int64_t firstNs; };
+  std::optional<Before> before;
+  if (tlIngest.counted) before = Before{tlIngest.records, tlIngest.firstNs};
+  return needMet(it->second, before, tlIngest.timeNs);
 }
 } // namespace
 
@@ -400,6 +421,9 @@ void Dispatcher::ingest(const std::string& symbol,
   // an event of their type arrives.
   std::vector<engine::IEventComputer*> typedComputers;
   std::vector<engine::HistoryDepth> needs;   // ENC-1839, parallel
+  // ENC-1904, parallel. Owned by the cached TypedComputer, which lives as long
+  // as the computer pointer beside it.
+  std::vector<const engine::EventComputerRegistry::OutputNeeds*> outputNeeds;
   {
     std::lock_guard<std::mutex> lk(_computerCacheMx);
     auto it = _computersByType.find(eventType);
@@ -421,7 +445,7 @@ void Dispatcher::ingest(const std::string& symbol,
             {{"eventType", eventType}});
           continue;
         }
-        fresh.push_back(TypedComputer{std::move(c.computer), c.depth});
+        fresh.push_back(TypedComputer{std::move(c.computer), c.depth, std::move(c.outputs)});
       }
       it = _computersByType.emplace(eventType, std::move(fresh)).first;
     }
@@ -429,6 +453,7 @@ void Dispatcher::ingest(const std::string& symbol,
     for (auto& c : it->second) {
       typedComputers.push_back(c.computer.get());
       needs.push_back(c.need);
+      outputNeeds.push_back(c.outputs.get());
     }
   }
   // ENC-1839: counted only where a computer will read it, so a stream with
