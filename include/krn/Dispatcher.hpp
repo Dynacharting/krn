@@ -398,6 +398,13 @@ private:
                                const std::unordered_set<std::string>* readKeys,
                                std::int64_t eventTimeNs);
 
+  // One builtin's timed store write for a tick (see the call site).
+  void writeBuiltinVersions(const std::string& symbol,
+                            const std::string& storedKey,
+                            const Func& fn,
+                            const HistoryView& view,
+                            double current);
+
   // The widest lookback declared on a builtin key `field` writes.
   std::int64_t builtinLookbackNs(const std::string& symbol,
                                  const std::string& field) const;

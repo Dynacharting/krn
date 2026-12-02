@@ -259,7 +259,6 @@ TEST(AsOfBuiltin, InOrderTicksPushWhatTheyAlwaysPushed) {
 // The store side: a derived write replaces the versions at its times (no
 // duplicate version per recompute) and reports that everything after a
 // changed time changed.
-#if 0
 TEST(AsOfBuiltin, ADerivedWriteReplacesItsVersionsAndChangesEverythingAfter) {
   AtomicStore store;
   store.declareLookback("BTC", "mean", 1'000 * kMsNs);
@@ -276,4 +275,3 @@ TEST(AsOfBuiltin, ADerivedWriteReplacesItsVersionsAndChangesEverythingAfter) {
   EXPECT_EQ(store.asOfChangedUntil("BTC", "mean", 160 * kMsNs), 160 * kMsNs)
       << "nothing was written at 160ms";
 }
-#endif

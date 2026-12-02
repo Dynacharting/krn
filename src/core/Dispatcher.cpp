@@ -581,6 +581,61 @@ std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
   return widest;
 }
 
+// ENC-1842. `current` is `fn` over `view.window`, the value as of the newest
+// entry. In order, or for an undeclared key, that is the one version written.
+// For a straggler on a declared key: every distinct time from the change on
+// that the store would keep, each over its own window.
+void Dispatcher::writeBuiltinVersions(const std::string& symbol,
+                                      const std::string& storedKey,
+                                      const Func& fn,
+                                      const HistoryView& view,
+                                      double current) {
+  const auto& e = view.entries;
+  const std::int64_t newest = e.back().first;
+  constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+  const std::int64_t lb =
+      view.fromIdx == kNone ? -1 : _store->lookbackNs(symbol, storedKey);
+  if (lb < 0) {
+    _store->setDerivedAt(symbol, storedKey, {{newest, ArgType{current}}});
+    return;
+  }
+  // Start at the change, or at the base the store keeps below its cutoff if
+  // that is later (anything older is pruned on write).
+  std::size_t start = view.fromIdx;
+  std::int64_t cutoff = 0;
+  if (!__builtin_sub_overflow(newest, lb, &cutoff)) {
+    auto firstIn = std::lower_bound(
+        e.begin(), e.end(), cutoff,
+        [](const auto& v, std::int64_t x) { return v.first < x; });
+    if (firstIn != e.begin()) {
+      const std::int64_t baseT = std::prev(firstIn)->first;
+      const auto baseFirst = std::lower_bound(
+          e.begin(), e.end(), baseT,
+          [](const auto& v, std::int64_t x) { return v.first < x; });
+      start = std::max(start, static_cast<std::size_t>(baseFirst - e.begin()));
+    }
+  }
+  std::vector<std::pair<std::int64_t, ArgType>> versions;
+  std::vector<double> window;
+  for (std::size_t g = start; g < e.size(); ++g) {
+    // `g` ends its time's group when the next entry is later (or none).
+    if (g + 1 < e.size() && e[g + 1].first == e[g].first) continue;
+    if (g + 1 == e.size()) {
+      versions.emplace_back(e[g].first, ArgType{current});
+      break;
+    }
+    const std::size_t lo = g + 1 > _maxHistory ? g + 1 - _maxHistory : 0;
+    window.clear();
+    for (std::size_t i = lo; i <= g; ++i) window.push_back(e[i].second);
+    try {
+      versions.emplace_back(e[g].first, ArgType{fn(window)});
+    } catch (const std::exception&) {
+      // As for the current value: a builtin that cannot answer writes nothing.
+    }
+  }
+  _store->setDerivedAt(symbol, storedKey, versions);
+}
+
 void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
                                          const std::string& field,
                                          const HistoryView& view,
