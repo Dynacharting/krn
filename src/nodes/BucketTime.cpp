@@ -48,7 +48,7 @@ void BucketTime::onSampledWrite(std::int64_t eventTimeNs) {
   sampler_.onSampledWrite(child_, eventTimeNs, err, &dropped);
   // ENC-1872: a write whose own bar is no longer kept — the same drop, the
   // same counter, as a clock value past the bound.
-  if (dropped) countLateDrop("");
+  // if (dropped) countLateDrop("");
   if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
       "BucketTime: child exception re-sampling for a late write", {{"err", err}});
