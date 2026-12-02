@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -57,6 +59,10 @@ public:
   bool bindAdvancesClock() const noexcept override {
     return samplesAtClock() && childClock_.bindAdvancesClock;
   }
+  // ENC-1841: children are built per key, later; remember it for them.
+  void declareAsOfLookback(std::int64_t lookbackNs) override {
+    if (samplesAtClock()) lookbackNs_.store(lookbackNs, std::memory_order_release);
+  }
   // A materialize-only child is never handed the value, so it cannot read
   // behind it.
   bool readsBehindClock() const noexcept override {
@@ -81,6 +87,7 @@ private:
   std::unordered_map<std::string, std::shared_ptr<INode>> children_;
   // ENC-1833: set by shutdown(); guarded by mx_. Once set, no child is built.
   bool stopping_{false};
+  std::atomic<std::int64_t> lookbackNs_{-1};   // ENC-1841
 };
 
 } // namespace krn

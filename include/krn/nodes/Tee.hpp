@@ -60,6 +60,8 @@ public:
   // True when a bound output is itself a timer (or binds one): an enclosing
   // timer must refuse it (ENC-1761).
   bool bindAdvancesClock() const noexcept override { return anyBoundOutputAdvancesClock_; }
+  // ENC-1841: the clock's lookback reaches every output it binds.
+  void declareAsOfLookback(std::int64_t lookbackNs) override;
   // ENC-1850: every output is handed the value, so any output's answer.
   bool readsBehindClock() const noexcept override { return anyOutputReadsBehindClock_; }
   // ENC-1854: every output is handed the value, so only when all withhold it.

@@ -81,6 +81,10 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
         children_.erase(it);
         return {};
       }
+      // ENC-1841: a clock above this split declared an as-of lookback before
+      // any key's child existed; each child gets it as it is built.
+      const std::int64_t lb = lookbackNs_.load(std::memory_order_acquire);
+      if (lb >= 0 && it->second->samplesAtClock()) it->second->declareAsOfLookback(lb);
     }
     child = it->second;
   }
