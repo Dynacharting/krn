@@ -18,11 +18,13 @@
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/Pack.hpp"
 #include "krn/nodes/Responder.hpp"
+#include "krn/nodes/TumblingWindow.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -357,24 +359,134 @@ TEST(JoinReSentBucket, PackOnUpdateReEmitsALaterKeyAtItsOwnEventTime) {
   }
 }
 
-// The same finding end to end, in fill order with no straggler at all: p's
-// minute-4 value is the as-of value of minutes 4..8, and a 5-minute rollup of
-// it must put minute 4 in [0,5) and minutes 5..8 in [5,10).
-TEST(JoinReSentBucket, ARollupAfterAPackOnUpdateLandsEachKeyInItsOwnBucket) {
-  constexpr const char* kJson =
-    R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[
-        {"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}},
-        {"type":"Field","name":"p"},
-        {"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},
-        {"type":"VectorReducer","fn":"sum"}]}})";
-  const std::vector<Tick> fill = {
-    {4 * 60'000 + 1'000, 100, 1}, {5 * 60'000 + 1'000, std::nullopt, 2},
-    {6 * 60'000 + 1'000, std::nullopt, 3}, {7 * 60'000 + 1'000, std::nullopt, 4},
-    {8 * 60'000 + 1'000, std::nullopt, 5}, {11 * 60'000 + 1'000, std::nullopt, 6},
-    {11 * 60'000 + 2'000, 1, std::nullopt}, {16 * 60'000 + 1'000, 1, 7}};
-  const auto f = run(kJson, fill);
-  EXPECT_EQ(f.merged().at(kT0Ms), "100");
-  EXPECT_EQ(f.merged().at(kT0Ms + 5 * kMinMs), "400");
+// ENC-1855 (reverses the end-to-end rollup ENC-1847 built on purpose): a
+// window below a JOIN of windows is refused at build. The join's inputs keep
+// separate event-time clocks, so one input carries the rollup's clock ahead of
+// the other's re-sends by a gap nothing declares. Reproduced before the
+// refusal, with every lateness 180 s (so ENC-1853's own rule held):
+//   Chain[Pack{p: px->TW(1m), q: qty->TW(1m)}, Field p, TW(1m, late 3m), last]
+//   live: px/qty @0:10 (1,1), @1:10 (5,2); qty only @2:10, 3:10, 3:50, 4:10;
+//         straggler px=7 @0:20; then @6:40 (2,7).
+//   p's clock is at 1:10, so p accepts the straggler and re-sends minute 0 at
+//   0:20; q has closed minute 3 at 3:50, so the rollup's cutoff is 0:50 and it
+//   drops the re-send (window.late_dropped).
+//   fill {0:7, 1:5, 2:5, 3:5}   live {0:1, 1:5, 2:5, 3:5}
+namespace {
+std::string buildError(const std::string& json) {
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  auto responder = std::make_shared<nodes::Responder>(
+      [](const server::RequestKey&, const StreamValue&) {}, server::RequestKey{1});
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  try {
+    auto chain = tree::buildForRequest(d, deps, responder);
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
+}
+} // namespace
+
+// The reproduction above, kept executable: the join and Field are built by the
+// builder (that much is allowed), and the refused rollup is a real
+// TumblingWindow attached past the Responder, so only the build check is
+// bypassed. Live drops p's re-send that a fill keeps.
+TEST(JoinReSentBucket, ARollupBelowAJoinOfWindowsDropsLiveWhatAFillKeeps) {
+  struct Rollup {
+    std::shared_ptr<Sink> sink = std::make_shared<Sink>();
+    std::shared_ptr<TumblingWindow> window = std::make_shared<TumblingWindow>(
+        std::chrono::milliseconds(60'000), sink, std::chrono::milliseconds(180'000));
+    std::map<std::int64_t, std::string> merged() const {
+      std::map<std::int64_t, std::string> m;
+      for (const auto& v : sink->out)
+        if (auto vec = std::get_if<std::vector<double>>(&v.value); vec && !vec->empty()) {
+          std::ostringstream os;
+          os << vec->back();
+          m[v.bucketStartMs] = os.str();
+        }
+      return m;
+    }
+  };
+  const std::string json =
+    R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)"
+    R"({"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}},)"
+    R"({"type":"Field","name":"p"}]}})";
+  const std::vector<Tick> live = {
+    {10'000, 1, 1}, {70'000, 5, 2}, {130'000, std::nullopt, 3},
+    {190'000, std::nullopt, 4}, {230'000, std::nullopt, 5}, {250'000, std::nullopt, 6},
+    {20'000, 7, std::nullopt},                          // straggler: p re-sends minute 0
+    {400'000, 2, 7}};
+  auto drive = [&](const std::vector<Tick>& ticks, Rollup& r) {
+    AtomicStore store;
+    Dispatcher disp(/*threadPool=*/nullptr, &store);
+    tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = &disp;
+    auto responder = std::make_shared<nodes::Responder>(
+        [&r](const server::RequestKey&, const StreamValue& sv) { r.window->onValue(sv); },
+        server::RequestKey{1});
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    auto chain = tree::buildForRequest(d, deps, responder);
+    for (const auto& t : ticks) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      if (t.px)  payload->AddMember("px", *t.px, payload->GetAllocator());
+      if (t.qty) payload->AddMember("qty", *t.qty, payload->GetAllocator());
+      Event ev;
+      ev.symbol      = "BTC";
+      ev.payload     = payload;
+      ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+      disp.onTick(ev);
+    }
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+  };
+  Rollup l, f;
+  drive(live, l);
+  drive(inEventTimeOrder(live), f);
+  const auto lm = l.merged(), fm = f.merged();
+  ASSERT_EQ(fm.size(), 4u) << "minutes 0..3 closed";
+  EXPECT_EQ(fm.at(kT0Ms), "7");
+  EXPECT_EQ(lm.at(kT0Ms), "1") << "the re-sent minute 0 reached the rollup live";
+  for (std::int64_t m = 1; m <= 3; ++m)
+    EXPECT_EQ(lm.at(kT0Ms + m * kMinMs), fm.at(kT0Ms + m * kMinMs)) << "minute " << m;
+  EXPECT_EQ(f.window->lateDropped(), 0u);
+  EXPECT_EQ(l.window->lateDropped(), 1u) << "window.late_dropped";
+}
+
+TEST(JoinReSentBucket, ARollupBelowAJoinOfWindowsIsRefused) {
+  const std::string pack = R"({"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}})";
+  // The reproduced shape and the ENC-1847 5-minute rollup; BucketTime is a
+  // window too. (An Aggregate or a Tee merge below a window is already refused
+  // as member-wise, ENC-1840, so a Pack is the join this reaches.)
+  for (const std::string& rollup : {
+         std::string(R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":180000},{"type":"VectorReducer","fn":"last"})"),
+         std::string(R"({"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},{"type":"VectorReducer","fn":"sum"})"),
+         std::string(R"({"type":"BucketTime","ms":60000,"latenessMs":3600000,"child":{"type":"Worker","fn":"sum"}})")}) {
+    for (const std::string& join : {pack + R"(,{"type":"Field","name":"p"})", pack + R"(,{"type":"Field","name":"q"})"}) {
+      const auto err = buildError(
+          R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
+          join + "," + rollup + "]}}");
+      EXPECT_NE(err.find("another bucketing node merged with it"), std::string::npos)
+          << join << " -> " << rollup << ": " << err;
+      EXPECT_NE(err.find("ENC-1855"), std::string::npos) << err;
+    }
+  }
+  // Control: the same join with no window below it builds, and so does the
+  // rollup moved inside each input, before the join.
+  EXPECT_EQ(buildError(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
+                       pack + R"(,{"type":"Field","name":"p"}]}})"), "");
+  EXPECT_EQ(buildError(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Pack","fields":{)"
+                       R"("p":{"type":"Chain","stages":[)" P_INPUT R"(,{"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},{"type":"VectorReducer","fn":"sum"}]},)"
+                       R"("q":{"type":"Chain","stages":[)" Q_INPUT R"(,{"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},{"type":"VectorReducer","fn":"sum"}]}}}})"), "");
 }
 
 // Review finding (ENC-1847): a keyed tuple's values are consumed by the

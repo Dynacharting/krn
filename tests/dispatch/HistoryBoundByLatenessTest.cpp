@@ -313,18 +313,20 @@ TEST(HistoryBoundByLateness, AJoinGetsEachInputsOwnReach) {
 // Below a join of two separately-advancing inputs, a re-send reaches back by
 // the lateness PLUS the gap between them, which nothing declares: a Worker
 // there keeps the cap (today's reach), and so does an outer join's input.
-// A window below the join bounds it again.
+// A window below the join is refused (ENC-1855).
 TEST(HistoryBoundByLateness, BelowAJoinOfTwoWindowsTheGapIsNotBoundedByLateness) {
   const std::string pack = R"({"type":"Pack","fields":{"p":)" + windowed("px", 1'000) +
                            R"(,"q":)" + windowed("qty", 1'000) + "}}";
   EXPECT_EQ(workerKeys(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
                        pack + R"(,{"type":"Field","name":"p"},{"type":"Worker","fn":"sum"}]}})"),
             kMaxHistoryKeys);
-  EXPECT_EQ(workerKeys(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
-                       pack + R"(,{"type":"Field","name":"p"},
-                       {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
-                       {"type":"Worker","fn":"sum"}]}})"),
-            2u);
+  // A window below the join is refused (ENC-1855: the gap can drop a re-send
+  // live that a fill keeps), so it no longer bounds the reach again.
+  EXPECT_THROW(workerKeys(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
+                          pack + R"(,{"type":"Field","name":"p"},
+                          {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+                          {"type":"Worker","fn":"sum"}]}})"),
+               std::runtime_error);
   {
     rapidjson::Document d;
     d.Parse((R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Pack","fields":{"a":{"type":"Chain","stages":[)" +
