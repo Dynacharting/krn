@@ -89,8 +89,11 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   field's value *as of* that key (its value for the greatest key at or before
   it, so a field that skipped a bucket is carried forward, as combineLatest
   did), and a value for a key also re-emits the later keys whose record read
-  it — each at an event time inside its own key, so a rollup downstream places
-  it right. When every input's values arrive in key order across all inputs,
+  it — each at an event time inside its own key. A rollup window *below* a
+  join of windowed inputs is refused at build (ENC-1855): the inputs advance
+  separately, so one can carry the rollup's clock ahead of the other's re-send
+  by a gap nothing declares, and live would drop what a fill keeps. Roll up
+  inside each input, before the join. When every input's values arrive in key order across all inputs,
   both policies behave exactly as before; when one input lags another (it
   closes a bucket after another input has moved on), the lagging bucket is no
   longer torn or lost but joined with the same bucket. An
@@ -117,7 +120,8 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   input (even through a mid-chain `Listener`), each gives several values under one key,
   which a `Worker` or `TumblingWindow` cannot tell from a re-send. Such a tree
   is refused at build, naming the `Aggregate`/`Tee`. Use `Pack` (one record
-  per bucket) instead, or bucket below the join. The check is structural, so a
+  per bucket) instead, or roll up inside each input before the join (a window
+  below a join of windows is refused too, ENC-1855). The check is structural, so a
   `Tee` whose branches can never both fire (two exclusive `Filter`s) is refused
   too. The refusal can be lifted once Q5 delivers a tuple as one unit.
 - **A value with no event time (`eventTimeNs == 0`) is dropped**, with one
