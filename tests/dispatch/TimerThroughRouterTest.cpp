@@ -347,3 +347,123 @@ TEST(TimerThroughRouter, WithoutATimerTheChainStillBuilds) {
   EXPECT_FALSE(r.out.empty());
 }
 
+// ─── The hops' contracts, on bare nodes ─────────────────────────────────────
+
+namespace {
+
+class Push final : public INode {
+public:
+  void onValue(const StreamValue& sv) override { seen.push_back(sv); }
+  void shutdown() noexcept override {}
+  std::vector<StreamValue> seen;
+};
+
+expr::Compiled constSelector(int idx) {
+  rapidjson::Document d;
+  d.SetInt(idx);
+  return expr::compile(d);
+}
+
+} // namespace
+
+TEST(TimerThroughRouter, ASwitchOfPushBranchesIsNotAClockHop) {
+  Switch sw(constSelector(0),
+            {std::make_shared<Push>()}, std::make_shared<Push>());
+  EXPECT_FALSE(sw.samplesAtClock());
+  EXPECT_FALSE(sw.bindAdvancesClock());
+}
+
+TEST(TimerThroughRouter, ASwitchBindsAPullBranchNowAndDefersAPushBranch) {
+  AtomicStore store;
+  auto sink = std::make_shared<Sink>();
+  auto acc  = std::make_shared<AtomicAccessor>("BTC", "px", &store, sink);
+  auto push = std::make_shared<Push>();
+
+  Switch toPull(constSelector(0), {acc, push}, nullptr);
+  ASSERT_TRUE(toPull.samplesAtClock());
+  store.set("BTC", "px", 1.0);
+  auto deliver = toPull.bindAtClock(StreamValue{"", 0.0, 42, 7});
+  ASSERT_TRUE(deliver);
+  store.set("BTC", "px", 2.0);           // a later tick, written before delivery
+  deliver();
+  ASSERT_EQ(sink->out().size(), 1u);
+  EXPECT_DOUBLE_EQ(sink->out()[0].value, 1.0) << "the pull branch was sampled at the bind";
+  EXPECT_TRUE(push->seen.empty()) << "only the selected branch is routed to";
+
+  Switch toPush(constSelector(1), {acc, push}, nullptr);
+  auto deferred = toPush.bindAtClock(StreamValue{"", 0.0, 42, 7});
+  ASSERT_TRUE(deferred);
+  EXPECT_TRUE(push->seen.empty()) << "a push branch is deferred, not run at bind";
+  deferred();
+  ASSERT_EQ(push->seen.size(), 1u);
+  EXPECT_EQ(push->seen[0].bucketStartMs, 42);
+  EXPECT_EQ(push->seen[0].eventTimeNs, 7);
+
+  Switch toNothing(constSelector(5), {acc, push}, nullptr);
+  EXPECT_FALSE(toNothing.bindAtClock(StreamValue{"", 0.0, 0, 7}))
+    << "out of range with no default binds nothing";
+  toPull.shutdown();
+  EXPECT_FALSE(toPull.bindAtClock(StreamValue{"", 0.0, 0, 7})) << "nothing after shutdown";
+}
+
+TEST(TimerThroughRouter, ATimerUnderASwitchOnATimersBindPathIsRefused) {
+  AtomicStore store;
+  auto inner = std::make_shared<BucketTime>(
+    std::chrono::milliseconds(60000),
+    std::make_shared<AtomicAccessor>("BTC", "px", &store, std::make_shared<Sink>()));
+  auto sw = std::make_shared<Switch>(constSelector(0),
+    std::vector<std::shared_ptr<INode>>{inner}, nullptr);
+  EXPECT_TRUE(sw->samplesAtClock());
+  EXPECT_TRUE(sw->bindAdvancesClock());
+  EXPECT_THROW(BucketTime(std::chrono::milliseconds(60000), sw), std::invalid_argument);
+}
+
+TEST(TimerThroughRouter, AGroupSplitIsAHopOnlyWhenItsChildIsDeliveredToAndSamples) {
+  auto make = [](const std::string&) { return std::make_shared<Push>(); };
+  EXPECT_FALSE(GroupSplit(make, true, {false, false}).samplesAtClock());
+  EXPECT_TRUE(GroupSplit(make, true, {true, false}).samplesAtClock());
+  EXPECT_FALSE(GroupSplit(make, false, {true, true}).samplesAtClock())
+    << "a materialize-only child never receives the value";
+  EXPECT_FALSE(GroupSplit(make, false, {true, true}).bindAdvancesClock());
+  EXPECT_TRUE(GroupSplit(make, true, {true, true}).bindAdvancesClock());
+}
+
+TEST(TimerThroughRouter, AGroupSplitBuildsAndBindsTheKeysChildAtTheBind) {
+  AtomicStore store;
+  auto sink = std::make_shared<Sink>();
+  int built = 0;
+  GroupSplit split(
+    [&](const std::string&) {
+      ++built;
+      return std::make_shared<AtomicAccessor>("BTC", "px", &store, sink);
+    },
+    true, {true, false});
+  store.set("BTC", "px", 1.0);
+  auto deliver = split.bindAtClock(StreamValue{"", 0.0, 42, 7});
+  ASSERT_TRUE(deliver);
+  EXPECT_EQ(built, 1);
+  store.set("BTC", "px", 2.0);
+  deliver();
+  ASSERT_EQ(sink->out().size(), 1u);
+  EXPECT_DOUBLE_EQ(sink->out()[0].value, 1.0);
+
+  // The same key reuses its child.
+  auto again = split.bindAtClock(StreamValue{"", 0.0, 42, 8});
+  ASSERT_TRUE(again);
+  EXPECT_EQ(built, 1);
+
+  split.shutdown();
+  EXPECT_FALSE(split.bindAtClock(StreamValue{"", 0.0, 0, 9})) << "nothing after shutdown";
+  EXPECT_EQ(built, 1) << "no child is built after shutdown (ENC-1833)";
+}
+
+TEST(TimerThroughRouter, AGroupSplitWhoseFactoryThrowsAtTheBindBindsNothing) {
+  GroupSplit split(
+    [](const std::string&) -> std::shared_ptr<INode> {
+      throw std::runtime_error("refused");
+    },
+    true, {true, false});
+  std::function<void()> deliver;
+  EXPECT_NO_THROW(deliver = split.bindAtClock(StreamValue{"", 0.0, 0, 7}));
+  EXPECT_FALSE(deliver);
+}

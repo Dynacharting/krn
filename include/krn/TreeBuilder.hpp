@@ -90,6 +90,19 @@ namespace tree {
     // copy `Deps`, so every Pack in the DAG (Let bindings, fan-in inputs,
     // GroupSplit children) sees the same policy. See krn/nodes/EmitPolicy.hpp.
     EmitPolicy emit { EmitPolicy::OnUpdate };
+
+    // ENC-1850 / chart-fill D-f — set by a timer's builder (`BucketTime`,
+    // `Interval`) while it builds its child, null everywhere else. `buildOne`
+    // records here the first node it builds that feeds a `downstream` which
+    // samples at the clock (`INode::samplesAtClock`) but does not itself bind
+    // it — e.g. the `Expr` in `Chain[Expr, AtomicAccessor]`. Under a timer
+    // that downstream reads the store when the bucket is handed out, after the
+    // next bucket's first tick was written: look-ahead. The timer refuses its
+    // child when one was recorded. Generic over node types: the check is in
+    // `buildOne`, not in any builder. Sub-builds copy it; a GroupSplit's lazy
+    // per-key builds do not (the timer's build is long over by then — its
+    // probe build carries it instead).
+    std::string* offClockFeeder { nullptr };
   };
 
   // Result of buildForRequest – head plus the downstream chain.
