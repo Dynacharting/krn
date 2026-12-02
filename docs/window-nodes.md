@@ -251,6 +251,26 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   those kept bars re-fires**, oldest first (its own bucket also when it is that
   bucket's newest event), and the open bucket's pending sample is re-taken. A
   push child keeps ENC-1823's rule.
+  **Builtin atomics** (`mean`, `sum`, …,
+  ENC-1842) are read as of event time too: the Dispatcher keeps each field's
+  history in event-time order (a straggler is inserted at its own time) and
+  writes each builtin as a version at the history's newest time. A straggler
+  changes a builtin as of its own time and every later one, so for a declared
+  key the Dispatcher recomputes every version the store keeps from the
+  straggler on, each over the last `taHistoryMax` entries at or before it, and
+  every kept later bar re-fires. For that the history keeps, beside the last
+  `taHistoryMax` entries, every entry inside the widest lookback declared on
+  one of the field's builtin keys plus `taHistoryMax` before them (never more
+  than `taHistoryMax` at one time, so an untimed stream stays at the cap). A
+  tick's builtins are all written before any of its Listeners fire, so a clock
+  on one field sees another field's builtins of the same tick. The recompute
+  costs O(entries since the straggler × `taHistoryMax`) per subscribed builtin
+  on the ingress thread: bounded by the lookback, not small. The pushed
+  value of a builtin Listener is still the current value (over the newest
+  `taHistoryMax` entries) stamped with the tick's own time. Under the flat key
+  namespace, a builtin driven by two fields recomputes over one field's history
+  and replaces the other field's version at a shared time; the namespaced keys
+  (`atomicKeyNamespaceByField`) are exact.
   **A late write the clock never sees** (ENC-1869) — a tick that carries the
   sampled field but not the clock's (a quote-only straggler under a trade
   clock), or a write to another symbol's key the child reads — still reaches
@@ -274,10 +294,10 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   counter says that live diverged, not how many ticks did. Every
   re-fire replays the bar's pulse into a `Tee`'s push outputs too; a stateful
   push consumer must replace a re-sent bucket by key (M5, ENC-1840).
-  Limits of this slice: builtin atomics, `IEventComputer` writes and providers
-  are still read latest-arrival (ENC-1842, ENC-1843, ENC-1844); a lookback is
-  never withdrawn and its versions are bounded only by tick rate × lateness
-  (ENC-1870); pre-epoch event times are not covered.
+  Limits of these slices: `IEventComputer` writes and providers are still
+  read latest-arrival (ENC-1843, ENC-1844); pre-epoch event times are not
+  covered. (A lookback lives as long as its declarer and a key's versions are
+  capped: ENC-1870.)
   `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.

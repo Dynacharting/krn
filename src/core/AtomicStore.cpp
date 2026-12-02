@@ -264,8 +264,10 @@ void AtomicStore::setBatch(const std::string& streamKey,
 
 void AtomicStore::setBatchAt(const std::string& streamKey,
                              const std::vector<std::pair<std::string, ArgType>>& fields,
-                             std::int64_t eventTimeNs) {
-  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+                             std::int64_t eventTimeNs,
+                             std::vector<std::shared_ptr<AsOfWatcher>>* deferred) {
+  std::vector<std::shared_ptr<AsOfWatcher>> own;
+  std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
   std::size_t capDrops = 0;
   const std::string* capField = nullptr;
   {
@@ -296,7 +298,12 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
   if (capField) countCapDrops(capDrops, streamKey, *capField);   // ENC-1870
   // ENC-1869: one call per distinct watcher for the whole batch, outside the
   // lock, so a watcher may read the store.
-  notify(watchers, eventTimeNs);
+  if (!deferred) notify(watchers, eventTimeNs);
+}
+
+void AtomicStore::notifyWatchers(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
+                                 std::int64_t eventTimeNs) {
+  notify(ws, eventTimeNs);
 }
 
 // ENC-1869. Under `_mutex` (unique: dead entries are pruned in place).
@@ -332,6 +339,68 @@ void AtomicStore::watchVersions(const std::string& streamKey, const std::string&
   for (const auto& w : list)
     if (w.lock() == watcher) return;
   list.emplace_back(watcher);
+}
+
+// ENC-1842. See the header.
+void AtomicStore::setDerivedAt(
+    const std::string& streamKey, const std::string& field,
+    const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions,
+    std::int64_t changedAtNs,
+    std::vector<std::shared_ptr<AsOfWatcher>>* deferred) {
+  if (versions.empty()) return;
+  std::vector<std::shared_ptr<AsOfWatcher>> own;
+  std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
+  std::size_t capDrops = 0;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    Slot* s = slotForWrite(streamKey, field);
+    if (!s) return;
+    s->derived = true;
+    for (auto it = versions.rbegin(); it != versions.rend(); ++it) {
+      if (it->second) {   // the newest time that has a value
+        s->value = *it->second;
+        s->valueEventNs = it->first;
+        break;
+      }
+    }
+    if (s->lookbackNs >= 0) {   // undeclared: the one latest slot
+      for (const auto& [t, v] : versions) {
+        // Replace every version at exactly `t`: a recompute's value at `t` is
+        // the whole answer as of `t`, so keeping the older ones would only grow.
+        auto lo = std::lower_bound(s->versions.begin(), s->versions.end(), t,
+                                   [](const auto& x, std::int64_t tt) { return x.first < tt; });
+        auto hi = std::upper_bound(lo, s->versions.end(), t,
+                                   [](std::int64_t tt, const auto& x) { return tt < x.first; });
+        if (!v) {
+          s->versions.erase(lo, hi);
+        } else if (lo != hi) {
+          lo->second = *v;
+          s->versions.erase(std::next(lo), hi);
+        } else {
+          s->versions.emplace(lo, t, *v);
+        }
+      }
+      capDrops = prune(*s);
+    }
+    if (!_watchers.empty()) collectWatchers(streamKey, field, watchers);
+  }
+  countCapDrops(capDrops, streamKey, field);   // ENC-1870: outside the lock
+  // ENC-1869's watchers, as for a timed write, at the time the change was
+  // made (`asOfChangedUntil` answers "forever" from it for a derived key).
+  if (!deferred) notify(watchers, changedAtNs != 0 ? changedAtNs : versions.front().first);
+}
+
+std::vector<std::pair<std::string, std::int64_t>>
+AtomicStore::declaredLookbacks(const std::string& streamKey) const {
+  std::vector<std::pair<std::string, std::int64_t>> out;
+  std::shared_lock lock(_mutex);
+  auto it = _lookbacks.find(streamKey);
+  if (it == _lookbacks.end()) return out;
+  for (const auto& [field, live] : it->second)
+    if (!live.empty()) out.emplace_back(field, *live.rbegin());   // the widest
+  return out;
 }
 
 std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
@@ -373,6 +442,7 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
   auto& live = _lookbacks[streamKey][field];
   live.insert(lookbackNs);                 // one reference (ENC-1870)
   const std::int64_t declared = *live.rbegin();
+  _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
   auto skIt = _data.find(streamKey);
   if (skIt == _data.end()) return;
   auto it = skIt->second.find(field);
@@ -406,6 +476,7 @@ void AtomicStore::withdrawLookback(const std::string& streamKey, const std::stri
     auto one = f->second.find(lookbackNs);
     if (one == f->second.end()) return;      // never declared: nothing to withdraw
     f->second.erase(one);
+    _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
     const std::int64_t remaining = f->second.empty() ? -1 : *f->second.rbegin();
     if (f->second.empty()) {
       lk->second.erase(f);
@@ -445,6 +516,13 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   const auto& v = it->second.versions;
   auto lo = std::lower_bound(v.begin(), v.end(), sinceNs,
                              [](const auto& x, std::int64_t t) { return x.first < t; });
+  // ENC-1842: a derived key changed at `sinceNs` changed every later version
+  // too (a builtin over the history carries it forward). That includes a
+  // change older than its oldest kept version: the recompute then started at
+  // the base it keeps below the lookback, with no version at `sinceNs`.
+  if (it->second.derived &&
+      ((lo != v.end() && lo->first == sinceNs) || (!v.empty() && sinceNs < v.front().first)))
+    return kForever;
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
                              [](std::int64_t t, const auto& x) { return t < x.first; });
