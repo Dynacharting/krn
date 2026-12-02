@@ -8,6 +8,15 @@
 
 namespace krn {
 
+// ENC-1850: how a GroupSplit's child answers the clock-hop predicates. The
+// child is built lazily, per key, so the builder learns this once from a
+// sandboxed probe of the child (every key's child has the same shape) and
+// hands it to the GroupSplit.
+struct GroupSplitChildClock {
+  bool samplesAtClock{false};
+  bool bindAdvancesClock{false};
+};
+
 // Fans an incoming StreamValue out to a per-key child node, constructed on first use.
 //
 // ENC-1822: `deliverToChild == false` is for a child whose head would hand an
@@ -21,13 +30,7 @@ class GroupSplit final : public INode {
 public:
   using Factory = std::function<std::shared_ptr<INode>(const std::string& streamKey)>;
 
-  // ENC-1850: how a child answers the clock-hop predicates. The child is built
-  // lazily, per key, so the builder learns this once from a sandboxed probe of
-  // the child (every key's child has the same shape) and hands it in here.
-  struct ChildClock {
-    bool samplesAtClock{false};
-    bool bindAdvancesClock{false};
-  };
+  using ChildClock = GroupSplitChildClock;
 
   explicit GroupSplit(Factory makeChild, bool deliverToChild = true,
                       ChildClock childClock = {});
