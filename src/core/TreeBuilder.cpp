@@ -2551,6 +2551,11 @@ void registerBuiltinNodeTypes() {
         throw std::runtime_error("Ref: unknown binding '" + name + "'");
 
       s->consumers[name].push_back(downstream);
+      // ENC-1852: the binding's value travels to `downstream`, so its
+      // producer is built with what reads after it.
+      s->consumerReads[name].push_back(
+        {tree::readsWhenHanded(downstream) || deps.downstreamReads,
+         deps.afterDownstreamReads});
       return std::make_shared<RefStub>();
     });
 
@@ -2598,8 +2603,23 @@ void registerBuiltinNodeTypes() {
           sink = tee;            // lifecycle, NOT a clock target (ENC-1290)
         }
 
+        // ENC-1852: what reads after the producer is what reads at or after
+        // its consumers. Through the Tee, a consumer that samples is bound
+        // at the clock, so for it only what follows it counts; any other is
+        // handed the value, so it and what follows it count.
+        tree::Deps prodDeps = deps;
+        prodDeps.downstreamReads      = false;
+        prodDeps.afterDownstreamReads = false;
+        const auto& reads = scope.consumerReads[name];
+        for (std::size_t c = 0; c < consumers.size() && c < reads.size(); ++c) {
+          prodDeps.downstreamReads = prodDeps.downstreamReads || reads[c].reads;
+          const bool bound = consumers[c] && consumers[c]->samplesAtClock();
+          prodDeps.afterDownstreamReads = prodDeps.afterDownstreamReads ||
+            (bound ? reads[c].afterReads : reads[c].reads);
+        }
+
         auto prodHead =
-          tree::buildOne(bindings[name.c_str()], defaultStreamKey, deps, sink);
+          tree::buildOne(bindings[name.c_str()], defaultStreamKey, prodDeps, sink);
         if (!declaredInputIsSelfClocked(bindings[name.c_str()]))
           clockTargets.emplace_back(prodHead);
         unwind.keep(prodHead);
