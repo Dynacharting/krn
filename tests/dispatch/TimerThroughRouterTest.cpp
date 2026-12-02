@@ -954,3 +954,13 @@ TEST(ReviewProbe, Two) {
   probe("letRefTwiceSameChain", HDR R"("node":{"type":"Let","bindings":{"bar":{"type":"BucketTime","ms":60000}},
      "body":{"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" AAP R"(,{"type":"Ref","name":"bar"},)" AAQ R"(]}}})");
 }
+TEST(ReviewProbe, Three) {
+  const Replay r = replay(HDR R"("node":{"type":"Pack","fields":{"b":)" AAQ R"(,"a":)" BTP R"(}},"pipeline":[)" AB "]}");
+  for (std::size_t i = 0; i < r.out.size() && i < 12; ++i)
+    std::printf("BA out %zu v=%.0f bucket=%lld evt=%lld\n", i, r.out[i].value,
+      (long long)(r.out[i].bucketStartMs ? (r.out[i].bucketStartMs - kT0Ms)/kMinMs : -1),
+      (long long)((r.out[i].eventTimeNs / kMsNs - kT0Ms) / kStepMs));
+  probe("timerChildLetProducerChainReader", HDR R"("node":{"type":"BucketTime","ms":60000,"child":{"type":"Let","bindings":{"q":{"type":"Chain","stages":[)" EXV "," AAQ R"(]}},"body":{"type":"Ref","name":"q"}}}})");
+  probe("letBindingSplitTimerReaderLater", HDR R"("node":{"type":"Let","bindings":{"s":{"type":"GroupSplit","child":{"type":"Chain","stages":[)" BTP "," EXV "," AAQ R"(]}}},"body":{"type":"Ref","name":"s"}}})");
+  probe("letBodyRefThenPipelineReader", HDR R"("node":{"type":"Let","bindings":{"bar":)" BTP R"(},"body":{"type":"Ref","name":"bar"}},"pipeline":[)" EXV "," AAQ "]}");
+}
