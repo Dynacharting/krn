@@ -227,6 +227,23 @@ TEST(UnkeyedWindowInJoin, AnInnerJoinOverAnIntervalIsRefused) {
     R"({"type":"Pack","fields":{"x":)" + intervalOnQtyClock(1000) + "}}"))));
 }
 
+// A value read at an Interval's PULSE is that Interval's, unkeyed too: a join
+// inside its child pairing such a read with a window on another clock.
+TEST(UnkeyedWindowInJoin, APulseReadBesideAnotherWindowIsRefused) {
+  expectRefused1857(replay(request(
+    R"({"type":"Interval","ms":60000,"child":{"type":"Pack","fields":{"a":)"
+    R"({"type":"AtomicAccessor","streamKey":"BTC","field":"px"},"b":)" +
+    intervalOnQtyClock(1000) + "}}}")));
+}
+
+// One input receiving an Interval's values and another window's.
+TEST(UnkeyedWindowInJoin, ASwitchMixingAnIntervalAndAWindowIsRefused) {
+  expectRefused1857(replay(request(packAB(
+    R"({"type":"Switch","select":1,"cases":[)"
+    R"({"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},)" +
+    intervalOnRequestClock(60000) + "]}"))));
+}
+
 // Built without `buildForRequest` (no build-wide census): the fan-in checks
 // itself.
 TEST(UnkeyedWindowInJoin, ADirectBuildIsRefusedToo) {
@@ -264,6 +281,15 @@ TEST(UnkeyedWindowInJoin, TheKeyedFormOnAnotherClockStillBuildsAndPairsByKey) {
   double lastForBar1 = 0;
   for (const auto& o : r.out) if (o.bucketStartMs == kT0Ms + 60'000) lastForBar1 = o.value;
   EXPECT_DOUBLE_EQ(lastForBar1, 1075007.0) << "bar 1's last record per key";
+}
+
+// Two Refs to ONE Interval binding: one window's values, not two clocks.
+TEST(UnkeyedWindowInJoin, TwoRefsToOneIntervalBindingStillBuild) {
+  const auto r = replay(request(
+    R"({"type":"Let","bindings":{"q":)" + intervalOnRequestClock(60000) +
+    R"(},"body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"q"},"b":{"type":"Ref","name":"q"}}}})"));
+  EXPECT_TRUE(r.buildError.empty()) << r.buildError;
+  EXPECT_FALSE(r.out.empty());
 }
 
 // An Interval on its own, not joined with another window, builds and fires.

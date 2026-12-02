@@ -914,7 +914,7 @@ TEST_F(ComposedChain, LetBoundPullOnlyJoinIsClocked) {
 
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
-  try { chain = tree::buildForRequest(d, deps_, sink); } catch (const std::exception& e) { FAIL() << e.what(); }
+  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
 
   tick("AAPL", {{"lastPrice", 1.0}});
   pool_->drain();
@@ -958,7 +958,9 @@ TEST_F(ComposedChain, LetBoundPullOnlyJoinIsClocked) {
 // ENC-1857: both timers were `Interval`s, one behind its own Listener — the
 // ticket's shape: an unkeyed window output on another clock, which a join
 // pairs with whatever bucket it last closed. They are `BucketTime`s (the same
-// event-time timer, stamped with its bucket) now; the point is unchanged.
+// event-time timer, stamped with its bucket) now, and the `Worker` that read
+// the join is gone (a keyed Aggregate's member-wise output is refused before a
+// Worker, ENC-1840); the point is unchanged.
 TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -979,7 +981,7 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
-  try { chain = tree::buildForRequest(d, deps_, sink); } catch (const std::exception& e) { FAIL() << e.what(); }
+  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
 
   for (int n = 0; n < 4; ++n)
     tick("AAPL", {{"ask", 10.0 + n}, {"lastPrice", 99.0}},
@@ -996,7 +998,7 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
     EXPECT_NE(v, 99.0) << "the clock's own value entered the join";
   }
   EXPECT_TRUE(sawTimer)
-      << "the Interval input never fired: the head Listener's event time did "
+      << "the timer input never fired: the head Listener's event time did "
          "not reach it. " << render(vals);
 }
 
@@ -1010,31 +1012,32 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 // And the child's own join may not pair the pulse's sample with a bare
 // Listener's values, so that Listener feeds a timer of its own — still a
 // Listener inside the Interval's child, which is what this pins.
-// ENC-1857: its timers are `BucketTime`s now (a join may not pair an unkeyed
-// `Interval` output with another window's); still a Listener in a timer's child.
+// ENC-1857: a join may no longer pair a value read at an Interval's pulse with
+// another window's output, so neither the inner join (pulse read beside an
+// Interval on bb's clock) nor the outer one (two Intervals) builds now. The
+// Listener sits in the timer's child through a Tee instead, its values scaled
+// out of the way, and the fan-in has the one input: still a Listener inside a
+// timer's child, which is what this pins. Without the head clock the
+// accessor (5.0) is never read.
 TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
-    "node":{"type":"Aggregate","arity":2,"inputs":[
-      {"type":"BucketTime","ms":1000,
-       "child":{"type":"Aggregate","arity":2,"inputs":[
+    "node":{"type":"Aggregate","arity":1,"inputs":[
+      {"type":"Interval","ms":1000,
+       "child":{"type":"Tee","outputs":[
          {"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"},
          {"type":"Chain","stages":[
            {"type":"Listener","streamKey":"AAPL","field":"bb"},
-           {"type":"BucketTime","ms":1000,
-            "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"bb"}}]}]}},
-      {"type":"BucketTime","ms":1000,
-       "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"cc"}}]}
+           {"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},100]}}]}]}}]}
   })";
   store_.set("AAPL", "aa", 5.0);
-  store_.set("AAPL", "cc", 7.0);
 
   rapidjson::Document d;
   d.Parse(kRequest);
   ASSERT_FALSE(d.HasParseError());
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
-  try { chain = tree::buildForRequest(d, deps_, sink); } catch (const std::exception& e) { FAIL() << e.what(); }
+  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
 
   for (int n = 0; n < 10; ++n)
     tick("AAPL", {{"bb", 1.0 + n}, {"lastPrice", 99.0}}, kT0Ns + n * kSecondNs);
