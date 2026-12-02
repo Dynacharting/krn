@@ -465,7 +465,12 @@ TEST(TimerThroughRouter, ATimerUnderASplitOnATimersBindPathIsRefused) {
 namespace {
 
 void expectRefused1852(const Replay& r) {
-  ASSERT_FALSE(r.buildError.empty()) << "built, and would read ahead";
+  if (r.buildError.empty()) {
+    std::string seen;
+    for (std::size_t i = 0; i < r.out.size() && i < 4; ++i)
+      seen += " " + std::to_string(r.out[i].value);
+    FAIL() << "built, and would read ahead; first outputs:" << seen;
+  }
   EXPECT_NE(r.buildError.find("look-ahead"), std::string::npos) << r.buildError;
   EXPECT_NE(r.buildError.find("ENC-1852"), std::string::npos) << r.buildError;
   EXPECT_EQ(r.listenersAfterRefusal, 0u) << "a refused build left a Listener subscribed";
