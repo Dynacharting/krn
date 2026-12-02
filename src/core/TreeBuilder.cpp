@@ -97,6 +97,27 @@ inline std::int64_t latenessMsOf(const rapidjson::Value& v, const char* who) {
   return l.GetInt64();
 }
 
+// ENC-1898 (chart-fill D-y, D-r): a window's PERIOD — `ms`, else `periodMs` —
+// read as an int64 for every window type and its key-flow / output-key
+// declarations alike, so they cannot disagree. Missing or not an integer => 0,
+// which the builders refuse as "positive ... required". There is no policy cap
+// (it was one hour, which refused a 1d candle); the only bound is the
+// representation limit `kMaxPeriodMs`, past which a period in ns would
+// overflow int64. The builders refuse a period past it by name.
+inline std::int64_t periodMsOf(const rapidjson::Value& v) {
+  for (const char* k : {"ms", "periodMs"}) {
+    auto it = v.FindMember(k);
+    if (it != v.MemberEnd() && it->value.IsInt64()) return it->value.GetInt64();
+  }
+  return 0;
+}
+
+inline void refusePeriodTooLarge(std::int64_t ms, const char* who, const char* key) {
+  if (ms > krn::eventtime::kMaxPeriodMs)
+    throw std::runtime_error(std::string(who) + ": '" + key + "' exceeds maximum (" +
+                             std::to_string(krn::eventtime::kMaxPeriodMs) + ")");
+}
+
 // ENC-1292 / SPEC specs/2026-09-20-krn-join-correctness D1 + section 5 Q3
 // (RULED) and Q6 — READ THE DECLARED JOIN KEY OF A FAN-IN NODE.
 //
