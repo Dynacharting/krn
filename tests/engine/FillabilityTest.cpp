@@ -742,6 +742,8 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
     // Aggregate is the one builtin refused outright (interim, ENC-1839).
     EXPECT_EQ(fn(empty, krn::util::Config{}).replayable,
               std::string(t) != "Aggregate") << t;
+    // ENC-1865: a node reads keys, never an L1 table, so none names a source.
+    EXPECT_TRUE(fn(empty, krn::util::Config{}).l1Sources.empty()) << t;
   }
 }
 
