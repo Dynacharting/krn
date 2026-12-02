@@ -421,8 +421,19 @@ TEST(TimerThroughRouter, AMaterializeOnlySplitChildIsNotRefused) {
         {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}})"));
 }
 
+// ENC-1854: these two joins pair the pulse's sample with a value the Listener
+// hands on at every tick — after the bucket, too — so they are refused now, by
+// the join rule. What they pin is unchanged: the ENC-1850 rule (a reader
+// behind the clock) does not fire on a self-clocked input.
+void expectNotRefusedFor1850(const Replay& r) {
+  EXPECT_EQ(r.buildError.find("ENC-1850"), std::string::npos) << r.buildError;
+  EXPECT_EQ(r.buildError.find("ENC-1852"), std::string::npos) << r.buildError;
+  EXPECT_NE(r.buildError.find("ENC-1854"), std::string::npos) << r.buildError;
+  EXPECT_EQ(r.listenersAfterRefusal, 0u);
+}
+
 TEST(TimerThroughRouter, ASelfClockedFanInInputIsNotRefused) {
-  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+  expectNotRefusedFor1850(replay(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"child":{"type":"Aggregate","arity":2,"inputs":[
       {"type":"Chain","stages":[
         {"type":"Listener","streamKey":"BTC","field":"px"},
@@ -431,7 +442,7 @@ TEST(TimerThroughRouter, ASelfClockedFanInInputIsNotRefused) {
 }
 
 TEST(TimerThroughRouter, ASelfClockedPackFieldIsNotRefused) {
-  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+  expectNotRefusedFor1850(replay(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
       "c":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
       "q":{"type":"Chain","stages":[
