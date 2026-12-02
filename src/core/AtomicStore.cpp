@@ -164,25 +164,33 @@ void AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
   if (eventTimeNs == 0) {          // untimed: one value, in force at every time
     s.versions.clear();
     s.versions.emplace_back(kUntimed, value);
+    s.pruned = false;
     s.value = std::move(value);
     return;
   }
+  // `value` stays the latest ARRIVAL, so `get` and `snapshot` answer exactly
+  // as before for every reader that did not ask for a time.
+  s.value = value;
   // After every version at or before this time: the later arrival wins a tie.
+  // In order (the common case) this is an append: O(1) on a deque.
   auto pos = std::upper_bound(
       s.versions.begin(), s.versions.end(), eventTimeNs,
       [](std::int64_t t, const auto& v) { return t < v.first; });
   s.versions.emplace(pos, eventTimeNs, std::move(value));
-  s.value = s.versions.back().second;
 
-  // Keep [newest - lookback, newest] and the newest version older than that.
+  // Keep [newest - lookback, newest] and the newest version older than that
+  // (the value in force at the cutoff). Pops from the front: O(removed).
   const std::int64_t newest = s.versions.back().first;
-  const std::int64_t cutoff =
-      newest - s.lookbackNs < newest ? newest - s.lookbackNs : kUntimed;  // no wrap
+  std::int64_t cutoff = 0;
+  if (__builtin_sub_overflow(newest, s.lookbackNs, &cutoff)) return;   // keeps all
   auto firstKept = std::lower_bound(
       s.versions.begin(), s.versions.end(), cutoff,
       [](const auto& v, std::int64_t t) { return v.first < t; });
   if (firstKept != s.versions.begin()) --firstKept;   // the base in force at the cutoff
-  s.versions.erase(s.versions.begin(), firstKept);
+  if (firstKept != s.versions.begin()) {
+    s.versions.erase(s.versions.begin(), firstKept);
+    s.pruned = true;
+  }
 }
 
 void AtomicStore::set(const std::string& streamKey, const std::string& field, ArgType value) {
@@ -239,13 +247,18 @@ std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
   if (it == skIt->second.end()) return std::nullopt;
   if (keyExists) *keyExists = true;
   const Slot& s = it->second;
-  if (s.lookbackNs < 0 || eventTimeNs == 0) return s.value;
+  if (s.lookbackNs < 0 || eventTimeNs == 0 || s.versions.empty()) return s.value;
   // The newest version at or before `eventTimeNs`.
   auto pos = std::upper_bound(
       s.versions.begin(), s.versions.end(), eventTimeNs,
       [](std::int64_t t, const auto& v) { return t < v.first; });
-  if (pos == s.versions.begin()) return std::nullopt;   // no value yet then
-  return std::prev(pos)->second;
+  if (pos != s.versions.begin()) return std::prev(pos)->second;
+  // Older than every kept version. If none was ever pruned the key truly had
+  // no value then. If some were, the asker lags this key's writer by more
+  // than the lookback: answer with the oldest kept (it may be newer than
+  // asked — the documented limit) rather than go silent.
+  if (s.pruned) return s.versions.front().second;
+  return std::nullopt;
 }
 
 void AtomicStore::declareLookback(const std::string& streamKey, const std::string& field,
@@ -263,9 +276,11 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
   if (it == skIt->second.end()) return;
   Slot& s = it->second;
   if (s.lookbackNs < 0) {
-    // An existing value becomes the base, in force until a timed version.
+    // An existing value becomes the base, in force until a timed version
+    // (its event time was never kept — the documented mid-stream limit).
     s.versions.clear();
     s.versions.emplace_back(kUntimed, s.value);
+    s.pruned = false;
   }
   s.lookbackNs = declared;
 }
