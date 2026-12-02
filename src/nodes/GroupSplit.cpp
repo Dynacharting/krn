@@ -3,17 +3,44 @@
 
 namespace krn {
 
-GroupSplit::GroupSplit(Factory makeChild, bool deliverToChild)
-  : makeChild_(std::move(makeChild)), deliverToChild_(deliverToChild) {}
+GroupSplit::GroupSplit(Factory makeChild, bool deliverToChild, ChildClock childClock)
+  : makeChild_(std::move(makeChild)), deliverToChild_(deliverToChild),
+    childClock_(childClock) {}
 
 void GroupSplit::onValue(const StreamValue& sv) {
-  if (!makeChild_) return;
+  auto child = childFor(sv.symbol);
+  // ENC-1822: a self-clocked child was only to be materialized for this key.
+  if (child && deliverToChild_) child->onValue(sv);
+}
+
+// ENC-1850: called only when `samplesAtClock()`, i.e. the child is delivered
+// to and samples at the clock. The key's child is found (or built) here, on the
+// clock's thread, and bound now. A factory that throws here is logged and binds
+// nothing: this runs inline on the ingress thread, where a throw would unwind
+// into the Dispatcher (or the timer's clock) rather than a pool task.
+std::function<void()> GroupSplit::bindAtClock(const StreamValue& clock) {
+  std::shared_ptr<INode> child;
+  try {
+    child = childFor(clock.symbol);
+  } catch (const std::exception& ex) {
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "GroupSplit: child build failed at the clock",
+      {{"symbol", clock.symbol}, {"err", ex.what()}});
+    return {};
+  }
+  if (!child) return {};
+  if (child->samplesAtClock()) return child->bindAtClock(clock);
+  return [child = std::move(child), clock]() { child->onValue(clock); };
+}
+
+std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
+  if (!makeChild_) return {};
 
   // Fast path: shared_lock for the common case (symbol already exists)
   std::shared_ptr<INode> child;
   {
     std::shared_lock lk(mx_);
-    auto it = children_.find(sv.symbol);
+    auto it = children_.find(symbol);
     if (it != children_.end()) {
       child = it->second;
     }
