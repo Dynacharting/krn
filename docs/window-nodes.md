@@ -295,9 +295,9 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   re-fire replays the bar's pulse into a `Tee`'s push outputs too; a stateful
   push consumer must replace a re-sent bucket by key (M5, ENC-1840).
   Limits of these slices: `IEventComputer` writes and providers are still
-  read latest-arrival (ENC-1843, ENC-1844); a lookback is
-  never withdrawn and its versions are bounded only by tick rate × lateness
-  (ENC-1870); pre-epoch event times are not covered.
+  read latest-arrival (ENC-1843, ENC-1844); pre-epoch event times are not
+  covered. (A lookback lives as long as its declarer and a key's versions are
+  capped: ENC-1870.)
   `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.
