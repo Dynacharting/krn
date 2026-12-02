@@ -84,11 +84,14 @@ public:
     if (!child || eventTimeNs == 0 || periodMs_ <= 0) return {};
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_) return {};   // nothing binds or fires after reset()
+    // ENC-1872: a drop the store's watcher already counted for this value.
+    const std::optional<std::int64_t> writeDropped = std::exchange(writeDroppedNs_, std::nullopt);
 
     // ENC-1823: a value in a bucket the clock has passed.
     if (keepsLate_ && clock_.started &&
         bucketIndex(eventTimeNs, periodMs_) < clock_.bucket)
-      return onLate(child, childSamplesAtClock, eventTimeNs, bindError, droppedLate);
+      return onLate(child, childSamplesAtClock, eventTimeNs, bindError,
+                    writeDropped == eventTimeNs ? nullptr : droppedLate);
 
     // ENC-1869: bars re-sampled for a write the clock never saw ride this
     // clock value, ahead of anything it closes (they are older buckets).
@@ -152,11 +155,27 @@ public:
   // plumbing). The open bar's pending sample is re-taken now. A write newer
   // than every bar's last event changes nothing — the in-order common case.
   // Never throws: a bind that throws sets `bindError`, and the rest still run.
+  //
+  // ENC-1872: a write whose own bucket is older than every kept bar can no
+  // longer be placed in its own bar, so `droppedLate` is set — the same drop
+  // as a clock value past the bound (ENC-1823), counted by the owner. The
+  // kept bars it changes are still re-sampled. A straggler that carries the
+  // clock's field too reaches this first (the store is written before the
+  // clock hears the tick); the clock path then skips a drop at the same
+  // event time, so the value is counted once. The marker is cleared by the
+  // next clock value, so it is consumed at most once. One more write at that
+  // same time before any clock value is taken for the same value: two
+  // distinct stragglers at one event time with no clock value between them
+  // count once.
   void onSampledWrite(const std::shared_ptr<INode>& child, std::int64_t eventTimeNs,
-                      std::string& bindError) {
+                      std::string& bindError, bool* droppedLate = nullptr) {
     if (!child || eventTimeNs == 0 || periodMs_ <= 0 || !keepsLate_) return;
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_ || !clock_.started || eventTimeNs > bucketEventNs_) return;
+    if (bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_)) {
+      if (droppedLate && writeDroppedNs_ != eventTimeNs) *droppedLate = true;
+      writeDroppedNs_ = eventTimeNs;
+    }
     resample(child, eventTimeNs, /*ownIdx=*/std::nullopt, bindError);
   }
 
@@ -304,6 +323,9 @@ private:
   std::map<std::int64_t, std::function<void()>> refires_;
   std::function<void()> pending_;   // the open bucket's latest sample
   std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
+  // ENC-1872: the event time of a sampled write counted as dropped since the
+  // last clock value (so the same straggler's clock path does not count again).
+  std::optional<std::int64_t> writeDroppedNs_;
   bool stopped_{false};
 };
 
