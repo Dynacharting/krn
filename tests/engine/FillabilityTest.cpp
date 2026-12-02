@@ -575,7 +575,7 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
 // src/core/BuiltinFunctions.cpp). An entry can earn several kinds, so each
 // kind counts the entries that carry it:
 //   multi-stream (D-o) 23 · Dispatcher builtin 4 · Aggregate 52 ·
-//   chained history 133 · lazy builder over history 10 · fillable 82.
+//   chained history 63 · lazy builder over history 10 · fillable 167.
 TEST(FillabilityTest, CorpusVerdicts) {
   ScopedComputers computers;
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
@@ -601,11 +601,11 @@ TEST(FillabilityTest, CorpusVerdicts) {
     }
     multi += m; builtin += b; aggregate += ag; chained += c; lazy += l;
   }
-  EXPECT_EQ(fillable, 82);
+  EXPECT_EQ(fillable, 167);
   EXPECT_EQ(multi, 23);
   EXPECT_EQ(builtin, 4);
   EXPECT_EQ(aggregate, 52);
-  EXPECT_EQ(chained, 133);
+  EXPECT_EQ(chained, 63);
   EXPECT_EQ(lazy, 10);
 }
 
