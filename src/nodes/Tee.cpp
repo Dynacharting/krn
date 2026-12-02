@@ -1,9 +1,59 @@
 #include "krn/nodes/Tee.hpp"
 
+#include <functional>
+
 namespace krn {
 
-Tee::Tee(std::vector<std::shared_ptr<INode>> outputs)
-  : outputs_(std::move(outputs)) {}
+Tee::Tee(std::vector<std::shared_ptr<INode>> outputs, Outputs ownership)
+  : ownsOutputs_(ownership == Outputs::Owned),
+    outputs_(std::move(outputs)) {
+  for (const auto& o : outputs_) {
+    if (o && o->readsBehindClock()) anyOutputReadsBehindClock_ = true;
+    if (o && !o->withholdsValue()) allOutputsWithhold_ = false;
+    if (o && o->samplesAtClock()) {
+      anyOutputSamplesAtClock_ = true;
+      if (o->bindAdvancesClock()) anyBoundOutputAdvancesClock_ = true;
+    }
+  }
+}
+
+// ENC-1848: the same forward as `CompositeRoot::bindAtClock`. A pull output is
+// bound on the clock's thread, where the store is coherent with the clock; a
+// push output's value travels with it, so its `onValue` is deferred with the
+// clock value. The deliveries run in output order, as `onValue` would.
+// ENC-1841: called once, at build, by a bucketing clock above this Tee.
+void Tee::declareAsOfLookback(std::int64_t lookbackNs) {
+  std::vector<std::shared_ptr<INode>> outs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    outs = outputs_;
+  }
+  for (auto& o : outs)
+    if (o && o->samplesAtClock()) o->declareAsOfLookback(lookbackNs);
+}
+
+std::function<void()> Tee::bindAtClock(const StreamValue& clock) {
+  if (stopping_.load(std::memory_order_acquire)) return {};
+  std::vector<std::shared_ptr<INode>> outs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    outs = outputs_;
+  }
+  std::vector<std::function<void()>> steps;
+  steps.reserve(outs.size());
+  for (auto& o : outs) {
+    if (!o) continue;
+    if (o->samplesAtClock()) {
+      if (auto deliver = o->bindAtClock(clock)) steps.push_back(std::move(deliver));
+    } else {
+      steps.push_back([o, clock]() { o->onValue(clock); });
+    }
+  }
+  if (steps.empty()) return {};
+  return [steps = std::move(steps)]() {
+    for (auto& s : steps) s();
+  };
+}
 
 void Tee::onValue(const StreamValue& sv) {
   // Early-out on stopping_ is an optimization; correctness is guaranteed by the
@@ -32,6 +82,10 @@ void Tee::shutdown() noexcept {
     std::lock_guard<std::mutex> lk(mx_);
     outs.swap(outputs_);
   }
+
+  // Borrowed outputs (ENC-1837) are released, never shut down: their owners
+  // tear them down.
+  if (!ownsOutputs_) return;
 
   // Propagate to exclusively-owned outputs outside the lock. shutdown() is
   // noexcept and idempotent on every node, so this is safe even when an

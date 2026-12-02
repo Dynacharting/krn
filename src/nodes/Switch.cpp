@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <exception>
+#include <functional>
 
 namespace krn {
 
@@ -12,10 +13,21 @@ Switch::Switch(expr::Compiled selector,
                std::shared_ptr<INode> defaultBranch)
   : sel_(std::move(selector)),
     cases_(std::move(cases)),
-    default_(std::move(defaultBranch)) {}
+    default_(std::move(defaultBranch)) {
+  auto note = [this](const std::shared_ptr<INode>& b) {
+    if (b && b->readsBehindClock()) anyBranchReadsBehindClock_ = true;
+    if (b && !b->withholdsValue()) allBranchesWithhold_ = false;
+    if (b && b->samplesAtClock()) {
+      anyBranchSamplesAtClock_ = true;
+      if (b->bindAdvancesClock()) anyBoundBranchAdvancesClock_ = true;
+    }
+  };
+  for (const auto& c : cases_) note(c);
+  note(default_);
+}
 
-void Switch::onValue(const StreamValue& sv) {
-  if (stopping_.load(std::memory_order_acquire)) return;
+std::shared_ptr<INode> Switch::route(const StreamValue& sv) {
+  if (stopping_.load(std::memory_order_acquire)) return {};
 
   double s;
   try {
@@ -24,21 +36,42 @@ void Switch::onValue(const StreamValue& sv) {
     krn::util::logger().log(krn::util::LogLevel::Error,
                             "switch.selector_exception",
                             {{"symbol", sv.symbol}, {"err", ex.what()}});
-    return;  // selector threw -> drop
+    return {};  // selector threw -> drop
   }
 
   const long idx = std::lround(s);
 
-  std::shared_ptr<INode> branch;
+  std::lock_guard<std::mutex> lk(mx_);
+  if (idx >= 0 && static_cast<std::size_t>(idx) < cases_.size())
+    return cases_[static_cast<std::size_t>(idx)];
+  return default_;  // null if no default -> drop
+}
+
+void Switch::onValue(const StreamValue& sv) {
+  if (auto branch = route(sv)) branch->onValue(sv);  // the original value, unchanged
+}
+
+// ENC-1850: the selector is evaluated here, on the clock's thread, and gives
+// the branch `onValue` would have given at delivery (it reads only `sv`). A
+// pull branch is bound now, where the store is coherent with the clock; a push
+// branch's value travels with it, so its `onValue` is deferred with the clock.
+// ENC-1841: called once, at build, by a bucketing clock above this Switch.
+void Switch::declareAsOfLookback(std::int64_t lookbackNs) {
+  std::vector<std::shared_ptr<INode>> branches;
   {
     std::lock_guard<std::mutex> lk(mx_);
-    if (idx >= 0 && static_cast<std::size_t>(idx) < cases_.size())
-      branch = cases_[static_cast<std::size_t>(idx)];
-    else
-      branch = default_;  // null if no default -> drop
+    branches = cases_;
+    branches.push_back(default_);
   }
+  for (auto& b : branches)
+    if (b && b->samplesAtClock()) b->declareAsOfLookback(lookbackNs);
+}
 
-  if (branch) branch->onValue(sv);  // route the original value, unchanged
+std::function<void()> Switch::bindAtClock(const StreamValue& clock) {
+  auto branch = route(clock);
+  if (!branch) return {};
+  if (branch->samplesAtClock()) return branch->bindAtClock(clock);
+  return [branch = std::move(branch), clock]() { branch->onValue(clock); };
 }
 
 void Switch::shutdown() noexcept {

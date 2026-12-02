@@ -107,4 +107,15 @@ void AtomicAccessor::shutdown() noexcept {
   downstream_.reset();
 }
 
+// ENC-1764: see AtomicAccessor.hpp. Store first, then provider — the order
+// bindAtClock reads in.
+std::optional<bool> AtomicAccessor::warmupSatisfied() const noexcept {
+  try {
+    if (store_ && store_->get(symbol_, field_).has_value()) return true;
+    return AtomicProviderRegistry::tryResolve(symbol_, field_).has_value();
+  } catch (...) {
+    return false;
+  }
+}
+
 } // namespace krn

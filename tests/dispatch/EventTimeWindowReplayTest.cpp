@@ -306,6 +306,11 @@ TEST(EventTimeWindowReplay, OneTimerBehindAJoinStillBuilds) {
 // A timer shuts down the subtree it was built with: a Listener under its
 // "child" is unsubscribed on teardown (before, it stayed registered with the
 // Dispatcher — walked on every tick — after the request was gone).
+//
+// ENC-1854: a bare Listener beside the pulse's sample in the child's join is
+// refused (it pairs the bar with later values), and moving it behind a window
+// of its own meets ENC-1853's merge rule, so the Listener is the timer's child
+// itself — no join — which is all this pins.
 TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
@@ -315,9 +320,7 @@ TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
   rapidjson::Document d;
   d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,
-      "child":{"type":"Aggregate","arity":2,"inputs":[
-        {"type":"Listener","streamKey":"BTC","field":"qty"},
-        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})");
+      "child":{"type":"Listener","streamKey":"BTC","field":"qty"}}})");
   ASSERT_FALSE(d.HasParseError());
   const std::size_t before = disp.subscriptionCount();
   auto chain = tree::buildForRequest(d, deps, std::make_shared<Sink>());
@@ -331,6 +334,10 @@ TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
 // must still be clocked by the data. The clock walk used to see the sibling
 // Listener, call the whole input self-clocked and leave the timer dead (0
 // outputs; on master its wall-clock thread drove it).
+//
+// ENC-1854: a bare Listener beside the timer is now refused (it pairs a bar
+// with a value from after it), so each sibling is a Listener feeding a timer
+// of its own — it still holds the Listener the clock walk used to trip on.
 TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
   constexpr const char* kNested = R"({
     "key":1,"streamKey":"BTC","field":"px",
@@ -338,8 +345,14 @@ TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
       {"type":"Aggregate","arity":2,"inputs":[
         {"type":"BucketTime","ms":60000,
          "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
-        {"type":"Listener","streamKey":"BTC","field":"px"}]},
-      {"type":"Listener","streamKey":"BTC","field":"px"}]}})";
+        {"type":"Chain","stages":[
+          {"type":"Listener","streamKey":"BTC","field":"px"},
+          {"type":"BucketTime","ms":60000,
+           "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}]},
+      {"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"BucketTime","ms":60000,
+         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}]}})";
   const auto out = replay(kNested, 0, 60 * kMinMs);
   EXPECT_FALSE(out.empty()) << "the nested BucketTime was never clocked";
 }

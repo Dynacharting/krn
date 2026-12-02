@@ -23,6 +23,8 @@
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/AtomicAccessor.hpp"
 #include "krn/nodes/BucketTime.hpp"
+#include "krn/nodes/GroupSplit.hpp"
+#include "krn/nodes/Tee.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/Responder.hpp"
 #include <gtest/gtest.h>
@@ -353,4 +355,30 @@ TEST(AsOfEventTime, AZeroLookbackKeepsOnlyTheNewestAndItsBase) {
   for (int i = 1; i <= 100; ++i) store.setAt("BTC", "vol", double(i), i * kMsNs);
   EXPECT_LE(store.versionCount("BTC", "vol"), 2u);
   EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 100 * kMsNs)), 100.0);
+}
+
+// The lookback reaches pull readers through every clock hop: a Tee's outputs
+// at build, and a GroupSplit's per-key children as each is built.
+TEST(AsOfEventTime, TheLookbackReachesReadersThroughATeeAndAGroupSplit) {
+  AtomicStore store;
+  auto vol = std::make_shared<AtomicAccessor>("BTC", "vol", &store, nullptr);
+  auto tee = std::make_shared<Tee>(std::vector<std::shared_ptr<INode>>{vol});
+  BucketTime overTee(std::chrono::milliseconds(60'000), tee);
+  EXPECT_EQ(store.lookbackNs("BTC", "vol"), 60'000 * kMsNs);
+
+  GroupSplitChildClock cc;
+  cc.samplesAtClock = true;
+  auto gs = std::make_shared<GroupSplit>(
+      [&store](const std::string&) {
+        return std::make_shared<AtomicAccessor>("ETH", "oi", &store, nullptr);
+      },
+      /*deliverToChild=*/true, cc);
+  BucketTime overSplit(std::chrono::milliseconds(60'000), gs, false,
+                       std::chrono::milliseconds(7'000));
+  EXPECT_EQ(store.lookbackNs("ETH", "oi"), -1) << "no child yet";
+  (void)overSplit.bindAtClock(StreamValue{"ETH", 1.0, 0, kT0Ms * kMsNs});
+  EXPECT_EQ(store.lookbackNs("ETH", "oi"), 7'000 * kMsNs)
+      << "the key's child got the lookback when it was built";
+  overTee.shutdown();
+  overSplit.shutdown();
 }

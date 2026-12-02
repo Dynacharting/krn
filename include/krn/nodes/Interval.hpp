@@ -69,6 +69,8 @@ public:
   bool samplesAtClock() const noexcept override { return childSamplesAtClock_; }
   std::function<void()> bindAtClock(const StreamValue& clock) override;
   bool bindAdvancesClock() const noexcept override { return true; }
+  // ENC-1854: a value only moves the clock; a bucket is handed on later.
+  bool withholdsValue() const noexcept override { return true; }
 
 private:
   const std::int64_t periodMs_;
