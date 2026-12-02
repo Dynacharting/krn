@@ -1844,6 +1844,26 @@ void markHandsOutLate(const krn::tree::Deps& deps) {
   if (deps.handOut) deps.handOut->markLate();
 }
 
+// ENC-1857: a WINDOW node `type` (spec `v`) hands its output on late. Whether
+// that output carries a bucket key a join can pair it by is read from the
+// type's own output-key declaration (an event-time key), so a new window type
+// gets this from the one registration it already makes. No declaration, or
+// one naming no event-time key (`Interval`), is unkeyed.
+void markWindowHandsOut(const krn::tree::Deps& deps, const char* type,
+                        const rapidjson::Value& v) {
+  if (!deps.handOut) return;
+  bool keyed = false;
+  if (auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type)) {
+    try {
+      for (const auto& k : decl(v)) keyed = keyed || k.eventTime;
+    } catch (...) {
+      keyed = false;   // a failed declaration only refuses more
+    }
+  }
+  if (keyed) deps.handOut->markLate();
+  else       deps.handOut->markLateUnkeyed();
+}
+
 void markHandsOutCurrent(const krn::tree::Deps& deps) {
   if (deps.handOut) deps.handOut->markCurrent();
 }
@@ -1894,15 +1914,62 @@ void checkJoin(const krn::tree::JoinCensus::Join& j) {
     "(ENC-1854).");
 }
 
+// ENC-1857 / chart-fill D-f, D-k, D-g — a join over late inputs pairs them by
+// bucket key: Pack keeps each field's values per `bucketStartMs` and assembles
+// bucket N's record from every field's value for N. A window that stamps no
+// bucket (`Interval`) gives the join nothing to pair by, so the join takes its
+// LATEST value, and which bucket that is depends on when its clock last moved:
+//   * on another clock (an Interval behind its own Listener) it may already
+//     have closed bucket N+1 when the other window hands N on — look-ahead.
+//     The ticket's repro read bar 0 as 1035004 where it is 1035003;
+//   * on the same clock it is N or N-1 by the join's input order (a 1 s
+//     Interval beside a 60 s BucketTime read bar 0 as 1035002), and bar N's
+//     keyed record can carry bar N-1's value under N's key, corrected only by
+//     an unkeyed record no keyed consumer files under N.
+// Refused, whatever the clocks: put every window input of a join on a window
+// that stamps its bucket (BucketTime instead of Interval). The keyed form on
+// another grid is already refused by the output-key flow (two event-time keys
+// in one output).
+void checkUnkeyedWindowInJoin(const krn::tree::JoinCensus::Join& j) {
+  if (j.inputs.size() < 2) return;
+  const std::string* unkeyed = nullptr;
+  const std::string* other   = nullptr;
+  std::size_t late = 0;
+  for (const auto& [name, mark] : j.inputs) {
+    if (!mark || !mark->late) continue;
+    ++late;
+    if (mark->lateUnkeyed && !unkeyed) unkeyed = &name;
+    else if (!other)                   other   = &name;
+  }
+  if (!unkeyed || late < 2) return;
+  throw LookAheadRefused(j.type + ": input '" + *unkeyed + "' is handed on by a "
+    "window that stamps no bucket key ('Interval'), beside input '" +
+    (other ? *other : std::string("?")) + "', also handed on by a window. A join "
+    "pairs window outputs by bucket key; with no key it can only take the "
+    "unkeyed input's latest value, whose bucket depends on when its clock last "
+    "moved and on the join's input order — on another clock, one after bar N "
+    "(look-ahead, chart-fill D-f); on the same clock, N or N-1, filed under the "
+    "wrong key (D-k, D-g). Refused rather than approximated (ENC-1857): use "
+    "'BucketTime' (the same pulse, stamped with its bucket) for every window "
+    "input of the join, on the same period.");
+}
+
 void checkJoins(const krn::tree::JoinCensus& c) {
-  for (const auto& j : c.joins) checkJoin(j);
+  for (const auto& j : c.joins) {
+    checkJoin(j);
+    checkUnkeyedWindowInJoin(j);   // ENC-1857
+  }
 }
 
 // A fan-in's inputs are built: check it now, or once every `Let` producer is
 // built when a build-wide census is collecting.
 void recordJoin(const krn::tree::Deps& deps, krn::tree::JoinCensus::Join j) {
-  if (deps.joins) deps.joins->joins.push_back(std::move(j));
-  else            checkJoin(j);
+  if (deps.joins) {
+    deps.joins->joins.push_back(std::move(j));
+  } else {
+    checkJoin(j);
+    checkUnkeyedWindowInJoin(j);   // ENC-1857
+  }
 }
 
 // What a GroupSplit's probe child is built into. It answers the clock
@@ -1973,8 +2040,9 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
     if (deps.handOut) {
-      if (probeMark->late)    deps.handOut->markLate();
-      if (probeMark->current) deps.handOut->markCurrent();
+      if (probeMark->late)        deps.handOut->markLate();
+      if (probeMark->lateUnkeyed) deps.handOut->markLateUnkeyed();   // ENC-1857
+      if (probeMark->current)     deps.handOut->markCurrent();
     }
     if (deps.joins)
       for (auto& j : probeCensus->joins) deps.joins->joins.push_back(std::move(j));

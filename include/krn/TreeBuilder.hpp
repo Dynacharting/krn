@@ -77,14 +77,27 @@ namespace tree {
   // Every other builder copies `Deps`, so a new pass-through or push type
   // needs no change. A new type that DELAYS its output must mark late and
   // answer `withholdsValue`.
+  //
+  // ENC-1857: a join pairs late inputs by their bucket key (`bucketStartMs`).
+  // A window that stamps NO bucket (`Interval`, or any type whose output-key
+  // declaration names no event-time key) also marks `lateUnkeyed`: the join
+  // can only take its latest value, whose bucket depends on the clock and on
+  // the join's input order. Beside another late input it is refused.
   struct HandOut {
     bool late{false};
     bool current{false};
+    bool lateUnkeyed{false};   // ENC-1857: handed on by a window with no bucket key
     std::vector<std::shared_ptr<HandOut>> feeds;   // reached by this one's values
     void markLate() {
       if (late) return;
       late = true;
       for (auto& f : feeds) if (f) f->markLate();
+    }
+    void markLateUnkeyed() {
+      markLate();
+      if (lateUnkeyed) return;
+      lateUnkeyed = true;
+      for (auto& f : feeds) if (f) f->markLateUnkeyed();
     }
     void markCurrent() {
       if (current) return;
