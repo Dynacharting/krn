@@ -89,9 +89,11 @@ Result run(const char* json, const std::vector<Tick>& ticks) {
   for (const Tick& t : ticks) {
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
-    for (const auto& [name, v] : t.fields)
-      payload->AddMember(rapidjson::Value(name.c_str(), payload->GetAllocator()), v,
-                         payload->GetAllocator());
+    for (const auto& [name, v] : t.fields) {
+      rapidjson::Value k(name.c_str(), payload->GetAllocator());
+      rapidjson::Value val(v);
+      payload->AddMember(k, val, payload->GetAllocator());
+    }
     Event ev;
     ev.symbol      = t.symbol;
     ev.payload     = payload;
