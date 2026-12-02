@@ -158,3 +158,79 @@ TEST(ProbeENC1869, FuzzCrossSymbolBigLateness) {
   int f = fuzz(bars("ETH", 300'000), "ETH", 300'000, 250'000, 13000, 2000, true);
   EXPECT_EQ(f, 0) << f << " / 2000 mismatches";
 }
+
+#include "krn/nodes/AtomicAccessor.hpp"
+#include "krn/nodes/BucketTime.hpp"
+#include "krn/nodes/Tee.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+namespace {
+struct CountNode final : INode {
+  std::map<std::int64_t, int> perBucket;
+  std::mutex m;
+  void onValue(const StreamValue& sv) override { std::lock_guard g(m); ++perBucket[sv.bucketStartMs]; }
+  void shutdown() noexcept override {}
+};
+struct Sink final : INode { void onValue(const StreamValue&) override {} void shutdown() noexcept override {} };
+
+std::map<std::int64_t, int> pushPulses(bool straggleOrder) {
+  AtomicStore store;
+  auto acc = std::make_shared<AtomicAccessor>("BTC", "vol", &store, std::make_shared<Sink>());
+  auto cnt = std::make_shared<CountNode>();
+  auto tee = std::make_shared<Tee>(std::vector<std::shared_ptr<INode>>{acc, cnt});
+  BucketTime bt(std::chrono::milliseconds(60'000), tee);
+  auto px = [&](std::int64_t ms) { bt.onValue(StreamValue{"BTC", 1.0, 0, (kT0Ms + ms) * kMsNs}); };
+  auto vol = [&](std::int64_t ms, double v) { store.setAt("BTC", "vol", v, (kT0Ms + ms) * kMsNs); };
+  vol(0, 1); px(0);
+  if (!straggleOrder) vol(50'000, 5);
+  px(55'000); px(60'000);
+  if (straggleOrder) vol(50'000, 5);
+  px(120'000);
+  bt.shutdown();
+  return cnt->perBucket;
+}
+}  // namespace
+
+TEST(ProbeENC1869, TeePushOutputGetsExtraPulsesFromVolOnlyStraggler) {
+  auto live = pushPulses(true);
+  auto fill = pushPulses(false);
+  std::ostringstream o;
+  for (auto& [k, n] : live) o << (k - kT0Ms) / 1000 << "s:" << n << " ";
+  o << " | fill: ";
+  for (auto& [k, n] : fill) o << (k - kT0Ms) / 1000 << "s:" << n << " ";
+  EXPECT_EQ(live, fill) << o.str();
+}
+
+// Stress: concurrent sampled writes (other thread), clock values, and
+// BucketTime construction/destruction on the same watched key.
+TEST(ProbeENC1869, StressConcurrentWritesClockAndTeardown) {
+  AtomicStore store;
+  std::atomic<bool> stop{false};
+  auto acc0 = std::make_shared<AtomicAccessor>("ETH", "vol", &store, std::make_shared<Sink>());
+  auto bt0 = std::make_shared<BucketTime>(std::chrono::milliseconds(1'000), acc0, false,
+                                          std::chrono::milliseconds(50'000));
+  std::atomic<std::int64_t> now{1'000'000};
+  std::thread clock([&] {
+    while (!stop) { auto t = now.fetch_add(7); bt0->onValue(StreamValue{"BTC", 1.0, 0, (kT0Ms + t) * kMsNs}); }
+  });
+  std::thread writer([&] {
+    std::mt19937 rng(1);
+    while (!stop) { auto t = now.load() - (rng() % 40'000); store.setAt("ETH", "vol", double(t), (kT0Ms + t) * kMsNs); }
+  });
+  std::thread churn([&] {
+    while (!stop) {
+      auto a = std::make_shared<AtomicAccessor>("ETH", "vol", &store, std::make_shared<Sink>());
+      auto b = std::make_shared<BucketTime>(std::chrono::milliseconds(1'000), a, true,
+                                            std::chrono::milliseconds(50'000));
+      b->onValue(StreamValue{"BTC", 1.0, 0, (kT0Ms + now.load()) * kMsNs});
+      b->shutdown();
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(4));
+  stop = true;
+  clock.join(); writer.join(); churn.join();
+  bt0->shutdown();
+  SUCCEED();
+}
