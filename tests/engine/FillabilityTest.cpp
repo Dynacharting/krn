@@ -954,11 +954,67 @@ TEST(FillabilityTest, WithdrawnReplayableProviderIsRefusedUntilRegisteredAgain) 
   EXPECT_NE(a.refusals[0].reason.find("not registered"), std::string::npos)
       << a.refusals[0].reason;
 
-  AtomicProviderRegistry::registerNamespace(ns, fn,
+  registerAsOfProvider(ns, 1.0,
       krn::engine::ComponentFillFn{[](const krn::util::Config&) {
         return FillDeclaration::replayableWith();
       }});
   EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+
+  AtomicProviderRegistry::forgetNamespaceForTest(ns);
+}
+
+// ---------------------------------------------------------------------------
+// ENC-1892 — a provider is fillable only when it is declared replayable AND
+// implements the as-of lookup. Declared replayable without one, a bar would
+// read its newest value during a fill: look-ahead. Refused, naming it.
+TEST(FillabilityTest, ReplayableProviderWithoutAsOfLookupIsRefusedAndNamed) {
+  ScopedComputers computers;
+  ScopedProvider  provider(uniqueName("fillns"), /*withAsOf=*/false);
+  AtomicProviderRegistry::declareFill(provider.ns(), FillDeclaration::replayableWith());
+  ASSERT_FALSE(AtomicProviderRegistry::hasAsOf(provider.ns()));
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+                      "node":{"type":"AtomicAccessor","field":")" + provider.ns() + R"(.x"}})");
+
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_FALSE(a.fillable());
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "atomic provider '" + provider.ns() + "'");
+  EXPECT_EQ(a.refusals[0].path, "node");
+  EXPECT_NE(a.refusals[0].reason.find("as-of lookup"), std::string::npos)
+      << a.refusals[0].reason;
+}
+
+// Every registration form that declares replayable without an as-of lookup is
+// refused; the one-step form with both is the control.
+TEST(FillabilityTest, EveryWayToDeclareReplayableWithoutAsOfIsRefused) {
+  ScopedComputers computers;
+  const std::string ns = uniqueName("fillns");
+  auto rq = parse(bookTree(ns));
+  const krn::engine::ComponentFillFn replayable{[](const krn::util::Config&) {
+    return FillDeclaration::replayableWith();
+  }};
+  auto plain = [](const std::string&, const std::string&) { return 1.0; };
+
+  // registerNamespace(ns, fn, fill)
+  AtomicProviderRegistry::registerNamespace(ns, plain, replayable);
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable()) << "fn + fill";
+  // registerNamespace(ns, fn, {} as-of, fill)
+  AtomicProviderRegistry::registerNamespace(
+      ns, plain, AtomicProviderRegistry::AsOfProviderFn{}, replayable);
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable()) << "fn + empty asOf + fill";
+  // registerNamespace(ns, fn) then declareFill
+  AtomicProviderRegistry::registerNamespace(ns, plain);
+  AtomicProviderRegistry::declareFill(ns, FillDeclaration::replayableWith());
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable()) << "fn, then declareFill";
+  // A fillable provider replaced by one with no as-of lookup, then declared.
+  registerAsOfProvider(ns, 1.0, replayable);
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable()) << "control: both";
+  AtomicProviderRegistry::registerNamespace(ns, plain);
+  AtomicProviderRegistry::declareFill(ns, FillDeclaration::replayableWith());
+  EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable()) << "replaced without asOf";
+  // Registering the as-of lookup is the only difference.
+  registerAsOfProvider(ns, 1.0, replayable);
+  EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable()) << "control: both again";
 
   AtomicProviderRegistry::forgetNamespaceForTest(ns);
 }
