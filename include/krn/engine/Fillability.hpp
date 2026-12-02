@@ -70,6 +70,13 @@ struct FillAnalysis {
   // windows until `WarmupLedger::status().satisfied()` at the region's lower
   // edge (decision A, 2026-12-01). Buckets it cannot warm before the data runs
   // out are answered as no data (D-p, Nick 18:59Z).
+  //
+  // ENC-1839: the ledger is no longer the whole answer. Every value also
+  // carries `StreamValue::warm`, and the evaluator keeps only warm outputs and
+  // widens while any region bucket holds a cold one (krn-data ENC-1901). The
+  // ledger still covers a bucket that is SILENT because a node upstream was
+  // cold (a pull read with no value yet, a filter on a cold value), which no
+  // output can mark.
   bool                      nodesReportWarmup { false };
 
   // ENC-1865 — the union of the L1 sources (`FillDeclaration::l1Sources`)
