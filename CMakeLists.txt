@@ -494,6 +494,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/RollupLatenessTest.cpp
     tests/dispatch/TimerThroughTeeTest.cpp
     tests/dispatch/TimerThroughRouterTest.cpp
+    tests/dispatch/UnkeyedWindowInJoinTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp
     tests/dispatch/WatermarkReplayTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp

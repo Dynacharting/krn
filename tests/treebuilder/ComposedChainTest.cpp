@@ -914,7 +914,7 @@ TEST_F(ComposedChain, LetBoundPullOnlyJoinIsClocked) {
 
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
-  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
+  try { chain = tree::buildForRequest(d, deps_, sink); } catch (const std::exception& e) { FAIL() << e.what(); }
 
   tick("AAPL", {{"lastPrice", 1.0}});
   pool_->drain();
@@ -979,7 +979,7 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
-  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
+  try { chain = tree::buildForRequest(d, deps_, sink); } catch (const std::exception& e) { FAIL() << e.what(); }
 
   for (int n = 0; n < 4; ++n)
     tick("AAPL", {{"ask", 10.0 + n}, {"lastPrice", 99.0}},
@@ -1034,7 +1034,7 @@ TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
   ASSERT_FALSE(d.HasParseError());
   auto sink = std::make_shared<Sink>();
   tree::BuiltChain chain;
-  ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps_, sink));
+  try { chain = tree::buildForRequest(d, deps_, sink); } catch (const std::exception& e) { FAIL() << e.what(); }
 
   for (int n = 0; n < 10; ++n)
     tick("AAPL", {{"bb", 1.0 + n}, {"lastPrice", 99.0}}, kT0Ns + n * kSecondNs);
