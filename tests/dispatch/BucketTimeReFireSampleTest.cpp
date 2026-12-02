@@ -103,9 +103,13 @@ TEST(BucketTimeReFireSample, AReFiredBucketNeverReadsALaterBucketsValue) {
     "node":{"type":"BucketTime","ms":60000,"latenessMs":60000,
             "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}})";
   const auto out = run(kTree, kTicks);
+  int bucket0 = 0;
   for (const auto& o : out) {
     if (o.bucketStartMs != kT0Ms) continue;
+    ++bucket0;
     EXPECT_EQ(o.value, 5003.0)
         << "bucket 0 read " << o.value << ", a value from after its own minute";
   }
+  // Not vacuous: bucket 0 fired at its close AND again for the straggler.
+  EXPECT_EQ(bucket0, 2) << "expected bucket 0's close and its re-fire";
 }
