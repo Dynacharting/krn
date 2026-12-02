@@ -496,9 +496,15 @@ void registerBuiltinFillDeclarations() {
     d.buildsLazily = true;
     NodeTypeRegistry::declareFill(t, d);
   }
-  for (const char* t : {"VectorReducer", "Field", "Expr", "Filter", "Switch", "Tee",
-                        "Chain", "Ref", "Let"})
+  for (const char* t : {"VectorReducer", "Field", "Expr", "Tee", "Chain", "Ref", "Let"})
     NodeTypeRegistry::declareFill(t, FillDeclaration::replayableWith());
+  // ENC-1839: they decide by the value, so a cold one can be dropped where
+  // live keeps it, with no mark left (refused alongside history; see finish).
+  for (const char* t : {"Filter", "Switch"}) {
+    auto d = FillDeclaration::replayableWith();
+    d.dropsByValue = true;
+    NodeTypeRegistry::declareFill(t, d);
+  }
 }
 
 // ---------- WarmupLedger ----------
