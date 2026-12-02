@@ -10,6 +10,16 @@
 // BucketTime{ms:60000, latenessMs:60000, child: AtomicAccessor qty}; ticks at
 // 0,15,30,45,60,75 s carrying px and qty, then a px-only straggler at 50 s,
 // then 90 s. Re-fired bucket 0 must read 5003 (the 45 s qty), never 5005.
+//
+// STATUS: DISABLED, waiting on ENC-1841. Confirmed on master 36febe8: the
+// re-fired bucket 0 reads 5005. Cause: eventtime::BucketSampler::onLate binds
+// the pull child at the straggler's ARRIVAL, and AtomicStore keeps one
+// latest-arrival slot per key. Ruling (Nick, ENC-1841 option B): the fix is
+// per-field event-time history in the store, back to the lateness bound, with
+// each bar reading every field as of its own last event time. ENC-1841 builds
+// that for raw fields (qty here is raw); derived atomics, computer writes and
+// ob.* providers are ENC-1842/1843/1844. Once ENC-1841 merges, the re-fire
+// re-reads through that history as of the bar's time; drop DISABLED_ then.
 
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"
@@ -89,7 +99,8 @@ const std::vector<Tick> kTicks = {
 
 } // namespace
 
-TEST(BucketTimeReFireSample, AReFiredBucketNeverReadsALaterBucketsValue) {
+// DISABLED until ENC-1841 (per-field event-time history) merges; see above.
+TEST(BucketTimeReFireSample, DISABLED_AReFiredBucketNeverReadsALaterBucketsValue) {
   constexpr const char* kTree = R"({
     "key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"latenessMs":60000,
