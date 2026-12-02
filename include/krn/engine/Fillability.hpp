@@ -59,6 +59,11 @@ struct FillAnalysis {
   //     Node counts are NOT in it (they are values at a node's input, which
   //     cannot be planned; see `reportsWarmup`).
   //
+  // ENC-1904: a computer that declares its outputs per field
+  // (`FillDeclaration::outputsDeclared`) contributes only the largest depth
+  // among the listed fields the tree reads, and nothing when it reads none;
+  // one that does not contributes its single `depth` to every tree.
+  //
   // Summing everything, parallel branches included, can only over-warm,
   // whatever the tree's shape; knowing which branches are parallel would mean
   // knowing each node type's shape. Inefficiency is accepted in v1 (SPEC D-l).

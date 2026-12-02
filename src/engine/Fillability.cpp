@@ -92,6 +92,10 @@ struct Walk {
 
   std::set<std::string> streams;
   std::set<std::string> refusedComponents;   // one refusal per component
+  // ENC-1904: every atomic key a node of the tree reads (`reads`), so a
+  // computer that declares its outputs per field adds only the warm-up of the
+  // fields this tree reads.
+  std::set<std::string> readKeys;
 
   // A node "holds history" when it declares a span or a count, or reports its
   // warm-up. ENC-1839: such a node must carry the warm/cold flag
@@ -275,7 +279,10 @@ struct Walk {
     if (d.buildsLazily) lazyNodes.push_back({type, path});
     if (d.dropsByValue) valueDroppers.push_back({type, path});
     for (const auto& s : d.streams) streams.insert(s);
-    for (const auto& k : d.reads) readKey(k, path);
+    for (const auto& k : d.reads) {
+      readKeys.insert(k);
+      readKey(k, path);
+    }
   }
 
   // Generic descent: any object with a string `type` is a node; every member
@@ -335,7 +342,26 @@ struct Walk {
         continue;
       }
       if (!addL1Sources(d, culprit, "")) continue;
-      planned += d.depth;
+      if (!d.outputsDeclared) {
+        // The fallback: one per-computer warm-up, applied to every tree.
+        planned += d.depth;
+        continue;
+      }
+      // ENC-1904 (chart-fill SPEC D-p): the computer declared its outputs per
+      // field, completely. Only the fields this tree reads warm it up — their
+      // largest need, as they are met over one stream of records — and a tree
+      // that reads none of them (a raw-price tree) waits for nothing here.
+      HistoryDepth need;
+      bool defect = false;
+      for (const auto& o : d.outputDepths) {
+        if (o.field.empty()) {
+          refuseComponentOnce(culprit, "", "it declares an empty output field name");
+          defect = true;
+          break;
+        }
+        if (readKeys.contains(o.field)) need = HistoryDepth::larger(need, o.depth);
+      }
+      if (!defect) planned += need;
     }
   }
 
