@@ -718,6 +718,9 @@ public:
     // answer cannot go stale.
     for (const auto& w : clockTargets_) {
       if (auto t = w.lock()) {
+        // ENC-1850: only the clock targets are handed the clock value, so
+        // only they can read behind it.
+        if (t->readsBehindClock()) anyTargetReadsBehindClock_ = true;
         if (t->samplesAtClock()) {
           anyTargetSamplesAtClock_ = true;
           // ENC-1761: a bound target that is itself a timer makes this hop
@@ -730,6 +733,9 @@ public:
 
   bool bindAdvancesClock() const noexcept override {
     return anyBoundTargetAdvancesClock_;
+  }
+  bool readsBehindClock() const noexcept override {
+    return anyTargetReadsBehindClock_;
   }
 
   void onValue(const krn::StreamValue& sv) override {
@@ -804,6 +810,7 @@ private:
   const std::vector<std::weak_ptr<krn::INode>>   clockTargets_;  // the clock's fan-out
   bool                                           anyTargetSamplesAtClock_{false};
   bool                                           anyBoundTargetAdvancesClock_{false};
+  bool                                           anyTargetReadsBehindClock_{false};
   std::atomic<bool>                              stopping_{false};
 };
 
@@ -1083,7 +1090,14 @@ class ChainRoot final : public krn::INode {
 public:
   explicit ChainRoot(std::vector<std::shared_ptr<krn::INode>> stagesUpstreamFirst)
     : head_(stagesUpstreamFirst.front()),
-      stages_(std::move(stagesUpstreamFirst)) {}
+      stages_(std::move(stagesUpstreamFirst)) {
+    for (std::size_t i = 0; i < stages_.size(); ++i) {
+      const auto& s = stages_[i];
+      if (!s) continue;
+      if (s->readsBehindClock() || (i > 0 && s->samplesAtClock()))
+        readsBehindClock_ = true;
+    }
+  }
 
   void onValue(const krn::StreamValue& sv) override { head_->onValue(sv); }
 
@@ -1097,6 +1111,11 @@ public:
   bool bindAdvancesClock() const noexcept override {
     return head_->bindAdvancesClock();
   }
+  // ENC-1850: a value handed to the head reaches every later stage through
+  // the stage before it, never through a clock. So a later stage that reads
+  // the store reads when its predecessor delivers, not at the clock — and so
+  // does anything a later stage hands it on to. Decided at construction.
+  bool readsBehindClock() const noexcept override { return readsBehindClock_; }
 
   void shutdown() noexcept override {
     std::vector<std::shared_ptr<krn::INode>> stages;
@@ -1110,6 +1129,7 @@ public:
 
 private:
   const std::shared_ptr<krn::INode>        head_;
+  bool                                     readsBehindClock_{false};
   std::mutex                               mx_;
   std::vector<std::shared_ptr<krn::INode>> stages_;   // upstream first
 };
@@ -1237,16 +1257,7 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
       "specs/2026-09-20-krn-join-correctness section 5 Q3).");
 
   if (const auto* builder = krn::engine::NodeTypeRegistry::find(type)) {
-    auto built = (*builder)(v, defaultStreamKey, deps, downstream);
-    // ENC-1850 (chart-fill D-f): inside a timer's child, a node that hands
-    // values to a pull downstream without binding it (`Expr` before an
-    // `AtomicAccessor`) makes that downstream read at the bucket's hand-out —
-    // look-ahead. Record it; the timer refuses. See `Deps::offClockFeeder`.
-    if (deps.offClockFeeder && deps.offClockFeeder->empty() && built &&
-        downstream && built != downstream && downstream->samplesAtClock() &&
-        !built->samplesAtClock())
-      *deps.offClockFeeder = type;
-    return built;
+    return (*builder)(v, defaultStreamKey, deps, downstream);
   }
   throw std::runtime_error("TreeBuilder: unknown node type '" + type + "'");
 }
@@ -1591,52 +1602,71 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
 
 } // namespace krn::tree
 
-// ENC-1850 (chart-fill D-f) — the timer side of `Deps::offClockFeeder`.
+// ENC-1850 (chart-fill D-f) — the builder side of `INode::readsBehindClock`.
 namespace {
 
-// Build a timer's child with `offClockFeeder` armed, so `buildOne` can record
-// a node in it that feeds a pull node without binding it. No child: the timer
-// pulses its downstream directly, and binds it when it samples.
-std::shared_ptr<krn::INode> buildTimerChild(const rapidjson::Value&     v,
-                                            const std::string&          defaultStreamKey,
-                                            const krn::tree::Deps&      deps,
-                                            std::shared_ptr<krn::INode> downstream,
-                                            std::string&                offClockFeeder) {
-  if (!v.HasMember("child")) return downstream;
-  krn::tree::Deps childDeps = deps;
-  childDeps.offClockFeeder = &offClockFeeder;
-  return krn::tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
-}
-
-// A timer samples a pull node at the clock only if the node is on its bind
-// path — directly, or through clock hops (Tee, Switch, GroupSplit, a Chain's
-// head, a fan-in's clocked inputs). A pull node fed by anything else (an
-// `Expr`, a `Worker`, a `Filter`, a `Listener`) is handed the pulse when the
-// bucket is handed out, which is when the NEXT bucket's first tick is already
-// in the store. Binding through that feeder would mean evaluating it on the
+// A timer samples a store reader at the clock only when the reader is on its
+// bind path — directly, or through clock hops (Tee, Switch, GroupSplit, a
+// Chain's head, a fan-in's clocked inputs). A reader reached any other way is
+// handed a value when the bucket is handed out, which is when the NEXT
+// bucket's first value is already in the store. Two such placements:
+//   * inside the child, behind a stage (`Chain[Expr, AtomicAccessor]`) — the
+//     child answers `readsBehindClock()`;
+//   * after the timer: everything the child emits is delivered at hand-out,
+//     so a `downstream` that reads the store (`Chain[BucketTime{...},
+//     AtomicAccessor]`) reads late — unless the timer has no child, in which
+//     case it binds that downstream itself.
+// Binding through the stage before the reader would evaluate it on the
 // ingress thread — the inline-the-DAG design `INode::samplesAtClock`'s
 // adjacency rule exists to refuse — so the tree is refused instead.
-void refuseOffClockFeeder(const char* timer, const std::string& feeder) {
-  if (feeder.empty()) return;
+void refuseReadBehindClock(const char*                        timer,
+                           const std::shared_ptr<krn::INode>& child,
+                           const std::shared_ptr<krn::INode>& downstream) {
+  const bool inChild = child && child->readsBehindClock();
+  const bool after   = child && downstream && child != downstream &&
+                       (downstream->samplesAtClock() || downstream->readsBehindClock());
+  if (!inChild && !after) return;
   throw std::invalid_argument(std::string(timer) +
-    ": a '" + feeder + "' in its child feeds a node that reads the store at "
-    "the clock (an 'AtomicAccessor'), but is not itself on the timer's bind "
-    "path, so that node would read the store when the bucket is handed out — "
-    "after the next bucket's first value was written (look-ahead, chart-fill "
-    "D-f). Put the reader where the timer binds it: directly as the child, at "
-    "the head of a 'Chain', or as a branch of a 'Tee', 'Switch' or "
-    "'GroupSplit' (ENC-1850).");
+    (inChild ? ": its child hands a value to a node that reads the store (an "
+               "'AtomicAccessor') through a stage before it"
+             : ": the node after it reads the store (an 'AtomicAccessor') and is "
+               "fed by the timer's child") +
+    ", not by the timer's clock, so that node would read the store when the "
+    "bucket is handed out — after the next bucket's first value was written "
+    "(look-ahead, chart-fill D-f). Put the reader where the timer binds it: "
+    "directly as the child, at the head of a 'Chain', or as a branch of a "
+    "'Tee', 'Switch' or 'GroupSplit' (ENC-1850).");
 }
+
+// What a GroupSplit's probe child is built into. It answers the clock
+// predicates exactly as the real downstream does — so the probe's own answers
+// (a childless timer binds its downstream) are the real child's — and does
+// nothing else: the probe's shutdown must never reach the request's real
+// downstream (a Let's consumer Tee shuts its consumers down).
+class ProbeDownstream final : public krn::INode {
+public:
+  explicit ProbeDownstream(const std::shared_ptr<krn::INode>& real)
+    : samples_(real && real->samplesAtClock()),
+      advances_(real && real->bindAdvancesClock()),
+      behind_(real && real->readsBehindClock()) {}
+  void onValue(const krn::StreamValue&) override {}
+  void shutdown() noexcept override {}
+  bool samplesAtClock() const noexcept override { return samples_; }
+  std::function<void()> bindAtClock(const krn::StreamValue&) override { return {}; }
+  bool bindAdvancesClock() const noexcept override { return advances_; }
+  bool readsBehindClock() const noexcept override { return behind_; }
+private:
+  const bool samples_, advances_, behind_;
+};
 
 // A GroupSplit builds its child per key, lazily, so it cannot ask a child
 // whether it samples at the clock when it is constructed. Every key's child is
 // built from the same JSON and has the same shape, so build ONE in a sandbox —
 // its own store, a pool-less Dispatcher of its own, no strand — ask it, and
-// shut it down. Nothing it builds touches the request's store or Dispatcher.
-// The probe keeps `offClockFeeder`, so a timer above the split sees an
-// off-clock read inside the child at build time. A child that does not build
-// probes as "not a hop", which is what it was before; the real build for a key
-// then throws where it always did.
+// shut it down. Nothing it builds touches the request's store, Dispatcher or
+// downstream (`ProbeDownstream`). A child that does not build probes as "not a
+// hop", which is what it was before; the real build for a key then throws
+// where it always did.
 krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpec,
                                             const std::string&          defaultStreamKey,
                                             const krn::tree::Deps&      deps,
@@ -1651,23 +1681,19 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
   probeDeps.bindingScope = nullptr;
 
   krn::GroupSplit::ChildClock out;
-  std::string probeFeeder;
   std::shared_ptr<krn::INode> probe;
   try {
-    // Record into a local first: a probe that fails to build must not leave
-    // a half-recorded verdict behind.
-    if (deps.offClockFeeder) probeDeps.offClockFeeder = &probeFeeder;
-    probe = krn::tree::buildOne(childSpec, defaultStreamKey, probeDeps, downstream);
+    probe = krn::tree::buildOne(childSpec, defaultStreamKey, probeDeps,
+                                std::make_shared<ProbeDownstream>(downstream));
   } catch (...) {
     return out;
   }
   if (probe) {
     out.samplesAtClock    = probe->samplesAtClock();
     out.bindAdvancesClock = probe->bindAdvancesClock();
+    out.readsBehindClock  = probe->readsBehindClock();
     probe->shutdown();
   }
-  if (deps.offClockFeeder && deps.offClockFeeder->empty() && !probeFeeder.empty())
-    *deps.offClockFeeder = probeFeeder;
   return out;
 }
 
@@ -1728,17 +1754,18 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_INTERVAL_MS)
         throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
 
-      std::string offClockFeeder;
-      auto child = buildTimerChild(v, defaultStreamKey, deps, downstream,
-                                   offClockFeeder);
+      auto child = downstream;
+      if (v.HasMember("child"))
+        child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
       // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
       // values carry the event time that moves this Interval's clock.
-      // The constructor refuses a timer on its bind path (ENC-1761). The child
-      // is already built — and may hold Listeners subscribed to the
-      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      // The constructor refuses a timer on its bind path (ENC-1761), and a
+      // reader behind its clock is refused here (ENC-1850). The child is
+      // already built — and may hold Listeners subscribed to the Dispatcher —
+      // so tear it down before the refusal unwinds (ENC-1291).
       try {
-        refuseOffClockFeeder("Interval", offClockFeeder);
+        refuseReadBehindClock("Interval", child, downstream);
         return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
       } catch (...) {
@@ -1764,15 +1791,16 @@ void registerBuiltinNodeTypes() {
       // Read before the child is built, so a bad bound leaks no Listener.
       const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
 
-      std::string offClockFeeder;
-      auto child = buildTimerChild(v, defaultStreamKey, deps, downstream,
-                                   offClockFeeder);
+      auto child = downstream;
+      if (v.HasMember("child"))
+        child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
 
-      // The constructor refuses a timer on its bind path (ENC-1761). The child
-      // is already built — and may hold Listeners subscribed to the
-      // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
+      // The constructor refuses a timer on its bind path (ENC-1761), and a
+      // reader behind its clock is refused here (ENC-1850). The child is
+      // already built — and may hold Listeners subscribed to the Dispatcher —
+      // so tear it down before the refusal unwinds (ENC-1291).
       try {
-        refuseOffClockFeeder("BucketTime", offClockFeeder);
+        refuseReadBehindClock("BucketTime", child, downstream);
         return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));
@@ -2202,11 +2230,9 @@ void registerBuiltinNodeTypes() {
       auto childDoc = std::make_shared<rapidjson::Document>();
       childDoc->CopyFrom(v["child"], childDoc->GetAllocator());
 
-      // No binding scope outlives this builder (see the refusal above), and
-      // no timer's build does either (ENC-1850: the probe below carries it).
+      // No binding scope outlives this builder (see the refusal above).
       tree::Deps lazyDeps = deps;
-      lazyDeps.bindingScope   = nullptr;
-      lazyDeps.offClockFeeder = nullptr;
+      lazyDeps.bindingScope = nullptr;
 
       GroupSplit::Factory f =
         [childDoc, defaultStreamKey, lazyDeps, downstream](const std::string& sym) {

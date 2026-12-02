@@ -15,6 +15,7 @@ namespace krn {
 struct GroupSplitChildClock {
   bool samplesAtClock{false};
   bool bindAdvancesClock{false};
+  bool readsBehindClock{false};
 };
 
 // Fans an incoming StreamValue out to a per-key child node, constructed on first use.
@@ -54,6 +55,11 @@ public:
   std::function<void()> bindAtClock(const StreamValue& clock) override;
   bool bindAdvancesClock() const noexcept override {
     return samplesAtClock() && childClock_.bindAdvancesClock;
+  }
+  // A materialize-only child is never handed the value, so it cannot read
+  // behind it.
+  bool readsBehindClock() const noexcept override {
+    return deliverToChild_ && childClock_.readsBehindClock;
   }
 
 private:

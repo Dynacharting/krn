@@ -44,6 +44,8 @@ public:
   // True when a bound branch is itself a timer (or binds one): an enclosing
   // timer must refuse it (ENC-1761).
   bool bindAdvancesClock() const noexcept override { return anyBoundBranchAdvancesClock_; }
+  // Any branch may be handed the value, so any branch's answer.
+  bool readsBehindClock() const noexcept override { return anyBranchReadsBehindClock_; }
 
   std::size_t caseCount() const noexcept;
 
@@ -54,6 +56,7 @@ private:
 
   bool anyBranchSamplesAtClock_{false};
   bool anyBoundBranchAdvancesClock_{false};
+  bool anyBranchReadsBehindClock_{false};
   expr::Compiled sel_;
   std::vector<std::shared_ptr<INode>> cases_;
   std::shared_ptr<INode> default_;  // may be null

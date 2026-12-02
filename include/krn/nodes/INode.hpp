@@ -90,7 +90,7 @@ public:
   // picks the branch delivery would), `GroupSplit` (ENC-1850, routing reads
   // only the key) and a `Chain`'s head. Under an event-time timer a deeper
   // placement is not "its own semantics" but look-ahead (chart-fill D-f), so
-  // the timer's builder refuses one (`tree::Deps::offClockFeeder`).
+  // the timer's builder refuses one (`readsBehindClock` below).
   //
   // Measured reach in `tests/treebuilder/corpus_requests.json`: all 95
   // `AtomicAccessor` occurrences across the 272 entries sit at a bind point —
@@ -128,6 +128,18 @@ public:
   // timer bound that way loses the pulses it fires. So a timer refuses such a
   // child on its bind path (the build fails loudly instead of emitting nothing).
   virtual bool bindAdvancesClock() const noexcept { return false; }
+
+  // ENC-1850 (chart-fill D-f): true when a value handed to this node reaches a
+  // store reader (a node that `samplesAtClock`) that is NOT bound at the
+  // clock — it is fed by a stage before it (`Chain[Expr, AtomicAccessor]`,
+  // `Chain[AtomicAccessor, AtomicAccessor]`), so it reads when that stage
+  // delivers. Under an event-time timer that is the bucket's hand-out, after
+  // the next bucket's first value was written: look-ahead. A timer refuses a
+  // child that answers true. `ChainRoot` answers it from its stages; a clock
+  // hop forwards it from exactly the targets it hands the clock value to, so
+  // a subtree the value never reaches (a self-clocked fan-in input, a
+  // materialize-only GroupSplit child, a Let binding) is never asked.
+  virtual bool readsBehindClock() const noexcept { return false; }
 };
 
 } // namespace krn
