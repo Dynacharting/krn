@@ -341,3 +341,68 @@ TEST(JoinReSentBucket, AggregateWithAnUnkeyedInputKeepsTheBarrier) {
   EXPECT_EQ(t.sink->shown(), (std::vector<std::string>{
     "1@0", "10@0", "3@0", "20@0"}));
 }
+
+// Review finding (ENC-1847): a record re-emitted for a LATER key keeps an event
+// time inside that key, never the arriving value's. A downstream event-time
+// window places values by event time, so a wrong one lands in the wrong bucket.
+TEST(JoinReSentBucket, PackOnUpdateReEmitsALaterKeyAtItsOwnEventTime) {
+  auto t = makePack(EmitPolicy::OnUpdate);
+  for (std::int64_t k = 4; k <= 7; ++k) t.p1->onValue(at(static_cast<double>(k), k * kMinMs));
+  t.p0->onValue(at(1, 4 * kMinMs));                  // reads into keys 5..7 too
+  ASSERT_EQ(t.sink->out.size(), 4u);
+  for (const auto& o : t.sink->out) {
+    const std::int64_t etMs = o.eventTimeNs / kMsNs - kT0Ms;
+    EXPECT_GE(etMs, o.bucketStartMs);
+    EXPECT_LT(etMs, o.bucketStartMs + kMinMs) << "key " << o.bucketStartMs;
+  }
+}
+
+// The same finding end to end, in fill order with no straggler at all: p's
+// minute-4 value is the as-of value of minutes 4..8, and a 5-minute rollup of
+// it must put minute 4 in [0,5) and minutes 5..8 in [5,10).
+TEST(JoinReSentBucket, ARollupAfterAPackOnUpdateLandsEachKeyInItsOwnBucket) {
+  constexpr const char* kJson =
+    R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[
+        {"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}},
+        {"type":"Field","name":"p"},
+        {"type":"TumblingWindow","periodMs":300000,"latenessMs":3600000},
+        {"type":"VectorReducer","fn":"sum"}]}})";
+  const std::vector<Tick> fill = {
+    {4 * 60'000 + 1'000, 100, 1}, {5 * 60'000 + 1'000, std::nullopt, 2},
+    {6 * 60'000 + 1'000, std::nullopt, 3}, {7 * 60'000 + 1'000, std::nullopt, 4},
+    {8 * 60'000 + 1'000, std::nullopt, 5}, {11 * 60'000 + 1'000, std::nullopt, 6},
+    {11 * 60'000 + 2'000, 1, std::nullopt}, {16 * 60'000 + 1'000, 1, 7}};
+  const auto f = run(kJson, fill);
+  EXPECT_EQ(f.merged().at(kT0Ms), "100");
+  EXPECT_EQ(f.merged().at(kT0Ms + 5 * kMinMs), "400");
+}
+
+// Review finding (ENC-1847): a keyed tuple's values are consumed by the
+// barrier too, so an input that later turns unkeyed does not re-pair them.
+TEST(JoinReSentBucket, AggregateDoesNotRePairAnEmittedKeyedValue) {
+  auto t = makeAggregate();
+  t.p0->onValue(at(1, kMinMs));
+  t.p1->onValue(at(10, kMinMs));
+  ASSERT_EQ(t.sink->out.size(), 2u);
+  t.p1->onValue(at(20, 0));
+  EXPECT_EQ(t.sink->out.size(), 2u) << "value 1 was paired twice";
+}
+
+// Review finding (ENC-1847): a NEW key older than every kept key, while the
+// keys are full, is dropped as too late (and counted) rather than inserted and
+// evicted in silence — and it evicts nothing that was kept.
+TEST(JoinReSentBucket, ANewKeyBeyondTheKeptOnesIsTooLate) {
+  auto t = makePack(EmitPolicy::OnBucketClose);
+  for (std::size_t k = 1; k <= kMaxKeys + 1; ++k) {   // keys 2,4,..: key 2 evicted
+    const auto key = static_cast<std::int64_t>(2 * k) * kMinMs;
+    t.p0->onValue(at(static_cast<double>(k), key));
+    t.p1->onValue(at(static_cast<double>(k), key));
+  }
+  const auto before = t.sink->out.size();
+  t.p0->onValue(at(-1, 3 * kMinMs));                  // between horizon and oldest
+  t.p1->onValue(at(-1, 3 * kMinMs));
+  EXPECT_EQ(t.sink->out.size(), before);
+  t.p0->onValue(at(-4, 4 * kMinMs));                  // key 4, the oldest kept
+  ASSERT_EQ(t.sink->out.size(), before + 1) << "a kept key was evicted";
+  EXPECT_EQ(show(t.sink->out.back().value), "p=-4,q=2");
+}
