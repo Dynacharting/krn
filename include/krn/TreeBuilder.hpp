@@ -75,16 +75,33 @@ namespace tree {
   // its own; a `Let` gives each producer one feeding its `Ref`s'; a stage
   // feeding a node that withholds the value gets a mark that feeds nothing.
   // Every other builder copies `Deps`, so a new pass-through or push type
-  // needs no change. A new type that DELAYS its output must mark late and
+  // needs no change. A new type that DELAYS its output must mark late
+  // (`markWindowHandsOut`, below; its child built with `pulseChildDeps`) and
   // answer `withholdsValue`.
+  //
+  // ENC-1857: a join pairs late inputs by their bucket key (`bucketStartMs`).
+  // Each late mark also records WHICH window made it (`lateFrom`: the
+  // window's JSON spec) and whether that window stamps no bucket (`Interval`,
+  // or any type whose output-key declaration names no event-time key). A join
+  // can take an unkeyed window's value only as its latest, whose bucket
+  // depends on that window's clock and on the join's input order, so a join
+  // holding one beside a late value from any OTHER window is refused. Values
+  // read at one window's pulse (a join inside its child) share its origin.
+  struct LateFrom {
+    const void* origin { nullptr };
+    bool        unkeyed { false };
+    friend bool operator==(const LateFrom&, const LateFrom&) = default;
+  };
   struct HandOut {
     bool late{false};
     bool current{false};
+    std::vector<LateFrom> lateFrom;                // ENC-1857
     std::vector<std::shared_ptr<HandOut>> feeds;   // reached by this one's values
-    void markLate() {
-      if (late) return;
+    void markLate(LateFrom from) {
+      for (const auto& h : lateFrom) if (h == from) return;
       late = true;
-      for (auto& f : feeds) if (f) f->markLate();
+      lateFrom.push_back(from);
+      for (auto& f : feeds) if (f) f->markLate(from);
     }
     void markCurrent() {
       if (current) return;
@@ -202,10 +219,27 @@ namespace tree {
     // ENC-1854: inside a window's child, the clock that drives a node is the
     // window's pulse (bucket N's last value), so a value it makes is late.
     bool underPulse { false };
+    // ENC-1857: which window's pulse (its JSON spec), and whether that pulse
+    // stamps no bucket key (`Interval`). Set with `underPulse`.
+    const void* pulseOrigin  { nullptr };
+    bool        pulseUnkeyed { false };
   };
 
   // ENC-1851: the bound recorded for `spec`, or the default (cap only).
   HistoryBound historyBoundFor(const Deps& deps, const rapidjson::Value& spec);
+
+  // ENC-1854 / ENC-1857 — what a WINDOW node type's builder calls (engine or
+  // plugin), so a new window type needs nothing beyond its output-key
+  // declaration: `pulseChildDeps` gives the Deps its child is built with
+  // (driven by this window's pulse), and `markWindowHandsOut` marks its
+  // output late, from itself. Whether it stamps a bucket key a join can pair
+  // it by is read from the type's `declareOutputKeys` (an event-time key);
+  // without one it is treated as `Interval` (unkeyed).
+  bool windowStampsBucket(const std::string& type, const rapidjson::Value& spec);
+  void markWindowHandsOut(const Deps& deps, const std::string& type,
+                          const rapidjson::Value& spec);
+  Deps pulseChildDeps(const Deps& deps, const std::string& type,
+                      const rapidjson::Value& spec);
   // ENC-1851: records in `to` each bound `from` holds for a node of `orig`,
   // against the matching node of `copy` (a deep copy of `orig`).
   void readdressHistoryBounds(const HistoryBounds& from, const rapidjson::Value& orig,
