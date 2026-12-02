@@ -245,7 +245,7 @@ private:
   // ENC-1869: under `_mutex`; appends the live watchers of `(streamKey,
   // field)` to `out`, skipping ones already in it.
   void collectWatchers(const std::string& streamKey, const std::string& field,
-                       std::vector<std::shared_ptr<AsOfWatcher>>& out) const;
+                       std::vector<std::shared_ptr<AsOfWatcher>>& out);
   static void notify(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
                      std::int64_t eventTimeNs);
 
