@@ -266,8 +266,11 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   exactly as a quiet open bar waits to close. A feed that may go quiet joins
   a heartbeat source (D-f, P1). A straggler that carries both fields reaches
   the bucket both ways; each bar it changes is still sent once.
-  A sampled write older than every bar the clock still keeps changes no bar
-  live can re-fire, and unlike a dropped clock value it is not counted. Every
+  A sampled write whose own bucket is older than every bar the clock still
+  keeps cannot correct that bar: like a clock value past the bound it is
+  warned once and counted in `window.late_dropped` (ENC-1872), once per value
+  even when it reaches the node both ways; the kept bars it changes are still
+  re-sampled. Every
   re-fire replays the bar's pulse into a `Tee`'s push outputs too; a stateful
   push consumer must replace a re-sent bucket by key (M5, ENC-1840).
   Limits of this slice: builtin atomics, `IEventComputer` writes and providers

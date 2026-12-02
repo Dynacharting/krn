@@ -83,7 +83,7 @@ private:
   // outlives nothing: the destructor detaches it before the sampler goes.
   class Watcher;
   void onSampledWrite(std::int64_t eventTimeNs);
-  void countLateDrop(const std::string& symbol);
+  void countLateDrop(const std::string& symbol, std::int64_t eventTimeNs);
   std::shared_ptr<Watcher> watcher_;
 
   const std::int64_t periodMs_;

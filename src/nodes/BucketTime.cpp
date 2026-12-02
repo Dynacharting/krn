@@ -4,6 +4,7 @@
 #include "krn/util/Metrics.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace krn {
 
@@ -31,14 +32,14 @@ BucketTime::~BucketTime() {
 }
 
 // One counter and one warning for every late drop, whichever path found it.
-void BucketTime::countLateDrop(const std::string& symbol) {
+void BucketTime::countLateDrop(const std::string& symbol, std::int64_t eventTimeNs) {
   lateDropped_.fetch_add(1, std::memory_order_relaxed);
   krn::util::MetricRegistry::instance().increment("window.late_dropped");
   if (!warnedLate_.exchange(true, std::memory_order_relaxed))
     krn::util::logger().log(krn::util::LogLevel::Warn,
       "BucketTime: dropping a value older than the declared lateness "
       "(latenessMs); counted in window.late_dropped",
-      {{"symbol", symbol}});
+      {{"symbol", symbol}, {"eventTimeNs", std::to_string(eventTimeNs)}});
 }
 
 void BucketTime::onSampledWrite(std::int64_t eventTimeNs) {
@@ -48,7 +49,7 @@ void BucketTime::onSampledWrite(std::int64_t eventTimeNs) {
   sampler_.onSampledWrite(child_, eventTimeNs, err, &dropped);
   // ENC-1872: a write whose own bar is no longer kept — the same drop, the
   // same counter, as a clock value past the bound.
-  // if (dropped) countLateDrop("");
+  if (dropped) countLateDrop("", eventTimeNs);
   if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
       "BucketTime: child exception re-sampling for a late write", {{"err", err}});
@@ -115,7 +116,7 @@ std::function<void()> BucketTime::bindAtClock(const StreamValue& clock) {
                                  &dropped);
   // ENC-1823: older than the declared lateness — it can no longer be placed
   // in its own bucket, and it must never be counted in the open one.
-  if (dropped) countLateDrop(clock.symbol);
+  if (dropped) countLateDrop(clock.symbol, clock.eventTimeNs);
   if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
       "BucketTime::bindAtClock: child exception", {{"err", err}});
