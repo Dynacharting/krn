@@ -551,7 +551,7 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   const auto& nv = it->second.noValueAt;
   if (it->second.derived &&
       ((lo != v.end() && lo->first == sinceNs) || (!v.empty() && sinceNs < v.front().first) ||
-       (false && std::binary_search(nv.begin(), nv.end(), sinceNs))))
+       std::binary_search(nv.begin(), nv.end(), sinceNs)))
     return kForever;
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
