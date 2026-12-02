@@ -1784,6 +1784,7 @@ void registerBuiltinNodeTypes() {
         out.reachUnknown = in.reachUnknown;
         out.reachFrom    = in.reachFrom;
         out.skewed       = in.skewed;
+        out.perSymbolClocks = in.perSymbolClocks;
         out.refTags      = in.refTags;
         return out;
       });
@@ -1829,6 +1830,22 @@ void registerBuiltinNodeTypes() {
     // keeping one value per key refuses it. A keyed branch beside a keyless
     // one is SOMETIMES keyed, which is enough. A Switch routes each value to
     // one case, so it passes null.
+    // ENC-1851 (review F1): a `by:"none"` join keeps ONE state for every
+    // symbol. An input whose buckets come from per-symbol clocks (a GroupSplit
+    // of windows) has no frontier that bounds a slower symbol's buckets: its
+    // reach is unknown there (only the safety cap evicts), and the join's
+    // output carries that skew on.
+    static const auto joinsSymbols = [](const rapidjson::Value& v,
+                                        std::vector<KeyFlowState>& inputs,
+                                        KeyFlowState& out) {
+      auto by = v.FindMember("by");
+      const bool none = by != v.MemberEnd() && by->value.IsString() &&
+                        std::strcmp(by->value.GetString(), "none") == 0;
+      if (!none) return;
+      for (auto& i : inputs)
+        if (i.perSymbolClocks) { i.skewed = true; out.skewed = true; }
+      out.perSymbolClocks = false;
+    };
     // ENC-1851: `boundType` names a join that keeps per-bucket history over
     // these branches (its inputs), bounded by their reach.
     auto arrayBranches = [](const char* member, const char* memberwiseType,
@@ -1854,6 +1871,7 @@ void registerBuiltinNodeTypes() {
         if (boundType) {
           std::vector<KeyFlowState> inputs;
           for (const auto& br : b) inputs.push_back(br.second);
+          joinsSymbols(v, inputs, out);
           ctx.boundHistory(v, out, inputs, boundType, path);
         }
         if (memberwiseType && b.size() >= 2) {
@@ -1927,6 +1945,7 @@ void registerBuiltinNodeTypes() {
         KeyFlowState out = ctx.merge(b, /*refsMeet=*/false);
         std::vector<KeyFlowState> inputs;                              // ENC-1851
         for (const auto& br : b) inputs.push_back(br.second);
+        joinsSymbols(v, inputs, out);
         ctx.boundHistory(v, out, inputs, "Pack", path);
         return out;
       });
@@ -1938,7 +1957,13 @@ void registerBuiltinNodeTypes() {
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
         auto c = v.FindMember("child");
-        return c == v.MemberEnd() ? in : ctx.flow(c->value, in, path + ".child");
+        if (c == v.MemberEnd()) return in;
+        KeyFlowState out = ctx.flow(c->value, in, path + ".child");
+        // ENC-1851: a bucketing node inside the child runs once per symbol,
+        // each instance on its own event-time clock.
+        if (out.reachFrom != in.reachFrom || out.reach != in.reach)
+          out.perSymbolClocks = true;
+        return out;
       };
     NodeTypeRegistry::declareKeyFlow("GroupSplit", splitFlow);
     NodeTypeRegistry::declareKeyFlow("SymbolSplit", splitFlow);

@@ -20,9 +20,13 @@
 // silent input (one that never passes a key the others have left behind).
 // Past it the oldest key goes, and a later value for it is dropped and counted
 // (`pack.late_dropped`, `aggregate.late_dropped`, warned once) — exactly as
-// before ENC-1851. Lateness alone never reaches the cap: a tree whose declared
-// lateness needs more than the cap is refused at build. The follow-up, if a
-// silent input ever matters, is a declared maximum gap between join inputs.
+// before ENC-1851. While the inputs move together, lateness alone never
+// reaches the cap: a tree whose declared lateness needs more than the cap is
+// refused at build. A slow input adds its gap on top (a quiet input under a
+// lateness near the cap can reach it). So does a `by:"none"` join over a
+// GroupSplit of windows, one clock per symbol, whose reach there is unknown.
+// The follow-up, if that ever matters, is a declared maximum gap between join
+// inputs.
 
 #include <cstddef>
 #include <cstdint>

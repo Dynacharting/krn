@@ -105,6 +105,12 @@ struct KeyFlowState {
   // bucketing node bounds it again (it drops what is past its own lateness).
   std::vector<std::string> reachFrom;
   bool skewed { false };
+  // ENC-1851 — values here come from a GroupSplit whose child buckets: ONE
+  // window per symbol, each with its own event-time clock. Harmless while
+  // state stays per symbol (every history-keeping node keys on the symbol by
+  // default); a `by:"none"` join merges the symbols into one state, so there
+  // the clocks are skewed by a gap nothing declares (ENC-1851 review F1).
+  bool perSymbolClocks { false };
 };
 
 class KeyFlowContext {
