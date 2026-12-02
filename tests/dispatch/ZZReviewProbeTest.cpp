@@ -62,7 +62,7 @@ TEST(ZZReview, FPGroupSplitMaterializedListenerChain){
 // D2b: false positive — canonical Listener->AtomicAccessor as a self-clocked fan-in input under a timer.
 TEST(ZZReview, FPFanInSelfClockedInput){
   R r=run(R"({"key":1,"streamKey":"BTC","field":"px",
-    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Aggregate","inputs":[
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Aggregate","arity":2,"inputs":[
       {"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"px"},{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]},
       {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})");
   EXPECT_TRUE(r.err.empty())<<r.err; printf("outs=%zu\n",r.out.size());
@@ -83,7 +83,27 @@ TEST(ZZReview, FNReaderAfterTimer){
 TEST(ZZReview, FNFanInThenReader){
   R r=run(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"child":{"type":"Chain","stages":[
-      {"type":"Aggregate","inputs":[{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]},
+      {"type":"Aggregate","arity":1,"inputs":[{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]},
       {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}})");
   printf("err=%s\n",r.err.c_str()); dump(r);
+}
+
+TEST(ZZReview, FPPackSelfClockedField){
+  R r=run(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
+      "c":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "q":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"px"},{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}}})");
+  EXPECT_TRUE(r.err.empty())<<r.err; printf("outs=%zu\n",r.out.size());
+}
+TEST(ZZReview, FPLetSelfClockedBinding){
+  R r=run(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Let","bindings":{
+      "q":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"px"},{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}},
+      "body":{"type":"Ref","name":"q"}}}})");
+  EXPECT_TRUE(r.err.empty())<<r.err; printf("outs=%zu\n",r.out.size());
+}
+TEST(ZZReview, SplitNestedTimerNowRefused){
+  R r=run(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"GroupSplit","child":{"type":"BucketTime","ms":300000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})");
+  printf("err=%s outs=%zu\n",r.err.substr(0,120).c_str(),r.out.size()); dump(r);
 }
