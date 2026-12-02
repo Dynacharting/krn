@@ -24,10 +24,12 @@
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/rt/ThreadPool.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -43,7 +45,7 @@ class Sink final : public INode {
 public:
   void onValue(const StreamValue&) override { ++values; }
   void shutdown() noexcept override {}
-  int values{0};
+  std::atomic<int> values{0};
 };
 
 struct Built {
@@ -97,7 +99,7 @@ Built build(const std::string& json) {
   }
   for (auto& n : chain.keepAlive) if (n) n->shutdown();
   if (chain.head) chain.head->shutdown();
-  b.sinkValues = sink->values;
+  b.sinkValues = sink->values.load();
   return b;
 }
 
@@ -270,6 +272,48 @@ TEST(GroupSplitChildRefusalControl, AGoodIntervalChildStillBuildsAndEmits) {
   const Built b = build(request(inGroupSplit(interval("", kAA))));
   EXPECT_TRUE(b.error.empty()) << b.error;
   EXPECT_GT(b.sinkValues, 0);
+}
+
+// The live shape: a ThreadPool and the strand `buildForRequest` mints. The
+// probe is pool-less whatever the request is; a good child must not be
+// refused for that, and must emit once built per key.
+TEST(GroupSplitChildRefusalControl, AGoodChildBuildsAndEmitsWithAPool) {
+  for (const std::string& child :
+       {bucketTime("", kAA), interval("", kAA), std::string(kAA),
+        R"({"type":"Pack","fields":{"a":)" + kAA + R"(,"b":)" + kAAq + "}}"}) {
+    rt::ThreadPool pool(2);
+    AtomicStore store;
+    Dispatcher  disp(&pool, &store);
+    tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = &disp;
+    deps.pool       = &pool;
+    rapidjson::Document d;
+    const std::string json = request(inGroupSplit(child));
+    d.Parse(json.c_str());
+    ASSERT_FALSE(d.HasParseError()) << json;
+    auto sink = std::make_shared<Sink>();
+    tree::BuiltChain chain;
+    ASSERT_NO_THROW(chain = tree::buildForRequest(d, deps, sink)) << json;
+    constexpr std::int64_t kT0Ms = 1'789'862'400'000LL;
+    for (std::int64_t t = 0; t <= 5 * 60'000; t += 15'000) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      payload->AddMember("px",  100.0, payload->GetAllocator());
+      payload->AddMember("qty", 500.0, payload->GetAllocator());
+      Event ev;
+      ev.symbol      = "BTC";
+      ev.payload     = payload;
+      ev.eventTimeNs = (kT0Ms + t) * 1'000'000;
+      disp.onTick(ev);
+      pool.drain();
+    }
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+    pool.drain();
+    EXPECT_GT(sink->values.load(), 0) << json;
+    pool.shutdown();
+  }
 }
 
 TEST(GroupSplitChildRefusalControl, ATimerAroundASplitOfTimersIsStillRefused) {

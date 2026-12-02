@@ -18,6 +18,7 @@
 #include "krn/Event.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/util/Config.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -178,6 +179,48 @@ TEST(BranchBuildUnwind, AFailedTeeInAGroupSplitChildIsRefusedAndLeavesNoSubscrip
           {"type":"Listener","field":"qty"},
           {"type":"Worker","fn":"last"}]}}})",
     1u);
+}
+
+// The per-key path itself is still reachable by a child that builds in the
+// probe and fails only per key: with `storeWriteElision` on, the store's read
+// set is sealed by the first tick, and the per-key `AtomicAccessor` is built
+// after it (the probe declares its read on its own sandbox store). The Tee's
+// qty Listener is built before the accessor throws, so this is the old
+// per-tick leak shape. (That the child is not refused at build is a separate
+// gap — ENC-1867; this test pins only the unwind.)
+TEST(BranchBuildUnwind, AFailedPerKeyGroupSplitChildBuildLeavesNoSubscriptionPerTick) {
+  constexpr const char* kBad = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Tee","outputs":[
+      {"type":"Listener","field":"qty"},
+      {"type":"AtomicAccessor","field":"px"}]}}})";
+  util::Config cfg;
+  cfg.storeWriteElision = true;
+  AtomicStore store;
+  Dispatcher  disp(nullptr, &store, cfg);
+  tree::BuiltChain c;
+  const auto o = build(kBad, disp, store, &c);
+  ASSERT_FALSE(o.threw) << "the probe builds this child; only the per-key build fails";
+  ASSERT_EQ(o.subsAfterBuild, 1u) << "the head px Listener";
+
+  // A failed key is retried on its next value, so every tick is a fresh build.
+  int failedBuilds = 0;
+  for (int i = 0; i < 3; ++i) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px",  100.0 + i, payload->GetAllocator());
+    payload->AddMember("qty", -1.0 - i,  payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.payload     = payload;
+    ev.eventTimeNs = 1'000'000'000LL * (i + 1);
+    try { disp.onTick(ev); } catch (const std::exception&) { ++failedBuilds; }
+  }
+  EXPECT_EQ(failedBuilds, 3) << "control: the per-key build must actually fail";
+  EXPECT_EQ(disp.subscriptionCount(), 1u)
+      << "each failed lazy child build left its qty Listener subscribed";
+  teardown(c);
+  EXPECT_EQ(disp.subscriptionCount(), 0u);
 }
 
 } // namespace

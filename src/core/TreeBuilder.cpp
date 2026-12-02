@@ -2040,10 +2040,11 @@ private:
 // downstream (`ProbeDownstream`).
 //
 // ENC-1863 (chart-fill SPEC §2.7 B, D-o): A CHILD THAT DOES NOT BUILD REFUSES
-// THE SPLIT, WITH THE CHILD'S OWN MESSAGE. The per-key build runs later, at
-// the clock, where a throw is logged and binds nothing
-// (`src/nodes/GroupSplit.cpp`): the client gets no error and the key emits
-// nothing. The probe used to re-throw only the look-ahead refusals and
+// THE SPLIT, WITH THE CHILD'S OWN MESSAGE. The per-key build runs later, when
+// the key's first value arrives: at the clock a throw is logged and binds
+// nothing, and on delivery it unwinds into whatever delivered the value
+// (`src/nodes/GroupSplit.cpp`). Either way the client gets no error and the
+// key emits nothing. The probe used to re-throw only the look-ahead refusals and
 // swallow the rest, so a bad `latenessMs` (B1, B2), a timer on a timer's bind
 // path (B3), a bad `by`, a wrong arity or an unknown node type in a child all
 // built silently. Every key's child is built from the same JSON, so a child
