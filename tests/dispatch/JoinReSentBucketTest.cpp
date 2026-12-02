@@ -222,3 +222,122 @@ TEST(JoinReSentBucket, AggregatePairsAReSentBucketWithTheSameBucket) {
     EXPECT_EQ(l.lastTuples(2), f.lastTuples(2));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Node level: the bound, and the shapes that must not change.
+namespace {
+
+struct Sink final : INode {
+  std::vector<StreamValue> out;
+  void onValue(const StreamValue& sv) override { out.push_back(sv); }
+  void shutdown() noexcept override {}
+  std::vector<std::string> shown() const {
+    std::vector<std::string> s;
+    for (const auto& v : out) s.push_back(show(v.value) + "@" + std::to_string(v.bucketStartMs));
+    return s;
+  }
+};
+
+StreamValue at(double v, std::int64_t bucketMs) {
+  return StreamValue{"S", ArgType{v}, bucketMs, (kT0Ms + bucketMs + 1) * kMsNs};
+}
+
+constexpr std::size_t kMaxKeys = 1000;   // Pack::MAX_KEYS, Aggregate::MAX_KEYS
+
+template <class Join>
+struct TwoPorts {
+  std::shared_ptr<Sink> sink = std::make_shared<Sink>();
+  std::shared_ptr<Join> join;
+  std::shared_ptr<InputPort> p0, p1;
+  explicit TwoPorts(std::shared_ptr<Join> j) : join(std::move(j)) {
+    p0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(join), 0);
+    p1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(join), 1);
+  }
+};
+
+TwoPorts<Pack> makePack(EmitPolicy emit) {
+  auto sink = std::make_shared<Sink>();
+  TwoPorts<Pack> t(std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
+                                          JoinBy::StreamKey, "", emit));
+  t.sink = sink;
+  return t;
+}
+
+TwoPorts<Aggregate> makeAggregate() {
+  auto sink = std::make_shared<Sink>();
+  TwoPorts<Aggregate> t(std::make_shared<Aggregate>(2, sink));
+  t.sink = sink;
+  return t;
+}
+
+} // namespace
+
+// In key order a keyed Pack is exactly combineLatest, record for record.
+TEST(JoinReSentBucket, PackInKeyOrderIsExactlyCombineLatest) {
+  auto t = makePack(EmitPolicy::OnUpdate);
+  t.p0->onValue(at(1, kMinMs));
+  t.p1->onValue(at(10, kMinMs));
+  t.p0->onValue(at(2, 2 * kMinMs));
+  t.p1->onValue(at(20, 2 * kMinMs));
+  const auto m1 = std::to_string(kMinMs), m2 = std::to_string(2 * kMinMs);
+  EXPECT_EQ(t.sink->shown(), (std::vector<std::string>{
+    "p=1,q=10@" + m1, "p=2,q=10@" + m2, "p=2,q=20@" + m2}));
+}
+
+// A value for a key older than every key kept is dropped, never joined with
+// the wrong bucket; a key still kept is updated and re-emitted.
+TEST(JoinReSentBucket, PackDropsAValueOlderThanEveryKeptKey) {
+  auto t = makePack(EmitPolicy::OnBucketClose);
+  for (std::size_t k = 1; k <= kMaxKeys + 1; ++k) {
+    t.p0->onValue(at(static_cast<double>(k), static_cast<std::int64_t>(k) * kMinMs));
+    t.p1->onValue(at(static_cast<double>(k) * 10, static_cast<std::int64_t>(k) * kMinMs));
+  }
+  ASSERT_EQ(t.sink->out.size(), kMaxKeys + 1);
+  t.p0->onValue(at(-1, kMinMs));                     // key 1 was evicted
+  EXPECT_EQ(t.sink->out.size(), kMaxKeys + 1) << "an evicted key was joined";
+  t.p0->onValue(at(-2, 2 * kMinMs));                 // key 2 is kept
+  ASSERT_EQ(t.sink->out.size(), kMaxKeys + 2);
+  EXPECT_EQ(show(t.sink->out.back().value), "p=-2,q=20");
+  EXPECT_EQ(t.sink->out.back().bucketStartMs, 2 * kMinMs);
+}
+
+// OnUpdate: a field's value at an evicted key is still its as-of value for
+// the later keys it holds nothing for.
+TEST(JoinReSentBucket, PackCarriesAnEvictedValueForward) {
+  auto t = makePack(EmitPolicy::OnUpdate);
+  t.p0->onValue(at(7, kMinMs));
+  for (std::size_t k = 1; k <= kMaxKeys + 2; ++k)
+    t.p1->onValue(at(static_cast<double>(k), static_cast<std::int64_t>(k) * kMinMs));
+  ASSERT_FALSE(t.sink->out.empty());
+  EXPECT_EQ(show(t.sink->out.back().value), "p=7,q=" + std::to_string(kMaxKeys + 2));
+}
+
+TEST(JoinReSentBucket, AggregateDropsAValueOlderThanEveryKeptKey) {
+  auto t = makeAggregate();
+  for (std::size_t k = 1; k <= kMaxKeys + 1; ++k) {
+    t.p0->onValue(at(static_cast<double>(k), static_cast<std::int64_t>(k) * kMinMs));
+    t.p1->onValue(at(static_cast<double>(k) * 10, static_cast<std::int64_t>(k) * kMinMs));
+  }
+  ASSERT_EQ(t.sink->out.size(), 2 * (kMaxKeys + 1));
+  t.p0->onValue(at(-1, kMinMs));                     // key 1 was evicted
+  EXPECT_EQ(t.sink->out.size(), 2 * (kMaxKeys + 1)) << "an evicted key was joined";
+  t.p0->onValue(at(-2, 2 * kMinMs));                 // key 2 is kept: re-emitted
+  ASSERT_EQ(t.sink->out.size(), 2 * (kMaxKeys + 2));
+  const auto n = t.sink->out.size();
+  EXPECT_EQ(show(t.sink->out[n - 2].value), "-2");
+  EXPECT_EQ(show(t.sink->out[n - 1].value), "20");
+  EXPECT_EQ(t.sink->out[n - 1].bucketStartMs, 2 * kMinMs);
+}
+
+// An input with no bucket key (a raw source beside a window): the barrier, as
+// before ENC-1847 — last value wins per input, the tuple resets on completion.
+TEST(JoinReSentBucket, AggregateWithAnUnkeyedInputKeepsTheBarrier) {
+  auto t = makeAggregate();
+  t.p0->onValue(at(1, kMinMs));
+  t.p1->onValue(at(10, 0));
+  t.p0->onValue(at(2, 2 * kMinMs));
+  t.p0->onValue(at(3, 3 * kMinMs));
+  t.p1->onValue(at(20, 0));
+  EXPECT_EQ(t.sink->shown(), (std::vector<std::string>{
+    "1@0", "10@0", "3@0", "20@0"}));
+}
