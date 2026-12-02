@@ -134,6 +134,12 @@ public:
   // every such node says true; if the data runs out first, the affected
   // buckets are answered as no data.
   //
+  // MONOTONE: once true it stays true for the rest of the replay, so an
+  // evaluator may also poll after x0 and start emitting where it turns true.
+  // Until ENC-1839, the walk refuses every tree in which a per-node answer
+  // could be wrong (two history nodes, Aggregate, GroupSplit over history),
+  // so a tree that reaches the ledger has at most one reporting node.
+  //
   // `nullopt` = this node does not report. For a node that declares
   // `reportsWarmup`, that is a defect the ledger surfaces, never "satisfied".
   // Called on the replay thread between values, never concurrently with them.

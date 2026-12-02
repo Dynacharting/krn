@@ -90,6 +90,13 @@ struct Walk {
   std::set<std::string> streams;
   std::set<std::string> refusedComponents;   // one refusal per component
 
+  // ENC-1764 interim (Option 2, until ENC-1839's warm/cold flag): the shapes
+  // whose warm-up a per-node check cannot judge. A node "holds history" when
+  // it declares a span or reports its warm-up.
+  struct Placed { std::string type, path; };
+  std::vector<Placed> historyNodes;
+  std::vector<Placed> lazyNodes;
+
   void refuse(std::string culprit, std::string path, std::string reason) {
     out.refusals.push_back(
         FillRefusal{std::move(culprit), std::move(path), std::move(reason)});
@@ -183,6 +190,8 @@ struct Walk {
     span.spanNs = d.depth.spanNs;
     planned += span;
     if (d.reportsWarmup) out.nodesReportWarmup = true;
+    if (d.reportsWarmup || d.depth.spanNs > 0) historyNodes.push_back({type, path});
+    if (d.buildsLazily) lazyNodes.push_back({type, path});
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) readKey(k, path);
   }
@@ -244,6 +253,38 @@ struct Walk {
              "), so its output depends on how their records interleave; "
              "multi-symbol interleaving is refused (chart-fill SPEC D-o)");
     }
+
+    // INTERIM REFUSALS (ENC-1764 Option 2; lifted by ENC-1839). Refuse,
+    // never approximate.
+    //
+    // 1. More than one history-holding node. A history node counts the values
+    //    it has seen, not whether they were correct, so one fed by another
+    //    (Worker after Worker, Worker after a window whose first replayed
+    //    bucket is partial, a window after a Worker that must be warm a
+    //    period before the region) can report warm while holding cold values.
+    //    The walk does not know which is upstream of which, so any two are
+    //    refused. Each is named.
+    if (historyNodes.size() > 1) {
+      std::string all;
+      for (const auto& h : historyNodes)
+        all += (all.empty() ? "" : ", ") + h.type + " at " + h.path;
+      for (const auto& h : historyNodes)
+        refuse("node type '" + h.type + "'", h.path,
+               "it holds history, and so does at least one other node in this "
+               "tree (" + all + "); a history node fed by another can count "
+               "cold values as warm, so chained history is refused until "
+               "values carry a warm/cold flag (ENC-1839)");
+    }
+    // 2. A lazy builder over history. Its children are built when their first
+    //    value arrives, so a history node inside one may not exist when the
+    //    warm-up is judged, and is then built cold inside the region.
+    if (!historyNodes.empty())
+      for (const auto& l : lazyNodes)
+        refuse("node type '" + l.type + "'", l.path,
+               "it builds its children lazily and this tree holds history (" +
+               historyNodes.front().type + " at " + historyNodes.front().path +
+               "); a child built after the warm-up is judged starts cold, so "
+               "this is refused until values carry a warm/cold flag (ENC-1839)");
 
     out.warmup = planned;
   }
@@ -308,8 +349,12 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 //                              start (D-p, I2).
 //   Worker                     REPORTS, count `Worker::kMaxAccumulated`: its
 //                              function runs over every value it retained.
-//   Aggregate, Pack            REPORT: a partial tuple, or a field's latest
-//                              value, may be any age.
+//   Pack                       REPORTS: a field's latest value may be any age.
+//   Aggregate                  NOT REPLAYABLE (interim, ENC-1839): its tuple
+//                              barrier resets on every completion, so a replay
+//                              can stay out of phase with live for good, and
+//                              no local signal shows when they agree.
+//   GroupSplit, SymbolSplit    0, and BUILD LAZILY (see `finish`).
 //   everything else            0: stateless, or pure wiring.
 void registerBuiltinFillDeclarations() {
   NodeTypeRegistry::declareFill("Listener",
@@ -334,11 +379,19 @@ void registerBuiltinFillDeclarations() {
     h.count = Worker::kMaxAccumulated;
     NodeTypeRegistry::declareFill("Worker", FillDeclaration::replayableReportingWarmup(h));
   }
-  NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::replayableReportingWarmup());
-  NodeTypeRegistry::declareFill("Pack",      FillDeclaration::replayableReportingWarmup());
+  NodeTypeRegistry::declareFill("Pack", FillDeclaration::replayableReportingWarmup());
+  NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::notReplayable(
+      "its tuple barrier resets on every completion, so a replay can stay out "
+      "of phase with live indefinitely and nothing shows when they agree; "
+      "refused until values carry a warm/cold flag (ENC-1839)"));
 
+  for (const char* t : {"GroupSplit", "SymbolSplit"}) {
+    auto d = FillDeclaration::replayableWith();
+    d.buildsLazily = true;
+    NodeTypeRegistry::declareFill(t, d);
+  }
   for (const char* t : {"VectorReducer", "Field", "Expr", "Filter", "Switch", "Tee",
-                        "Chain", "GroupSplit", "SymbolSplit", "Ref", "Let"})
+                        "Chain", "Ref", "Let"})
     NodeTypeRegistry::declareFill(t, FillDeclaration::replayableWith());
 }
 
