@@ -33,6 +33,12 @@ Aggregate::Aggregate(std::size_t arity,
       "specs/2026-09-20-krn-join-correctness section 5 Q6)");
 }
 
+std::size_t Aggregate::keptKeys(const std::string& joinKey) const {
+  std::lock_guard<std::mutex> lk(mx_);
+  auto it = buf_.find(joinKey);
+  return it == buf_.end() ? 0 : it->second.byKey.size();
+}
+
 void Aggregate::addPort(std::shared_ptr<INode> port) {
   ports_.push_back(std::move(port));
 }

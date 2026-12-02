@@ -115,6 +115,8 @@ public:
 
   // ENC-1851: the bucket keys kept per join key.
   std::size_t maxKeys() const noexcept { return maxKeys_; }
+  // The bucket keys `joinKey` holds now.
+  std::size_t keptKeys(const std::string& joinKey) const;
 
   // NOT a join member. A fan-in's data comes from its own declared `inputs`,
   // through the ports; a value arriving on the plain edge is an upstream

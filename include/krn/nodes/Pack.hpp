@@ -102,6 +102,8 @@ public:
 
   // ENC-1851: the bucket keys kept per join key.
   std::size_t maxKeys() const noexcept { return maxKeys_; }
+  // The bucket keys `joinKey` holds now.
+  std::size_t keptKeys(const std::string& joinKey) const;
 
   // Fan-in: fed via onPortValue() from the ports, never as a pipeline sink.
   void onValue(const StreamValue&) override {}

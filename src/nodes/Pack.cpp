@@ -31,6 +31,12 @@ Pack::Pack(std::vector<std::string> names,
       "specs/2026-09-20-krn-join-correctness section 5 Q6)");
 }
 
+std::size_t Pack::keptKeys(const std::string& joinKey) const {
+  std::lock_guard<std::mutex> lk(mx_);
+  auto it = state_.find(joinKey);
+  return it == state_.end() ? 0 : it->second.keys.size();
+}
+
 void Pack::addPort(std::shared_ptr<INode> port) {
   ports_.push_back(std::move(port));
 }
