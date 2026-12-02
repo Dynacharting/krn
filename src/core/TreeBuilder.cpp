@@ -1842,28 +1842,36 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 // all read at the pulse. Not this rule: two windows of different grids in one
 // tree (`resolveOutputKeys`), and a window re-firing a closed bucket for a
 // straggler, which samples the store as it is at the straggler.
-void markHandsOutLate(const krn::tree::Deps& deps) {
-  if (deps.handOut) deps.handOut->markLate();
+// ENC-1857: whether a WINDOW node `type` (spec `v`) stamps its output with a
+// bucket key a join can pair it by, read from the type's own output-key
+// declaration (an event-time key) — so a new window type gets this from the
+// one registration it already makes. No declaration, or one naming no
+// event-time key (`Interval`), is unkeyed; a failed one only refuses more.
+bool windowStampsBucket(const char* type, const rapidjson::Value& v) {
+  auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type);
+  if (!decl) return false;
+  try {
+    for (const auto& k : decl(v)) if (k.eventTime) return true;
+  } catch (...) {}
+  return false;
 }
 
-// ENC-1857: a WINDOW node `type` (spec `v`) hands its output on late. Whether
-// that output carries a bucket key a join can pair it by is read from the
-// type's own output-key declaration (an event-time key), so a new window type
-// gets this from the one registration it already makes. No declaration, or
-// one naming no event-time key (`Interval`), is unkeyed.
+// A WINDOW node `type` (spec `v`) hands its output on late (ENC-1854), from
+// itself as origin (ENC-1857).
 void markWindowHandsOut(const krn::tree::Deps& deps, const char* type,
                         const rapidjson::Value& v) {
-  if (!deps.handOut) return;
-  bool keyed = false;
-  if (auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type)) {
-    try {
-      for (const auto& k : decl(v)) keyed = keyed || k.eventTime;
-    } catch (...) {
-      keyed = false;   // a failed declaration only refuses more
-    }
-  }
-  if (keyed) deps.handOut->markLate();
-  else       deps.handOut->markLateUnkeyed();
+  if (deps.handOut) deps.handOut->markLate({&v, !windowStampsBucket(type, v)});
+}
+
+// The `Deps` a window node `type` (spec `v`) builds its child with: driven by
+// its pulse (ENC-1854), which is this window (ENC-1857).
+krn::tree::Deps pulseChildDeps(const krn::tree::Deps& deps, const char* type,
+                               const rapidjson::Value& v) {
+  krn::tree::Deps child = deps;
+  child.underPulse   = true;
+  child.pulseOrigin  = &v;
+  child.pulseUnkeyed = !windowStampsBucket(type, v);
+  return child;
 }
 
 void markHandsOutCurrent(const krn::tree::Deps& deps) {
@@ -1876,8 +1884,8 @@ void markHandsOutCurrent(const krn::tree::Deps& deps) {
 void markClockDriven(const krn::tree::Deps& deps,
                      const std::shared_ptr<krn::INode>& head) {
   if (!head || head->withholdsValue()) return;
-  if (deps.underPulse) markHandsOutLate(deps);
-  else                 markHandsOutCurrent(deps);
+  if (!deps.underPulse) markHandsOutCurrent(deps);
+  else if (deps.handOut) deps.handOut->markLate({deps.pulseOrigin, deps.pulseUnkeyed});
 }
 
 // The `Deps` for one input of a fan-in: a fresh mark that feeds the fan-in's.
@@ -2042,9 +2050,8 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
     if (deps.handOut) {
-      if (probeMark->late)        deps.handOut->markLate();
-      if (probeMark->lateUnkeyed) deps.handOut->markLateUnkeyed();   // ENC-1857
-      if (probeMark->current)     deps.handOut->markCurrent();
+      for (const auto& f : probeMark->lateFrom) deps.handOut->markLate(f);   // ENC-1857
+      if (probeMark->current) deps.handOut->markCurrent();
     }
     if (deps.joins)
       for (auto& j : probeCensus->joins) deps.joins->joins.push_back(std::move(j));
@@ -2114,8 +2121,8 @@ void registerBuiltinNodeTypes() {
 
       auto child = downstream;
       if (v.HasMember("child")) {
-        tree::Deps childDeps = deps;
-        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
+        // ENC-1854: driven by this timer's pulse; ENC-1857: from this timer.
+        const tree::Deps childDeps = pulseChildDeps(deps, "Interval", v);
         child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
       }
 
@@ -2156,8 +2163,8 @@ void registerBuiltinNodeTypes() {
 
       auto child = downstream;
       if (v.HasMember("child")) {
-        tree::Deps childDeps = deps;
-        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
+        // ENC-1854: driven by this timer's pulse; ENC-1857: from this timer.
+        const tree::Deps childDeps = pulseChildDeps(deps, "BucketTime", v);
         child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
       }
 

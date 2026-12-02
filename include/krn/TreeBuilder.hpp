@@ -79,25 +79,28 @@ namespace tree {
   // answer `withholdsValue`.
   //
   // ENC-1857: a join pairs late inputs by their bucket key (`bucketStartMs`).
-  // A window that stamps NO bucket (`Interval`, or any type whose output-key
-  // declaration names no event-time key) also marks `lateUnkeyed`: the join
-  // can only take its latest value, whose bucket depends on the clock and on
-  // the join's input order. Beside another late input it is refused.
+  // Each late mark also records WHICH window made it (`lateFrom`: the
+  // window's JSON spec) and whether that window stamps no bucket (`Interval`,
+  // or any type whose output-key declaration names no event-time key). A join
+  // can take an unkeyed window's value only as its latest, whose bucket
+  // depends on that window's clock and on the join's input order, so a join
+  // holding one beside a late value from any OTHER window is refused. Values
+  // read at one window's pulse (a join inside its child) share its origin.
+  struct LateFrom {
+    const void* origin { nullptr };
+    bool        unkeyed { false };
+    friend bool operator==(const LateFrom&, const LateFrom&) = default;
+  };
   struct HandOut {
     bool late{false};
     bool current{false};
-    bool lateUnkeyed{false};   // ENC-1857: handed on by a window with no bucket key
+    std::vector<LateFrom> lateFrom;                // ENC-1857
     std::vector<std::shared_ptr<HandOut>> feeds;   // reached by this one's values
-    void markLate() {
-      if (late) return;
+    void markLate(LateFrom from) {
+      for (const auto& h : lateFrom) if (h == from) return;
       late = true;
-      for (auto& f : feeds) if (f) f->markLate();
-    }
-    void markLateUnkeyed() {
-      markLate();
-      if (lateUnkeyed) return;
-      lateUnkeyed = true;
-      for (auto& f : feeds) if (f) f->markLateUnkeyed();
+      lateFrom.push_back(from);
+      for (auto& f : feeds) if (f) f->markLate(from);
     }
     void markCurrent() {
       if (current) return;
@@ -215,6 +218,10 @@ namespace tree {
     // ENC-1854: inside a window's child, the clock that drives a node is the
     // window's pulse (bucket N's last value), so a value it makes is late.
     bool underPulse { false };
+    // ENC-1857: which window's pulse (its JSON spec), and whether that pulse
+    // stamps no bucket key (`Interval`). Set with `underPulse`.
+    const void* pulseOrigin  { nullptr };
+    bool        pulseUnkeyed { false };
   };
 
   // ENC-1851: the bound recorded for `spec`, or the default (cap only).
