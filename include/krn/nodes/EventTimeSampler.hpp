@@ -112,16 +112,21 @@ public:
   std::function<void()> onClock(const std::shared_ptr<INode>& child,
                                 bool childSamplesAtClock,
                                 std::int64_t eventTimeNs,
+                                bool clockWarm,
                                 std::string& bindError,
                                 bool* droppedLate = nullptr) {
     if (!child || eventTimeNs == 0 || periodMs_ <= 0) return {};
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_) return {};   // nothing binds or fires after reset()
+    // ENC-1839: the first bucket this clock sees, and every older one, is
+    // cold: data before the replay's first record may have belonged to it.
+    if (!firstIdx_) firstIdx_ = bucketIndex(eventTimeNs, periodMs_);
 
     // ENC-1823: a value in a bucket the clock has passed.
     if (keepsLate_ && clock_.started &&
         bucketIndex(eventTimeNs, periodMs_) < clock_.bucket)
-      return onLate(child, childSamplesAtClock, eventTimeNs, bindError, droppedLate);
+      return onLate(child, childSamplesAtClock, eventTimeNs, clockWarm, bindError,
+                    droppedLate);
 
     // ENC-1869: bars re-sampled for a write the clock never saw ride this
     // clock value, ahead of anything it closes (they are older buckets).
@@ -130,15 +135,21 @@ public:
     if (clock_.advance(eventTimeNs, periodMs_, firstClosed) > 0) {
       if (pending_) steps.push_back(std::move(pending_));
       pending_ = nullptr;
-      if (keepsLate_) closedLastNs_[firstClosed] = bucketEventNs_;
+      if (keepsLate_) {
+        closedLastNs_[firstClosed] = bucketEventNs_;
+        closedWarm_[firstClosed]   = bucketWarm_;
+      }
       bucketEventNs_ = 0;
+      bucketWarm_    = true;
     }
+    bucketWarm_ = bucketWarm_ && clockWarm;
     std::function<void()> closed = sequence(std::move(steps));
     if (keepsLate_) {
       late_.observe(eventTimeNs);
       // Forget every closed bucket that can no longer receive a value.
       const std::int64_t oldest = late_.oldestKept(periodMs_);
       closedLastNs_.erase(closedLastNs_.begin(), closedLastNs_.lower_bound(oldest));
+      closedWarm_.erase(closedWarm_.begin(), closedWarm_.lower_bound(oldest));
       // ENC-1871: and tell the store how far back this clock can still ask.
       // Every sample from here on is as of an accepted straggler's time (at
       // or after the cutoff), the open bar's last event (likewise), or a kept
@@ -168,7 +179,7 @@ public:
     if (floor_ && !keepsLate_) floor_->advanceTo(bucketEventNs_);
     StreamValue pulse{"", 0.0,
                       stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
-                      bucketEventNs_};
+                      bucketEventNs_, 0, {}, pulseWarm(clock_.bucket, bucketWarm_)};
     // Bound under the lock so two clock calls cannot leave an older sample
     // pending. The child is a leaf read (or a deferred push): it never calls
     // back into this node.
@@ -194,6 +205,7 @@ public:
     stopped_ = true;
     pending_ = nullptr;
     closedLastNs_.clear();
+    closedWarm_.clear();
     refires_.clear();
   }
 
@@ -272,6 +284,7 @@ private:
   std::function<void()> onLate(const std::shared_ptr<INode>& child,
                                bool childSamplesAtClock,
                                std::int64_t eventTimeNs,
+                               bool clockWarm,
                                std::string& bindError,
                                bool* droppedLate) {
     if (!late_.accepts(eventTimeNs)) {
@@ -284,6 +297,10 @@ private:
     std::int64_t& last = closedLastNs_[idx];
     const bool newestOfItsBucket = last == 0 || eventTimeNs >= last;
     if (newestOfItsBucket) last = eventTimeNs;
+    // ENC-1839: a closed bucket with no data yet starts warm; this value joins.
+    auto [cw, cwNew] = closedWarm_.try_emplace(idx, true);
+    (void)cwNew;
+    cw->second = cw->second && clockWarm;
 
     if (!childSamplesAtClock) {
       // A push child's pulse carries no sampled data: only the bucket whose
@@ -291,7 +308,7 @@ private:
       std::vector<std::function<void()>> steps = takeRefires();
       if (newestOfItsBucket) {
         StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(idx, periodMs_) : 0,
-                          eventTimeNs};
+                          eventTimeNs, 0, {}, pulseWarm(idx, cw->second)};
         steps.push_back([c = child, p = std::move(pulse)]() { c->onValue(p); });
       }
       return sequence(std::move(steps));
@@ -357,14 +374,14 @@ private:
       const bool changed = lastNs < until || (ownIdx && it->first == *ownIdx);
       if (!changed) continue;
       StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(it->first, periodMs_) : 0,
-                        lastNs};
+                        lastNs, 0, {}, pulseWarm(it->first, closedBucketWarm(it->first))};
       // An empty bind is an answer ("nothing then"): it replaces, too.
       refires_[it->first] = bindOne(pulse);
     }
     if (clock_.started && bucketEventNs_ != 0) {
       StreamValue open{"", 0.0,
                        stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
-                       bucketEventNs_};
+                       bucketEventNs_, 0, {}, pulseWarm(clock_.bucket, bucketWarm_)};
       pending_ = bindOne(open);
     }
   }
@@ -377,6 +394,17 @@ private:
       if (d) out.push_back(std::move(d));
     refires_.clear();
     return out;
+  }
+
+  // ENC-1839 (chart-fill D-p, M4): a pulse is warm when its bucket is later
+  // than the first one this clock saw and every clock value in it was warm.
+  // Under mx_.
+  bool pulseWarm(std::int64_t idx, bool bucketWarm) const {
+    return firstIdx_ && idx > *firstIdx_ && bucketWarm;
+  }
+  bool closedBucketWarm(std::int64_t idx) const {
+    auto it = closedWarm_.find(idx);
+    return it != closedWarm_.end() && it->second;
   }
 
   static std::function<void()> sequence(std::vector<std::function<void()>> steps) {
@@ -400,6 +428,11 @@ private:
   std::shared_ptr<AsOfFloor> floor_;   // ENC-1871; null: publishes none
   std::function<void()> pending_;   // the open bucket's latest sample
   std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
+  // ENC-1839: whether every clock value in the open bucket was warm, the same
+  // per kept closed bucket, and the first bucket index this clock saw.
+  bool bucketWarm_{true};
+  std::map<std::int64_t, bool> closedWarm_;
+  std::optional<std::int64_t> firstIdx_;
   bool stopped_{false};
 };
 
