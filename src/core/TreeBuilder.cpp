@@ -1796,9 +1796,19 @@ void registerBuiltinNodeTypes() {
     // keeping one value per key refuses it. A keyed branch beside a keyless
     // one is SOMETIMES keyed, which is enough. A Switch routes each value to
     // one case, so it passes null.
-    auto arrayBranches = [](const char* member, const char* memberwiseType) {
-      return [member, memberwiseType](const rapidjson::Value& v, const KeyFlowState& in,
-                                      KeyFlowContext& ctx, const std::string& path) {
+    //
+    // `keyedJoin` (ENC-1847, Aggregate): the node joins keyed values by bucket
+    // key (one tuple per key, re-emitted when an input re-sends that bucket).
+    // A value with no bucket key has no bucket to pair with, so a join where
+    // some input may carry a key and some input is not reliably keyed is
+    // refused rather than left to complete no tuple. (Pack carries an unkeyed
+    // field forward instead, so it needs no such rule.)
+    auto arrayBranches = [](const char* member, const char* memberwiseType,
+                            bool keyedJoin = false) {
+      return [member, memberwiseType, keyedJoin](const rapidjson::Value& v,
+                                                 const KeyFlowState& in,
+                                                 KeyFlowContext& ctx,
+                                                 const std::string& path) {
         Branches b;
         auto m = v.FindMember(member);
         if (m != v.MemberEnd() && m->value.IsArray()) {
@@ -1807,6 +1817,24 @@ void registerBuiltinNodeTypes() {
             const std::string p = path + "." + member + "[" + std::to_string(i) + "]";
             b.emplace_back(p, ctx.flow(arr[i], in, p));
           }
+        }
+        if (keyedJoin) {
+          const std::string* keyed = nullptr;
+          const std::string* unkeyed = nullptr;
+          for (const auto& br : b) {
+            if (!keyed && !br.second.mayKeys.empty()) keyed = &br.first;
+            if (!unkeyed && br.second.keys.empty()) unkeyed = &br.first;
+          }
+          if (keyed && unkeyed)
+            throw std::runtime_error(
+              "buildForRequest: " + std::string(memberwiseType) + " at " + path +
+              " joins input " + *keyed + ", which carries a bucket key, with input " +
+              *unkeyed + ", which does not always carry one. It pairs keyed values "
+              "by bucket key, so that a re-sent bucket (chart-fill SPEC D-g) is "
+              "paired with the other inputs' values for the same bucket, and a "
+              "value with no key has no bucket to pair with. Refused rather than "
+              "approximated (ENC-1847): bucket every input on the same grid, or "
+              "use Pack, which carries an unkeyed field forward");
         }
         if (std::strcmp(member, "cases") == 0) {   // Switch's fallback branch
           auto d = v.FindMember("default");
@@ -1843,7 +1871,8 @@ void registerBuiltinNodeTypes() {
     };
     NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs", "Tee"));
     NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases", nullptr));
-    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs", "Aggregate"));
+    NodeTypeRegistry::declareKeyFlow("Aggregate",
+                                     arrayBranches("inputs", "Aggregate", true));
 
     // ENC-1840 — the nodes that keep ONE contribution per bucket key (chart-
     // fill D-g: a re-sent bucket replaces its earlier view) refuse member-wise
