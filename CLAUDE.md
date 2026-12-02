@@ -243,7 +243,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   `Pack` record is warm iff every joined value is, a pulled sample carries its clock's. A
   forgotten bit therefore fills as no data, never as a guess. Live ignores it. A value an
   event computer delivers or writes is cold until THAT computer's declared warm-up is met
-  (its count of records of its own event type for the stream, and its span); an
+  (its count of records of its own event type for the stream, and its span) — or,
+  when it declares its outputs per field (`FillDeclaration::withOutput`, ENC-1904), until
+  that field's own warm-up is met, an unlisted field never, and the fill walk then plans
+  only the fields a tree reads, so a raw-only tree waits for no TA warm-up; an
   `AtomicAccessor` sample of a computer's key takes that key's warmth, a raw key is warm
   (`Dispatcher::derivedWarmAt`, fed by `ComputeContext::setAt`/`setVersions`). A node type that holds history must declare
   `FillDeclaration::tracksWarmth` or the fill walk refuses it; GroupSplit over history,

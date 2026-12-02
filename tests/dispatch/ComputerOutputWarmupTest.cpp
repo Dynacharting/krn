@@ -11,8 +11,9 @@
 //   * a tree reading the average still plans exactly its declared count;
 //   * the warm/cold bit of each value follows its own field's warm-up, pushed
 //     and pulled alike;
-//   * a field the computer did not list, and a computer that lists none, are
-//     judged by the single per-computer depth — the fallback, unchanged.
+//   * a computer that lists none is judged by the single per-computer depth —
+//     the fallback, unchanged; a field missing from a declared list is never
+//     warm.
 //
 // Negative control: with the walk and the Dispatcher reverted to the
 // per-computer depth (the headers kept), the raw-only cases go red.
@@ -255,12 +256,26 @@ TEST_F(ComputerOutputWarmup, ATaOutputIsColdForExactlyItsDeclaredWarmUp) {
   expectWarmFrom(replayFromFirstTick(pulled("avgN"), kTicks), kAvgN, kTicks);
 }
 
-// A field the computer writes but did not list is judged by the per-computer
-// depth: a missing entry never makes a value warm early.
-TEST_F(ComputerOutputWarmup, AnUnlistedOutputFallsBackToThePerComputerDepth) {
+// A field the computer writes but did not list is a declaration defect: never
+// warm, whatever the per-computer depth (the review's probe: a list naming
+// only lastPrice, with depth left at zero, while avgN is also written).
+TEST_F(ComputerOutputWarmup, AnUnlistedOutputIsNeverWarm) {
   registerComputer(/*perField=*/true);
-  expectWarmFrom(replayFromFirstTick(head("extra"), kTicks), kAvgN, kTicks);
-  expectWarmFrom(replayFromFirstTick(pulled("extra"), kTicks), kAvgN, kTicks);
+  expectWarmFrom(replayFromFirstTick(head("extra"), kTicks), kTicks, kTicks);
+  expectWarmFrom(replayFromFirstTick(pulled("extra"), kTicks), kTicks, kTicks);
+}
+
+TEST_F(ComputerOutputWarmup, AnUnlistedOutputIsNeverWarmWithAZeroFallback) {
+  engine::EventComputerRegistry::registerFactory(
+      kType, "outwarm.partial",
+      engine::EventComputerRegistry::Factory{
+          [](const util::Config&) { return std::make_unique<TwoOutputComputer>(); }},
+      engine::ComponentFillFn{[](const util::Config&) {
+        return engine::FillDeclaration::replayableWith().writingAsOf().withOutput("lastPrice");
+      }});
+  expectWarmFrom(replayFromFirstTick(head("avgN"), kTicks), kTicks, kTicks);
+  expectWarmFrom(replayFromFirstTick(pulled("avgN"), kTicks), kTicks, kTicks);
+  expectWarmFrom(replayFromFirstTick(head("lastPrice"), kTicks), 0, kTicks);
 }
 
 // With only the per-computer depth, every output waits for it (unchanged).
