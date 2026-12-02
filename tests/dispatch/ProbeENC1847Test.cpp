@@ -97,8 +97,9 @@ PLog prun(const std::string& json, const std::vector<PTick>& ticks) {
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     for (const auto& [k, v] : t.f)
-      payload->AddMember(rapidjson::Value(k.c_str(), payload->GetAllocator()), v,
-                         payload->GetAllocator());
+    { rapidjson::Value kk(k.c_str(), payload->GetAllocator());
+      rapidjson::Value vv(v);
+      payload->AddMember(kk, vv, payload->GetAllocator()); }
     Event ev;
     ev.symbol = "BTC";
     ev.payload = payload;
