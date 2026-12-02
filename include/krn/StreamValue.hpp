@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 
+#include "krn/KeyValue.hpp"
+
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -173,12 +175,33 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 //
 // **0 means "no watermark"** — the stream has never seen a value with event
 // time, so it has no position in the data to report.
+//
+// `keys` (ENC-1834, SPEC specs/2026-12-01-chart-fill D-h, D-k, D-m) carries the
+// values of this value's output keys OTHER than what `bucketStartMs` already
+// carries: a key a plugin's bucketing node declares (a depth heat map's
+// `price`), each named by its `OutputKey::name`, in the key's own units and
+// dtype. The node that declares a key stamps its value; a node that only
+// transforms one value (Expr, Field, VectorReducer, a pass-through) carries its
+// input's `keys` on, and a node sampled on a clock (AtomicAccessor) carries the
+// clock's. A bucketing builtin (TumblingWindow, BucketTime) starts a fresh key
+// set, so it emits none here (SPEC M2: the last bucketing step decides the key).
+// The joins (Pack, Aggregate) and Worker key their state by `bucketStartMs`
+// alone and carry none: a plugin key that must survive one is refused at the
+// `Responder` as missing, loudly, rather than paired by the wrong key.
+//
+// The event-time key needs no entry: the `Responder` derives its value from
+// `bucketStartMs`. At the `Responder` this member is REWRITTEN, like
+// `watermarkNs`: what the send callback receives is the full key tuple in the
+// order the `subscribed` ack declared it, or empty (the rule is on
+// `nodes::Responder`). An empty vector costs no allocation, so an unkeyed
+// value pays nothing for it.
 struct StreamValue {
   std::string symbol;
   ArgType value;
   std::int64_t bucketStartMs{0};
   std::int64_t eventTimeNs{0};
   std::int64_t watermarkNs{0};
+  std::vector<KeyValue> keys;
 };
 
 } // namespace krn
