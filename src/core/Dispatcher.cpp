@@ -438,9 +438,24 @@ void Dispatcher::ingest(const std::string& symbol,
       view.window.reserve(w);
       for (std::size_t i = n - w; i < n; ++i) view.window.push_back(e[i].second);
       if (late && view.timed && idx != static_cast<std::size_t>(-1)) {
-        const std::size_t from = idx >= _maxHistory ? idx - _maxHistory : 0;
+        // A version older than the store keeps (below the base in force at
+        // the cutoff) is never read: start no earlier than that base's time.
+        std::size_t start = idx;
+        if (keepSpan) {
+          auto firstIn = std::lower_bound(
+              e.begin(), e.end(), cutoff,
+              [](const auto& v, std::int64_t x) { return v.first < x; });
+          if (firstIn != e.begin()) {
+            const std::int64_t baseT = std::prev(firstIn)->first;
+            const auto baseFirst = std::lower_bound(
+                e.begin(), e.end(), baseT,
+                [](const auto& v, std::int64_t x) { return v.first < x; });
+            start = std::max(start, static_cast<std::size_t>(baseFirst - e.begin()));
+          }
+        }
+        const std::size_t from = start >= _maxHistory ? start - _maxHistory : 0;
         view.entries.assign(e.begin() + static_cast<std::ptrdiff_t>(from), e.end());
-        view.fromIdx = idx - from;
+        view.fromIdx = start - from;
       } else {
         view.entries.push_back(e.back());
       }
@@ -522,6 +537,8 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   }
 }
 
+// The pre-ENC-1842 entry point: `history` is one tick's window, in order, and
+// the tick (at `eventTimeNs`, 0 untimed) is its newest entry.
 void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
                                               const std::string& field,
                                               const std::vector<double>& history,
@@ -529,6 +546,49 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
                                               const std::unordered_set<std::string>* readKeys,
                                               std::int64_t eventTimeNs)
 {
+  HistoryView view;
+  view.timed  = eventTimeNs != 0;
+  view.window = history;
+  if (!history.empty()) view.entries.emplace_back(eventTimeNs, history.back());
+  storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs);
+}
+
+// ENC-1842. The widest lookback a clock reader declared on a store key this
+// field's builtins write: `<fn>` (flat) or `<field>.<fn>` (namespaced).
+std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
+                                           const std::string& field) const {
+  if (!_store) return -1;
+  const bool nsByField = _cfg.atomicKeyNamespaceByField;
+  const std::string prefix = field + ".";
+  auto& fmap = FunctionMap::instance();
+  std::int64_t widest = -1;
+  for (const auto& [key, lb] : _store->declaredLookbacks(symbol)) {
+    std::string fn;
+    if (nsByField) {
+      if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0)
+        continue;
+      fn = key.substr(prefix.size());
+    } else {
+      fn = key;
+    }
+    bool isBuiltin = false;
+    try {
+      isBuiltin = static_cast<bool>(fmap.getFunction(fn));
+    } catch (const std::exception&) {   // not a builtin: a raw or computer key
+    }
+    if (isBuiltin) widest = std::max(widest, lb);
+  }
+  return widest;
+}
+
+void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
+                                         const std::string& field,
+                                         const HistoryView& view,
+                                         bool elide,
+                                         const std::unordered_set<std::string>* readKeys,
+                                         std::int64_t eventTimeNs)
+{
+  const std::vector<double>& history = view.window;
   // ENC-1008. `field` is folded into the stored key only when
   // `atomicKeyNamespaceByField` is on; see the ATOMIC-KEY CONTRACT on the
   // declaration in Dispatcher.hpp for what the two states mean and what
@@ -595,7 +655,20 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
       // by every field of the symbol, so a second field driving the same
       // builtin destroys the first field's value. `<field>.<fn>` gives each
       // source field its own slot.
-      _store->set(symbol, storedKey, result);
+      //
+      // ENC-1842 (chart-fill M6): written AS OF EVENT TIME. The current value
+      // is the version at the history's newest time (an in-order tick's own).
+      // A straggler changed the value as of its own time and every later one,
+      // so for a key a clock reader declared a lookback on, each of those
+      // versions the store keeps is recomputed over its own window — the
+      // last `taHistoryMax` entries at or before it, exactly what the fill,
+      // replaying in event-time order, computed there. An untimed tick writes
+      // untimed, as before.
+      if (!view.timed || view.entries.empty()) {
+        _store->set(symbol, storedKey, result);
+      } else {
+        writeBuiltinVersions(symbol, storedKey, fn, view, result);
+      }
     }
 
     // Same routing rule as the raw-field path — see Dispatcher::deliver.
