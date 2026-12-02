@@ -1805,8 +1805,10 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 //
 //   BucketTime, Interval  LATE: marks its handOut. Withholds (the value only
 //                         moves its clock). Its child is driven by its pulse:
-//                         built `underPulse`.
-//   TumblingWindow        LATE: marks its handOut. Withholds (bucket N waits
+//                         built `underPulse`. Interval stamps no bucket:
+//                         it marks `lateUnkeyed` too (ENC-1857, keyedness
+//                         read from the type's output-key declaration).
+//   TumblingWindow       LATE: marks its handOut. Withholds (bucket N waits
 //                         for N+1's first value).
 //   Listener              ORIGINATES current values (its own clock's ticks):
 //                         marks its handOut current, even inside a window's
@@ -2127,7 +2129,7 @@ void registerBuiltinNodeTypes() {
         refuseReadBehindClock("Interval", child, downstream, deps);
         auto node = std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
-        markHandsOutLate(deps);   // ENC-1854
+        markWindowHandsOut(deps, "Interval", v);   // ENC-1854, ENC-1857
         return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
@@ -2168,7 +2170,7 @@ void registerBuiltinNodeTypes() {
         auto node = std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));
-        markHandsOutLate(deps);   // ENC-1854
+        markWindowHandsOut(deps, "BucketTime", v);   // ENC-1854, ENC-1857
         return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
@@ -2193,7 +2195,7 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
       refuseReadAfterWindow(downstream, deps);   // ENC-1852
-      markHandsOutLate(deps);                    // ENC-1854
+      markWindowHandsOut(deps, "TumblingWindow", v);   // ENC-1854, ENC-1857
 
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
           downstream,
