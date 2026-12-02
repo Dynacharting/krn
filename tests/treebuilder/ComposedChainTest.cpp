@@ -1002,6 +1002,9 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 //
 // ENC-1854: the other input was a bare store read, which a window's output may
 // no longer sit beside (look-ahead); it is read under a timer of its own now.
+// And the child's own join may not pair the pulse's sample with a bare
+// Listener's values, so that Listener feeds a timer of its own — still a
+// Listener inside the Interval's child, which is what this pins.
 TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -1009,7 +1012,10 @@ TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
       {"type":"Interval","ms":1000,
        "child":{"type":"Aggregate","arity":2,"inputs":[
          {"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"},
-         {"type":"Listener","streamKey":"AAPL","field":"bb"}]}},
+         {"type":"Chain","stages":[
+           {"type":"Listener","streamKey":"AAPL","field":"bb"},
+           {"type":"Interval","ms":1000,
+            "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"bb"}}]}]}},
       {"type":"Interval","ms":1000,
        "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"cc"}}]}
   })";

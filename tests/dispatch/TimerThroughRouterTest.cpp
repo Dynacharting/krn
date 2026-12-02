@@ -421,8 +421,19 @@ TEST(TimerThroughRouter, AMaterializeOnlySplitChildIsNotRefused) {
         {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}})"));
 }
 
+// ENC-1854: these two joins pair the pulse's sample with a value the Listener
+// hands on at every tick — after the bucket, too — so they are refused now, by
+// the join rule. What they pin is unchanged: the ENC-1850 rule (a reader
+// behind the clock) does not fire on a self-clocked input.
+void expectNotRefusedFor1850(const Replay& r) {
+  EXPECT_EQ(r.buildError.find("ENC-1850"), std::string::npos) << r.buildError;
+  EXPECT_EQ(r.buildError.find("ENC-1852"), std::string::npos) << r.buildError;
+  EXPECT_NE(r.buildError.find("ENC-1854"), std::string::npos) << r.buildError;
+  EXPECT_EQ(r.listenersAfterRefusal, 0u);
+}
+
 TEST(TimerThroughRouter, ASelfClockedFanInInputIsNotRefused) {
-  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+  expectNotRefusedFor1850(replay(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"child":{"type":"Aggregate","arity":2,"inputs":[
       {"type":"Chain","stages":[
         {"type":"Listener","streamKey":"BTC","field":"px"},
@@ -431,7 +442,7 @@ TEST(TimerThroughRouter, ASelfClockedFanInInputIsNotRefused) {
 }
 
 TEST(TimerThroughRouter, ASelfClockedPackFieldIsNotRefused) {
-  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+  expectNotRefusedFor1850(replay(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
       "c":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
       "q":{"type":"Chain","stages":[
@@ -1138,4 +1149,111 @@ TEST(TimerBesideJoinInput, ATimerBindingJoinedOnlyWithTimersStillBuilds) {
         "a":{"type":"Ref","name":"bar"},
         "b":{"type":"BucketTime","ms":60000,"child":
           {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}}})").c_str()));
+}
+
+// ─── ENC-1854 review: late and current values reaching ONE input ───────────
+//
+// "A window somewhere in the input" is not "the input hands on only late
+// values". Each of these built after the first cut and read bar 0 as 1035004.
+
+namespace {
+// qty alone at 60 s, inside minute 1, before px at 75 s closes minute 0.
+const std::vector<Tick> kQtyFirst = {
+  {0}, {15'000}, {30'000}, {45'000},
+  {60'000, /*px=*/false, /*qty=*/true},
+  {75'000}, {90'000}, {105'000}, {120'000}};
+} // namespace
+
+// A router with a window in one branch and a store read in another.
+TEST(TimerBesideJoinInput, ASwitchMixingAWindowAndAStoreReadIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Switch","select":1,"cases":[
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()));
+}
+
+TEST(TimerBesideJoinInput, ATeeMixingAWindowAndAStoreReadIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Tee","outputs":[
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()));
+}
+
+// A Ref as a window's child: the binding's producer feeds the window's
+// downstream directly, at the Let's clock, so the window passes nothing.
+TEST(TimerBesideJoinInput, ARefAsAWindowsChildIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{
+      "q":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+      "body":{"type":"Pack","fields":{
+        "b":{"type":"BucketTime","ms":60000,"child":{"type":"Ref","name":"q"}},
+        "a":{"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}}})").c_str()));
+}
+
+// A Listener as a window's child hands its own ticks on, not the pulse's.
+TEST(TimerBesideJoinInput, AListenerAsAWindowsChildIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"BucketTime","ms":60000,"child":
+        {"type":"Listener","streamKey":"BTC","field":"qty"}},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str(),
+    &kQtyFirst));
+}
+
+// A join inside one window's child is safe only when every input is read at
+// the pulse: a Listener input is read at its own ticks.
+TEST(TimerBesideJoinInput, AListenerInAJoinInsideAWindowsChildIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
+      "a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}}})").c_str(),
+    &kQtyFirst));
+}
+
+// ─── controls: wrappers holding windows only ───────────────────────────────
+
+TEST(TimerBesideJoinInput, ASwitchOfWindowsBesideAWindowStillBuilds) {
+  expectNoLookAhead(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Switch","select":0,"cases":[
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()),
+    1, {barAt}, true);
+}
+
+TEST(TimerBesideJoinInput, ASplitOfWindowsBesideAWindowStillBuilds) {
+  expectNoLookAhead(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"GroupSplit","child":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()),
+    1, {barAt}, true);
+}
+
+TEST(TimerBesideJoinInput, AListenerFeedingAWindowBesideAWindowStillBuilds) {
+  expectNoLookAhead(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()),
+    1, {barAt}, true);
 }

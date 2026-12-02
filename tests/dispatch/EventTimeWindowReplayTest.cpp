@@ -306,6 +306,10 @@ TEST(EventTimeWindowReplay, OneTimerBehindAJoinStillBuilds) {
 // A timer shuts down the subtree it was built with: a Listener under its
 // "child" is unsubscribed on teardown (before, it stayed registered with the
 // Dispatcher — walked on every tick — after the request was gone).
+//
+// ENC-1854: a bare Listener beside the pulse's sample in the child's join is
+// refused (it pairs the bar with later values), so the Listener feeds a timer
+// of its own; it is still a Listener under the outer timer.
 TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
@@ -316,7 +320,10 @@ TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
   d.Parse(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,
       "child":{"type":"Aggregate","arity":2,"inputs":[
-        {"type":"Listener","streamKey":"BTC","field":"qty"},
+        {"type":"Chain","stages":[
+          {"type":"Listener","streamKey":"BTC","field":"qty"},
+          {"type":"BucketTime","ms":60000,
+           "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},
         {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})");
   ASSERT_FALSE(d.HasParseError());
   const std::size_t before = disp.subscriptionCount();

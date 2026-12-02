@@ -46,6 +46,8 @@ public:
   bool bindAdvancesClock() const noexcept override { return anyBoundBranchAdvancesClock_; }
   // Any branch may be handed the value, so any branch's answer.
   bool readsBehindClock() const noexcept override { return anyBranchReadsBehindClock_; }
+  // ENC-1854: any branch may be handed the value, so only when all withhold it.
+  bool withholdsValue() const noexcept override { return allBranchesWithhold_; }
 
   std::size_t caseCount() const noexcept;
 
@@ -57,6 +59,7 @@ private:
   bool anyBranchSamplesAtClock_{false};
   bool anyBoundBranchAdvancesClock_{false};
   bool anyBranchReadsBehindClock_{false};
+  bool allBranchesWithhold_{true};
   expr::Compiled sel_;
   std::vector<std::shared_ptr<INode>> cases_;
   std::shared_ptr<INode> default_;  // may be null
