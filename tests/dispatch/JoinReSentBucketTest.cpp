@@ -388,10 +388,10 @@ TEST(JoinReSentBucket, Enc1855Repro) {
         {"type":"TumblingWindow","periodMs":60000,"latenessMs":180000},
         {"type":"VectorReducer","fn":"last"}]}})";
   const std::vector<Tick> live = {
-    {10'000, 1, 1}, {70'000, std::nullopt, 2}, {130'000, std::nullopt, 3},
-    {230'000, std::nullopt, 4},
+    {10'000, 1, 1}, {70'000, 5, 2}, {130'000, std::nullopt, 3},
+    {190'000, std::nullopt, 4}, {230'000, std::nullopt, 5}, {250'000, std::nullopt, 6},
     {20'000, 7, std::nullopt},                          // straggler
-    {300'000, 2, 5}};
+    {400'000, 2, 7}};
   const auto l = run(kJson, live);
   const auto f = run(kJson, inEventTimeOrder(live));
   for (const auto& [k, v] : f.merged()) std::cout << "fill " << (k - kT0Ms) / kMinMs << " " << v << "\n";
