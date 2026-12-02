@@ -52,9 +52,13 @@ namespace krn::eventtime {
 // for every bar whose last event is at or after it. So its own bucket and
 // every later kept closed bucket fire again, oldest first, each sampled as of
 // its own last event, and the open bucket's pending sample is re-taken as of
-// its own (see `onLate`). Raw fields and builtin atomics so far (ENC-1841,
-// ENC-1842), computer keys (ENC-1843) and provider keys with an as-of resolve
-// (ENC-1844). A late write to a sampled key that
+// its own (see `onLate`). That holds for every kind of field a pull child
+// reads: raw fields (ENC-1841), builtin atomics (ENC-1842), computer keys
+// (ENC-1843) and provider keys with an as-of resolve (ENC-1844). So ENC-1823's
+// second known limit — a re-fired bar reading a field newer than itself, and a
+// straggler's field leaking into the open bar — is retired; the end-to-end
+// gate is `tests/dispatch/LiveEqualsFillGateTest.cpp` (ENC-1845). A late write
+// to a sampled key that
 // never reaches the clock takes the same re-sample through the store's
 // watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
 // value.
