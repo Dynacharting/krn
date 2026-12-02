@@ -70,4 +70,45 @@ struct BucketClock {
   }
 };
 
+// ENC-1823 / chart-fill D-g — LATENESS. A "closed" bucket is only logical: a
+// value whose event time lies in a bucket the clock has already passed updates
+// THAT bucket, which goes out again (the Responder gives it a strictly higher
+// watermark). To re-emit a bucket a window must keep it, so retention is
+// bounded by a lateness span the tree DECLARES on the window node
+// (`latenessMs`; default one period — Nick, 2026-12-01). The bound is in event
+// time, measured from the latest event time the window has seen:
+//
+//   cutoff = latestSeenNs - latenessNs
+//
+// A value in a closed bucket is accepted iff its event time >= cutoff, and a
+// closed bucket is kept iff it can still receive one, i.e. iff its index is
+// >= bucketIndex(cutoff). A value older than the cutoff can no longer be placed
+// correctly, so it is DROPPED (a warning and a counter) — never counted in the
+// open bucket. A value in the open bucket is never late. Nothing here reads a
+// clock: the cutoff moves only with the data (D-f). A history fill replays L1
+// in event-time order, has no stragglers, and is unaffected by the bound.
+struct Lateness {
+  std::int64_t latenessNs{0};
+  std::int64_t latestSeenNs{0};
+  bool         seen{false};
+
+  void observe(std::int64_t eventTimeNs) noexcept {
+    if (!seen || eventTimeNs > latestSeenNs) latestSeenNs = eventTimeNs;
+    seen = true;
+  }
+  std::int64_t cutoffNs() const noexcept { return latestSeenNs - latenessNs; }
+  bool accepts(std::int64_t eventTimeNs) const noexcept {
+    return eventTimeNs >= cutoffNs();
+  }
+  // The oldest closed bucket that can still receive a value.
+  std::int64_t oldestKept(std::int64_t periodMs) const noexcept {
+    return bucketIndex(cutoffNs(), periodMs);
+  }
+};
+
+// The largest `latenessMs` a node accepts: past it the span overflows int64
+// nanoseconds once subtracted from an event time. A representation limit, not
+// a policy one (chart-fill D-r: no size limits in v1).
+inline constexpr std::int64_t kMaxLatenessMs = 4'000'000'000'000;   // ~126 years
+
 } // namespace krn::eventtime

@@ -1,5 +1,6 @@
 #include "krn/nodes/Aggregate.hpp"
 #include "krn/util/Logger.hpp"
+#include "krn/util/Metrics.hpp"
 #include <stdexcept>
 #include <utility>
 
@@ -8,12 +9,15 @@ namespace krn {
 Aggregate::Aggregate(std::size_t arity,
                      std::shared_ptr<INode> parent,
                      JoinBy by,
-                     std::string outStreamKey)
-  : arity_(arity), by_(by), outKey_(std::move(outStreamKey)),
+                     std::string outStreamKey,
+                     std::vector<std::int64_t> inputReachMs)
+  : reachMs_(std::move(inputReachMs)), arity_(arity), by_(by), outKey_(std::move(outStreamKey)),
     parent_(std::move(parent))
 {
   if (arity_ == 0)
     throw std::invalid_argument("Aggregate: arity must be > 0");
+  if (!reachMs_.empty() && reachMs_.size() != arity_)
+    throw std::invalid_argument("Aggregate: one reach per input required");
 
   // ENC-1292 / SPEC section 5 Q6. A `by:"none"` join has no per-symbol
   // identity to emit under — that is the point of it — so it MUST be given
@@ -27,6 +31,25 @@ Aggregate::Aggregate(std::size_t arity,
       "that ignores the symbol has no identity of its own and must be given "
       "the request's top-level 'streamKey' (SPEC "
       "specs/2026-09-20-krn-join-correctness section 5 Q6)");
+}
+
+std::size_t Aggregate::keptKeys(const std::string& joinKey) const {
+  std::lock_guard<std::mutex> lk(mx_);
+  auto it = buf_.find(joinKey);
+  return it == buf_.end() ? 0 : it->second.byKey.size();
+}
+
+bool Aggregate::everyInputIsPast(
+    const std::vector<std::optional<std::int64_t>>& frontier, std::int64_t k) const {
+  bool anyKeyed = false;
+  for (std::size_t i = 0; i < reachMs_.size(); ++i) {
+    const std::int64_t r = reachMs_[i];
+    if (r == kNeverKeyed) continue;
+    if (r == kReachUnknown) return false;
+    anyKeyed = true;
+    if (!frontier[i] || k > *frontier[i] - r) return false;
+  }
+  return anyKeyed;
 }
 
 void Aggregate::addPort(std::shared_ptr<INode> port) {
@@ -85,6 +108,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
 
   std::vector<ArgType> batch;
   std::shared_ptr<INode> p;
+  bool late = false;
   {
     std::lock_guard<std::mutex> lk(mx_);
     // Cap distinct symbol count to prevent unbounded map growth. Under
@@ -106,22 +130,83 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         return;
       }
       it->second.slots.resize(arity_);
+      it->second.unkeyedPort.resize(arity_, false);
+      it->second.frontier.resize(arity_);
     }
 
     auto& sb = it->second;
-    if (!sb.slots[portIndex].has_value()) ++sb.filled;
-    sb.slots[portIndex] = sv.value;          // last-value-wins within the tuple
+    const std::int64_t bucket = sv.bucketStartMs;
+    sb.unkeyedPort[portIndex] = (bucket == 0);
+    bool anyUnkeyed = false;
+    for (bool u : sb.unkeyedPort) anyUnkeyed = anyUnkeyed || u;
+    if (!anyUnkeyed) {
+      // ENC-1847 — every input keyed: the tuple for THIS bucket key, kept
+      // once complete so a re-sent bucket updates and re-emits its own tuple.
+      // Too late: at or before the newest key evicted, or a NEW key older
+      // than every kept key while the keys are full (it would be evicted the
+      // moment it was inserted).
+      late = (sb.horizon && bucket <= *sb.horizon) ||
+             (sb.byKey.size() >= kMaxHistoryKeys && bucket < sb.byKey.begin()->first);
+      if (!late) {
+        // The barrier's slots still follow every value, so a join that turns
+        // out to have an unkeyed input (below) starts from where it would.
+        if (!sb.slots[portIndex].has_value()) ++sb.filled;
+        sb.slots[portIndex] = sv.value;
+        if (!sb.frontier[portIndex] || bucket > *sb.frontier[portIndex])
+          sb.frontier[portIndex] = bucket;                    // ENC-1851
+        auto& t = sb.byKey[bucket];
+        if (t.slots.empty()) t.slots.resize(arity_);
+        if (!t.slots[portIndex].has_value()) ++t.filled;
+        t.slots[portIndex] = sv.value;
+        if (t.filled == arity_) {
+          batch.reserve(arity_);
+          for (std::size_t i = 0; i < arity_; ++i) batch.push_back(*t.slots[i]);
+          p = parent_;
+          // An emitted tuple's values are consumed by the barrier too, as
+          // they were before ENC-1847, so an input that later turns unkeyed
+          // does not re-pair them.
+          for (auto& s : sb.slots) s.reset();
+          sb.filled = 0;
+        }
+        // Bound the kept keys (ENC-1851): the oldest goes once no input can
+        // still send it, or past the safety cap, and a value for it or an
+        // older key is too late from then on.
+        while (!sb.byKey.empty() &&
+               (sb.byKey.size() > kMaxHistoryKeys ||
+                everyInputIsPast(sb.frontier, sb.byKey.begin()->first))) {
+          sb.horizon = sb.byKey.begin()->first;
+          sb.byKey.erase(sb.byKey.begin());
+        }
+      }
+    } else {
+      // An input whose latest value carries no bucket key: the barrier,
+      // exactly as before ENC-1847. Such a join's output is not reliably
+      // keyed (it reports no keys), so there is no fill for it to match.
+      if (!sb.slots[portIndex].has_value()) ++sb.filled;
+      sb.slots[portIndex] = sv.value;        // last-value-wins within the tuple
 
-    if (sb.filled < arity_) return;          // tuple not complete yet
+      if (sb.filled < arity_) return;        // tuple not complete yet
 
-    // Complete. Emit in DECLARED PORT ORDER, then reset the barrier.
-    batch.reserve(arity_);
-    for (std::size_t i = 0; i < arity_; ++i)
-      batch.push_back(std::move(*sb.slots[i]));
-    for (auto& s : sb.slots) s.reset();
-    sb.filled = 0;
+      // Complete. Emit in DECLARED PORT ORDER, then reset the barrier.
+      batch.reserve(arity_);
+      for (std::size_t i = 0; i < arity_; ++i)
+        batch.push_back(std::move(*sb.slots[i]));
+      for (auto& s : sb.slots) s.reset();
+      sb.filled = 0;
 
-    p = parent_;
+      p = parent_;
+    }
+  }
+
+  if (late) {
+    krn::util::MetricRegistry::instance().increment("aggregate.late_dropped");
+    if (!warnedLate_.exchange(true, std::memory_order_relaxed))
+      krn::util::logger().log(krn::util::LogLevel::Warn,
+        "Aggregate: dropping a value for a bucket key older than every key it "
+        "keeps (past every input's declared lateness, or past the safety cap of "
+        "kMaxHistoryKeys behind a slow or silent input); counted in aggregate.late_dropped",
+        {{"symbol", sv.symbol}});
+    return;
   }
 
   // Forward outside the lock to avoid holding it during downstream calls.

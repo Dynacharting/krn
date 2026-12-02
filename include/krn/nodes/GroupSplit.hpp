@@ -8,6 +8,17 @@
 
 namespace krn {
 
+// ENC-1850: how a GroupSplit's child answers the clock-hop predicates. The
+// child is built lazily, per key, so the builder learns this once from a
+// sandboxed probe of the child (every key's child has the same shape) and
+// hands it to the GroupSplit.
+struct GroupSplitChildClock {
+  bool samplesAtClock{false};
+  bool bindAdvancesClock{false};
+  bool readsBehindClock{false};
+  bool withholdsValue{false};   // ENC-1854
+};
+
 // Fans an incoming StreamValue out to a per-key child node, constructed on first use.
 //
 // ENC-1822: `deliverToChild == false` is for a child whose head would hand an
@@ -21,17 +32,55 @@ class GroupSplit final : public INode {
 public:
   using Factory = std::function<std::shared_ptr<INode>(const std::string& streamKey)>;
 
-  explicit GroupSplit(Factory makeChild, bool deliverToChild = true);
+  using ChildClock = GroupSplitChildClock;
+
+  explicit GroupSplit(Factory makeChild, bool deliverToChild = true,
+                      ChildClock childClock = {});
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
+  // ENC-1850 — A GROUPSPLIT IS A CLOCK HOP WHEN ITS CHILD SAMPLES AT THE
+  // CLOCK. See `INode::samplesAtClock`. Routing reads only `sv.symbol`, so
+  // picking (or building) the key's child at the bind gives the child
+  // `onValue` would give at delivery. `bindAtClock` does that on the clock's
+  // thread and binds the child. Without it a timer (`BucketTime`, `Interval`)
+  // over a GroupSplit deferred the whole routing to the bucket's hand-out,
+  // after the Dispatcher had written the NEXT bucket's first tick: look-ahead
+  // (chart-fill D-f). A child that is only materialized (`deliverToChild ==
+  // false`) is self-clocked and never receives the value, so that split is
+  // not a hop.
+  bool samplesAtClock() const noexcept override {
+    return deliverToChild_ && childClock_.samplesAtClock;
+  }
+  std::function<void()> bindAtClock(const StreamValue& clock) override;
+  bool bindAdvancesClock() const noexcept override {
+    return samplesAtClock() && childClock_.bindAdvancesClock;
+  }
+  // A materialize-only child is never handed the value, so it cannot read
+  // behind it.
+  bool readsBehindClock() const noexcept override {
+    return deliverToChild_ && childClock_.readsBehindClock;
+  }
+  // ENC-1854: a value not delivered to the child goes nowhere.
+  bool withholdsValue() const noexcept override {
+    return !deliverToChild_ || childClock_.withholdsValue;
+  }
+
 private:
+  // The child for `symbol`, built on first use; null when none may be built
+  // (shut down, cap reached, the factory gave none). Throws what the factory
+  // throws.
+  std::shared_ptr<INode> childFor(const std::string& symbol);
+
   static constexpr std::size_t MAX_CHILDREN = 10000;
   mutable std::shared_mutex mx_;
   Factory makeChild_;
   const bool deliverToChild_;
+  const ChildClock childClock_;
   std::unordered_map<std::string, std::shared_ptr<INode>> children_;
+  // ENC-1833: set by shutdown(); guarded by mx_. Once set, no child is built.
+  bool stopping_{false};
 };
 
 } // namespace krn

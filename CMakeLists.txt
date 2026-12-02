@@ -488,6 +488,13 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/DispatchTest.cpp
     tests/dispatch/EventTimePropagationTest.cpp
     tests/dispatch/EventTimeWindowReplayTest.cpp
+    tests/dispatch/ReSentBucketReplayTest.cpp
+    tests/dispatch/JoinReSentBucketTest.cpp
+    tests/dispatch/HistoryBoundByLatenessTest.cpp
+    tests/dispatch/RollupLatenessTest.cpp
+    tests/dispatch/TimerThroughTeeTest.cpp
+    tests/dispatch/TimerThroughRouterTest.cpp
+    tests/dispatch/UnkeyedWindowInJoinTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp
     tests/dispatch/WatermarkReplayTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp
@@ -530,6 +537,7 @@ if (KRN_BUILD_TESTS)
     tests/nodes/VectorReducerTest.cpp
     tests/nodes/WindowReducerCompositionTest.cpp
     tests/nodes/WorkerTest.cpp
+    tests/nodes/WorkerReSentBucketTest.cpp
     tests/registry/RegistryTest.cpp
     tests/server/RequestKeyHashTest.cpp
     tests/test_bootstrap.cpp
