@@ -23,14 +23,20 @@
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
+#include "krn/nodes/AtomicAccessor.hpp"
+#include "krn/nodes/BucketTime.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/nodes/Interval.hpp"
 #include "krn/nodes/Responder.hpp"
+#include "krn/nodes/Tee.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <iterator>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -300,6 +306,112 @@ TEST(AsOfProvider, AnAccessorWithNoBucketingClockUsesThePlainResolve) {
   ASSERT_EQ(sent.size(), kLive.size());
   for (const auto& s : sent) EXPECT_EQ(s.value, 7.0);
   EXPECT_TRUE(prov.asOfMs().empty());
+}
+
+// ---------------------------------------------------------------------------
+// THE TWO-FEED RE-TAKE (ENC-1885's note on this ticket). Both timers watch the
+// store keys their child reads (BucketTime ENC-1869, Interval ENC-1885), and a
+// late write re-takes the open bar ON THE LATE WRITER'S THREAD. With two feed
+// connections the clock symbol's next tick may already have moved a provider
+// (its book) before its clock value reaches the timer. A provider key read
+// beside the watched key (a Tee child) must then be read as of the bar, not
+// from that next tick. The interleaving is replayed on one thread, as in
+// IntervalAsOfTest's AReTakeReadsASiblingComputerKeyAsOfTheBarNotTheNextTick.
+
+namespace {
+
+struct Capture final : INode {
+  std::vector<std::pair<std::string, double>> got;   // (accessor's symbol, value)
+  void onValue(const StreamValue& sv) override {
+    const double* d = std::get_if<double>(&sv.value);
+    got.emplace_back(sv.symbol, d ? *d : -1.0);
+  }
+  void shutdown() noexcept override {}
+};
+
+// A book-like provider: its state changes at event times, and it keeps that
+// history. The plain resolve answers the newest state (what a live book
+// holds); the as-of resolve answers the state at or before the asked time.
+struct BookLike {
+  std::mutex                             mx;
+  std::map<std::int64_t, double>         byTimeNs;
+  void at(std::int64_t ns, double v) { std::lock_guard<std::mutex> lk(mx); byTimeNs[ns] = v; }
+  double latest() {
+    std::lock_guard<std::mutex> lk(mx);
+    return byTimeNs.empty() ? -1.0 : byTimeNs.rbegin()->second;
+  }
+  double asOf(std::int64_t ns) {
+    std::lock_guard<std::mutex> lk(mx);
+    auto it = byTimeNs.upper_bound(ns);
+    if (it == byTimeNs.begin()) throw std::out_of_range("before the first state");
+    return std::prev(it)->second;
+  }
+};
+
+// Returns bar 0's value for each symbol, as the timer handed it on at close.
+template <class Timer>
+std::map<std::string, double> reTakeBar0(bool withAsOf) {
+  const std::int64_t t0 = kT0Ms * kMsNs;
+  const std::string  ns = uniqueNs();
+  auto book = std::make_shared<BookLike>();
+  AtomicProviderRegistry::ProviderFn plain =
+      [book](const std::string&, const std::string&) { return book->latest(); };
+  if (withAsOf) {
+    AtomicProviderRegistry::registerNamespace(
+        ns, std::move(plain),
+        [book](const std::string&, const std::string&, std::int64_t t) { return book->asOf(t); },
+        engine::ComponentFillFn{});
+  } else {
+    AtomicProviderRegistry::registerNamespace(ns, std::move(plain));
+  }
+
+  AtomicStore store;
+  auto cap   = std::make_shared<Capture>();
+  auto bx    = std::make_shared<AtomicAccessor>("B", "x", &store, cap);
+  auto depth = std::make_shared<AtomicAccessor>("A", ns + ".depth", &store, cap);
+  auto tee   = std::make_shared<Tee>(std::vector<std::shared_ptr<INode>>{bx, depth});
+  auto timer = std::make_shared<Timer>(std::chrono::milliseconds(60'000), tee, true);
+  auto clockAt = [&](std::int64_t ms) { return StreamValue{"A", 0.0, 0, t0 + ms * kMsNs}; };
+
+  // Thread A, tick @105 ms: the book moves to 1, then the clock.
+  store.setAt("B", "x", 10.0, t0 + 100 * kMsNs);
+  book->at(t0 + 105 * kMsNs, 1.0);
+  if (auto d = timer->bindAtClock(clockAt(105))) d();
+  // Thread A, tick @61 s: the book moves first (the NEXT bar's state) ...
+  book->at(t0 + 61'000 * kMsNs, 999.0);
+  // ... thread B interleaves a late write @103 ms: the watcher re-takes bar 0 ...
+  store.setAt("B", "x", 13.0, t0 + 103 * kMsNs);
+  // ... and thread A's clock value closes bar 0.
+  if (auto d = timer->bindAtClock(clockAt(61'000))) d();
+
+  std::map<std::string, double> bar0;
+  for (const auto& [s, v] : cap->got) bar0[s] = v;   // the last view handed on
+  timer->shutdown();
+  AtomicProviderRegistry::forgetNamespaceForTest(ns);
+  return bar0;
+}
+
+} // namespace
+
+TEST(AsOfProvider, AnIntervalReTakeReadsTheProviderAsOfTheBarNotTheNextTick) {
+  const auto bar0 = reTakeBar0<Interval>(/*withAsOf=*/true);
+  EXPECT_EQ(bar0.at("B"), 13.0) << "the late write is re-taken into the open bar";
+  EXPECT_EQ(bar0.at("A"), 1.0) << "bar 0 (last event 105 ms) read the book from the 61 s tick";
+}
+
+TEST(AsOfProvider, ABucketTimeReTakeReadsTheProviderAsOfTheBarNotTheNextTick) {
+  const auto bar0 = reTakeBar0<BucketTime>(/*withAsOf=*/true);
+  EXPECT_EQ(bar0.at("B"), 13.0) << "the late write is re-taken into the open bar";
+  EXPECT_EQ(bar0.at("A"), 1.0) << "bar 0 (last event 105 ms) read the book from the 61 s tick";
+}
+
+// The controls: the same interleaving through a provider with no as-of
+// resolve reads the next tick's book under both timers — the window this
+// ticket closes for a provider that implements it, and the documented
+// behaviour of one that does not.
+TEST(AsOfProvider, APlainProviderOnAReTakeStillReadsTheNextTick_BothTimers) {
+  EXPECT_EQ(reTakeBar0<Interval>(/*withAsOf=*/false).at("A"), 999.0);
+  EXPECT_EQ(reTakeBar0<BucketTime>(/*withAsOf=*/false).at("A"), 999.0);
 }
 
 // The registry contract on its own.
