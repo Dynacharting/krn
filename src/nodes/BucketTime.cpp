@@ -63,9 +63,17 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
   // (a quote-only straggler, another symbol's key) still re-samples bars.
   if (childSamplesAtClock_) {
     watcher_ = std::make_shared<Watcher>(this);
-    child_->declareAsOfLookback(AsOfDemand{
-        (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000,
-        watcher_});
+    try {
+      child_->declareAsOfLookback(AsOfDemand{
+          (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000,
+          watcher_});
+    } catch (...) {
+      // A partial declaration may have handed the watcher to someone who keeps
+      // it strongly (GroupSplit, for children built later). This object never
+      // finishes constructing, so its destructor will not detach: do it here.
+      watcher_->detach();
+      throw;
+    }
   }
 }
 

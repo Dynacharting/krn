@@ -493,7 +493,6 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/EventTimeWindowReplayTest.cpp
     tests/dispatch/AsOfEventTimeTest.cpp
     tests/dispatch/AsOfSampledWriteTest.cpp
-    tests/dispatch/ProbeENC1869Test.cpp
     tests/dispatch/ReSentBucketReplayTest.cpp
     tests/dispatch/JoinReSentBucketTest.cpp
     tests/dispatch/HistoryBoundByLatenessTest.cpp
