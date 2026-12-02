@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -101,6 +102,10 @@ public:
   // Read it as an observability accessor, not as engine state: nothing in
   // src/ calls it.
   std::size_t subscriptionCount() const;
+
+  /// ENC-1842 diagnostic for tests: how many entries the (symbol, field)
+  /// history holds (0 when none). A snapshot, like `subscriptionCount`.
+  std::size_t historyLength(const std::string& symbol, const std::string& field) const;
 
   // ENC-1625. `util::Config::inlineDagDrive` as this Dispatcher was built with
   // it. Read by the strand mint sites (`tree::buildForRequest`,
@@ -365,14 +370,20 @@ private:
   // ENC-1842 (chart-fill SPEC M6, slice 2): one field's history, in EVENT-TIME
   // order — a straggler is inserted at its own time, after any entry at the
   // same time (the later arrival wins, as in the fill). An untimed tick takes
-  // the newest entry's time, so it appends exactly as before.
+  // the newest entry's time, so it appends (its builtins are written untimed).
   //
   // It keeps the last `taHistoryMax` entries, and, when a clock reader
   // declared a lookback on one of the builtin keys this field writes
   // (`lookbackNs >= 0`), also every entry the versions inside that lookback
   // need: those at or after `newest - lookbackNs` plus `taHistoryMax` before
-  // them. Bounded the way ENC-1841's raw versions are: only for declared keys,
-  // by tick rate x lookback.
+  // them. No time keeps more than `taHistoryMax` entries (an older one at the
+  // same time is in no window again), so an untimed stream or one repeating
+  // a time stays at `taHistoryMax`. Bounded like ENC-1841's raw versions:
+  // only for declared keys, by distinct event times x lookback.
+  //
+  // COST: a straggler on a declared key recomputes each kept later version
+  // over its own window — O(entries since it x taHistoryMax) per subscribed
+  // builtin, on the ingress thread. Bounded by the lookback, not small.
   struct FieldHistory {
     std::deque<std::pair<std::int64_t, double>> entries;
     std::uint64_t lookbackGen{~std::uint64_t{0}};   // store generation seen
@@ -391,12 +402,20 @@ private:
     bool timed{false};
   };
 
+  // ENC-1842: `ingest` runs the builtins in two phases — `Store` for every
+  // field of the tick (compute + store write, results kept), then `Deliver`
+  // per field (fan-out from the kept results). `Both` is the one-call form.
+  enum class BuiltinPhase { Store, Deliver, Both };
+  using BuiltinResults = std::unordered_map<std::string, std::optional<double>>;
+
   void storeAndDeliverBuiltins(const std::string& symbol,
                                const std::string& field,
                                const HistoryView& view,
                                bool elide,
                                const std::unordered_set<std::string>* readKeys,
-                               std::int64_t eventTimeNs);
+                               std::int64_t eventTimeNs,
+                               BuiltinPhase phase,
+                               BuiltinResults* results);
 
   // One builtin's timed store write for a tick (see the call site).
   void writeBuiltinVersions(const std::string& symbol,

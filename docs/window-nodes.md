@@ -259,7 +259,12 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   straggler on, each over the last `taHistoryMax` entries at or before it, and
   every kept later bar re-fires. For that the history keeps, beside the last
   `taHistoryMax` entries, every entry inside the widest lookback declared on
-  one of the field's builtin keys plus `taHistoryMax` before them. The pushed
+  one of the field's builtin keys plus `taHistoryMax` before them (never more
+  than `taHistoryMax` at one time, so an untimed stream stays at the cap). A
+  tick's builtins are all written before any of its Listeners fire, so a clock
+  on one field sees another field's builtins of the same tick. The recompute
+  costs O(entries since the straggler × `taHistoryMax`) per subscribed builtin
+  on the ingress thread: bounded by the lookback, not small. The pushed
   value of a builtin Listener is still the current value (over the newest
   `taHistoryMax` entries) stamped with the tick's own time. Under the flat key
   namespace, a builtin driven by two fields recomputes over one field's history

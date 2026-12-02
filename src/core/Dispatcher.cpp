@@ -96,6 +96,15 @@ std::size_t Dispatcher::subscriptionCount() const {
   return n;
 }
 
+std::size_t Dispatcher::historyLength(const std::string& symbol,
+                                      const std::string& field) const {
+  std::shared_lock<std::shared_mutex> lock(_histMutex);
+  auto s = _histories.find(symbol);
+  if (s == _histories.end()) return 0;
+  auto f = s->second.find(field);
+  return f == s->second.end() ? 0 : f->second.entries.size();
+}
+
 void Dispatcher::unregisterListener(const std::string& symbol,
                                           const std::string& field,
                                           std::shared_ptr<INode> listener)
@@ -369,6 +378,22 @@ void Dispatcher::ingest(const std::string& symbol,
   const auto symListeners = listenerSnapshot(symbol);
   if (!symListeners) return;
 
+  // ENC-1842: TWO PASSES. The first updates every field's history and writes
+  // its builtins to the store; the second delivers, in exactly the order the
+  // single pass did (per field: its builtins, then its raw value). The raw
+  // fields are already in the store (above); without the split a Listener on
+  // an earlier field — a clock — fired before a later field's builtins of the
+  // same tick were written, so a straggler re-sampled bars from builtin
+  // versions that did not include it yet.
+  struct FieldPass {
+    const std::string*                         field;
+    const std::vector<std::shared_ptr<INode>>* nodes;
+    double                                     raw;
+    HistoryView                                view;
+    BuiltinResults                             results;
+  };
+  std::vector<FieldPass> passes;
+
   for (const auto& [field, nodes] : *symListeners) {
     if (nodes.empty() || !fields.has(field)) continue;
     double raw = 0.0;
@@ -413,6 +438,23 @@ void Dispatcher::ingest(const std::string& symbol,
       // front insert moves it.
       const auto inserted = e.insert(pos, {t, raw});
       std::size_t idx = static_cast<std::size_t>(inserted - e.begin());
+
+      // The new entry ends its time's group. An entry with `_maxHistory`
+      // later ones at its own time is in no window ever again (a window ends
+      // at a group's end, and a later entry at that time lands after it), so
+      // a group never holds more than `_maxHistory`. This is what bounds an
+      // untimed stream (every tick joins the newest group) and a stream that
+      // repeats one event time.
+      {
+        const auto groupFirst = std::lower_bound(
+            e.begin(), e.end(), t,
+            [](const auto& v, std::int64_t x) { return v.first < x; });
+        const std::size_t g0 = static_cast<std::size_t>(groupFirst - e.begin());
+        if (idx + 1 - g0 > _maxHistory) {
+          e.erase(groupFirst);
+          --idx;
+        }
+      }
 
       // Trim: the last `_maxHistory` entries, and with a lookback the
       // `_maxHistory` entries before the first one inside it.
@@ -466,10 +508,17 @@ void Dispatcher::ingest(const std::string& symbol,
       }
     }
 
-    storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs);
+    passes.push_back(FieldPass{&field, &nodes, raw, std::move(view), {}});
+    FieldPass& p = passes.back();
+    storeAndDeliverBuiltins(symbol, field, p.view, elide, readKeys, eventTimeNs,
+                            BuiltinPhase::Store, &p.results);
+  }
 
-    const StreamValue out{ symbol, raw, 0, eventTimeNs };
-    for (auto& node : nodes) {
+  for (FieldPass& p : passes) {
+    storeAndDeliverBuiltins(symbol, *p.field, p.view, elide, readKeys, eventTimeNs,
+                            BuiltinPhase::Deliver, &p.results);
+    const StreamValue out{ symbol, p.raw, 0, eventTimeNs };
+    for (auto& node : *p.nodes) {
       deliver(node, out);
     }
   }
@@ -555,7 +604,8 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
   view.timed  = eventTimeNs != 0;
   view.window = history;
   if (!history.empty()) view.entries.emplace_back(eventTimeNs, history.back());
-  storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs);
+  storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs,
+                          BuiltinPhase::Both, nullptr);
 }
 
 // ENC-1842. The widest lookback a clock reader declared on a store key this
@@ -646,9 +696,12 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
                                          const HistoryView& view,
                                          bool elide,
                                          const std::unordered_set<std::string>* readKeys,
-                                         std::int64_t eventTimeNs)
+                                         std::int64_t eventTimeNs,
+                                         BuiltinPhase phase,
+                                         BuiltinResults* results)
 {
   const std::vector<double>& history = view.window;
+  const bool deliverNow = phase != BuiltinPhase::Store;
   // ENC-1008. `field` is folded into the stored key only when
   // `atomicKeyNamespaceByField` is on; see the ATOMIC-KEY CONTRACT on the
   // declaration in Dispatcher.hpp for what the two states mean and what
@@ -696,6 +749,22 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       return;  // not subscribed -> skip compute
     }
 
+    // ENC-1842: the Deliver phase reuses what the Store phase computed and
+    // wrote; a builtin subscribed only since then (from inside an earlier
+    // delivery of this tick) is computed and written now, as it always was.
+    if (phase == BuiltinPhase::Deliver && results) {
+      auto it = results->find(fnName);
+      if (it != results->end()) {
+        if (!it->second) return;   // it threw in the Store phase
+        const StreamValue derived{ symbol, *it->second, 0, eventTimeNs };
+        if (bareIt != symListeners.end())
+          for (auto& l : bareIt->second) deliver(l, derived);
+        if (nsIt != symListeners.end())
+          for (auto& l : nsIt->second) deliver(l, derived);
+        return;
+      }
+    }
+
     double result = 0.0;
     try {
       result = fn(history);
@@ -704,8 +773,10 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
                               "Dispatcher: atomic function error",
                               { {"symbol", symbol}, {"fn", fnName},
                                 {"err", ex.what()} });
+      if (results) (*results)[fnName] = std::nullopt;
       return;
     }
+    if (results) (*results)[fnName] = result;
 
     // ENC-1627: with elision on, only a declared pull read is stored. The
     // value is still computed above and still delivered below.
@@ -731,6 +802,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       }
     }
 
+    if (!deliverNow) return;
     // Same routing rule as the raw-field path — see Dispatcher::deliver.
     const StreamValue derived{ symbol, result, 0, eventTimeNs };
     const auto notify = [&](const std::vector<std::shared_ptr<INode>>& targets) {

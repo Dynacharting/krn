@@ -278,3 +278,123 @@ TEST(AsOfBuiltin, ADerivedWriteReplacesItsVersionsAndChangesEverythingAfter) {
   EXPECT_EQ(store.asOfChangedUntil("BTC", "mean", 160 * kMsNs), 160 * kMsNs)
       << "nothing was written at 160ms";
 }
+
+// Review finding 2: the CLOCK field sorts before the builtin's source field.
+// Each tick carries `px` (the clock) and `vol`; the bar reads `vol.mean`. The
+// Dispatcher delivers fields in name order, so before the two-pass ingest the
+// clock saw the straggler before `vol`'s versions for it were written, and
+// minute 0 never re-fired.
+TEST(AsOfBuiltin, AClockOnAnEarlierFieldSeesThisTicksBuiltins) {
+  struct VTick { std::int64_t ms; double vol; };
+  auto runTwo = [](const std::vector<VTick>& ticks) {
+    util::Config cfg;
+    cfg.atomicKeyNamespaceByField = true;
+    AtomicStore store;
+    Dispatcher disp(nullptr, &store, cfg);
+    tree::Deps deps;
+    deps.store = &store;
+    deps.dispatcher = &disp;
+    std::map<std::int64_t, Merged> bars;
+    auto sink = [](auto* out) {
+      return std::make_shared<nodes::Responder>(
+          [out](const server::RequestKey&, const StreamValue& sv) {
+            if (!out) return;
+            const double* d = std::get_if<double>(&sv.value);
+            auto it = out->find(sv.bucketStartMs);
+            if (it == out->end() || sv.watermarkNs > it->second.watermarkNs)
+              (*out)[sv.bucketStartMs] = Merged{sv.watermarkNs, d ? *d : -1.0};
+          },
+          server::RequestKey{1});
+    };
+    std::vector<tree::BuiltChain> chains;
+    for (const char* json : {
+             R"({"key":1,"streamKey":"BTC","field":"px",
+                 "node":{"type":"BucketTime","ms":60000,"latenessMs":60000,
+                         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"vol.mean"}}})",
+             R"({"key":2,"streamKey":"BTC","field":"vol"})",
+             R"({"key":3,"streamKey":"BTC","field":"vol.mean"})"}) {
+      rapidjson::Document d;
+      d.Parse(json);
+      chains.push_back(tree::buildForRequest(
+          d, deps, sink(chains.empty() ? &bars : nullptr)));
+    }
+    for (const VTick& t : ticks) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      payload->AddMember("px", 1.0, payload->GetAllocator());
+      payload->AddMember("vol", t.vol, payload->GetAllocator());
+      Event ev;
+      ev.symbol = "BTC";
+      ev.payload = payload;
+      ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+      disp.onTick(ev);
+    }
+    for (auto& c : chains) {
+      for (auto& n : c.keepAlive) if (n) n->shutdown();
+      if (c.head) c.head->shutdown();
+    }
+    return bars;
+  };
+  std::vector<VTick> live = {{0, 10}, {30'000, 20}, {60'000, 30},
+                             {10'000, 100}, {65'000, 40}, {120'000, 50}};
+  std::vector<VTick> fill = live;
+  std::stable_sort(fill.begin(), fill.end(),
+                   [](const VTick& a, const VTick& b) { return a.ms < b.ms; });
+  const auto l = runTwo(live);
+  const auto f = runTwo(fill);
+  ASSERT_TRUE(f.count(kT0Ms));
+  EXPECT_DOUBLE_EQ(f.at(kT0Ms).value, (10.0 + 100.0 + 20.0) / 3.0)
+      << "the fill's own bar read the previous tick's vol.mean";
+  ASSERT_EQ(l.size(), f.size());
+  for (const auto& [k, m] : f) EXPECT_DOUBLE_EQ(l.at(k).value, m.value) << k;
+}
+
+// Review finding 1: with a lookback declared, an untimed stream (every tick
+// joins the newest time) and a stream that repeats one event time stay at
+// taHistoryMax entries.
+TEST(AsOfBuiltin, AHistoryNeverHoldsMoreThanTheCapAtOneTime) {
+  for (const bool timed : {false, true}) {
+    util::Config cfg;
+    cfg.taHistoryMax = 5;
+    AtomicStore store;
+    Dispatcher disp(nullptr, &store, cfg);
+    tree::Deps deps;
+    deps.store = &store;
+    deps.dispatcher = &disp;
+    std::vector<double> pushed;
+    std::vector<tree::BuiltChain> chains;
+    for (const char* json : {
+             R"({"key":1,"streamKey":"BTC","field":"px",
+                 "node":{"type":"BucketTime","ms":60000,
+                         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"mean"}}})",
+             R"({"key":2,"streamKey":"BTC","field":"mean"})"}) {
+      rapidjson::Document d;
+      d.Parse(json);
+      chains.push_back(tree::buildForRequest(
+          d, deps, std::make_shared<nodes::Responder>(
+                       [&pushed](const server::RequestKey& k, const StreamValue& sv) {
+                         if (std::get_if<int>(&k) && std::get<int>(k) == 2)
+                           if (auto v = std::get_if<double>(&sv.value)) pushed.push_back(*v);
+                       },
+                       server::RequestKey{chains.empty() ? 1 : 2})));
+    }
+    ASSERT_GE(store.lookbackNs("BTC", "mean"), 0);
+    for (int i = 0; i < 1000; ++i) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      payload->AddMember("px", double(i), payload->GetAllocator());
+      Event ev;
+      ev.symbol = "BTC";
+      ev.payload = payload;
+      ev.eventTimeNs = timed ? kT0Ms * kMsNs : 0;
+      disp.onTick(ev);
+    }
+    EXPECT_EQ(disp.historyLength("BTC", "px"), 5u) << (timed ? "one time" : "untimed");
+    ASSERT_FALSE(pushed.empty());
+    EXPECT_DOUBLE_EQ(pushed.back(), (995.0 + 996 + 997 + 998 + 999) / 5.0);
+    for (auto& c : chains) {
+      for (auto& n : c.keepAlive) if (n) n->shutdown();
+      if (c.head) c.head->shutdown();
+    }
+  }
+}
