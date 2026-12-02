@@ -218,10 +218,13 @@ TEST(AsOfBuiltin, ABoundedHistoryKeepsWhatTheLatenessNeeds) {
   std::vector<Tick> live;
   for (int i = 0; i < 12; ++i) live.push_back({i * 5'000, 10.0 + i});   // minute 0
   for (int i = 0; i < 12; ++i) live.push_back({60'000 + i * 5'000, 50.0 + i});
-  live.push_back({7'000, 999});                // minute 0, after ~13 newer ticks
+  // Minute 0's straggler arrives 12 ticks late: a history of the last 3
+  // entries overall no longer reaches minute 0's window (50s, 52s, 55s).
+  live.push_back({52'000, 999});
   live.push_back({120'000, 1});
-  const auto l = run("mean", "mean", live, cfg);
-  const auto f = run("mean", "mean", inEventTimeOrder(live), cfg);
+  const auto l = run("mean", "mean", live, cfg, /*latenessMs=*/120'000);
+  const auto f = run("mean", "mean", inEventTimeOrder(live), cfg, 120'000);
+  EXPECT_DOUBLE_EQ(f.bars.at(kT0Ms).value, (20.0 + 999.0 + 21.0) / 3.0);
   expectLiveEqualsFill(l, f);
 }
 

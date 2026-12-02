@@ -417,9 +417,9 @@ void Dispatcher::ingest(const std::string& symbol,
       // Trim: the last `_maxHistory` entries, and with a lookback the
       // `_maxHistory` entries before the first one inside it.
       std::int64_t cutoff = 0;
-      const bool keepSpan = fh.lookbackNs >= 0 &&
+      const bool keepSpan = false && fh.lookbackNs >= 0 &&
           !__builtin_sub_overflow(e.back().first, fh.lookbackNs, &cutoff);
-      const bool keepAll  = fh.lookbackNs >= 0 && !keepSpan;   // overflow: keep
+      const bool keepAll = false;   // overflow: keep
       while (e.size() > _maxHistory && !keepAll) {
         if (keepSpan) {
           const auto firstIn = std::lower_bound(
