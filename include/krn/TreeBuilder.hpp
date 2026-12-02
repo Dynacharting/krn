@@ -39,6 +39,12 @@ namespace tree {
     BindingScope*           parent   { nullptr };   // enclosing scope, if any
     // Referenced binding name -> the consumer nodes that should receive it.
     std::map<std::string, std::vector<std::shared_ptr<INode>>> consumers;
+    // ENC-1852: for each consumer above, in the same order, whether a node
+    // after it reads the store — the `Deps::downstreamReads` /
+    // `afterDownstreamReads` its `Ref` was built with. The binding's producer
+    // is built with them, since its value travels to those consumers.
+    struct ConsumerReads { bool reads{false}; bool afterReads{false}; };
+    std::map<std::string, std::vector<ConsumerReads>> consumerReads;
   };
 
   // ENC-1851 — the bucket keys each history-keeping node (`Pack`, `Aggregate`,
@@ -104,6 +110,31 @@ namespace tree {
     // whose spec is not in it (a direct `buildOne`, or a plugin combinator
     // whose sub-nodes the key flow does not visit) keeps only the safety cap.
     std::shared_ptr<const HistoryBounds> historyBounds;
+
+    // ENC-1852 / chart-fill SPEC D-f (no look-ahead) — what the builder knows
+    // about the nodes AFTER the `downstream` a node is built into. Both are
+    // relative to that `downstream`, and a sequential builder (`Chain`, the
+    // request's `pipeline` and `node`) moves them one stage up as it builds
+    // tail-first (`feeding` in TreeBuilder.cpp). Every other sub-build copies
+    // `Deps` and keeps them, which is right because its subtree emits into the
+    // same downstream (a Tee output, a Switch case, a timer's child, a
+    // GroupSplit child) or into a fan-in port, which reads nothing and hands
+    // on to the fan-in's own downstream. A `Let` sets them for each binding
+    // from its `Ref`s. So a new node type needs nothing to keep them right.
+    //
+    //   downstreamReads      — a value handed to `downstream` reaches a node
+    //                          that reads the store (`samplesAtClock`) or a
+    //                          reader behind a stage (`readsBehindClock`),
+    //                          `downstream` itself included.
+    //   afterDownstreamReads — the same for a value `downstream` emits, i.e.
+    //                          strictly after it.
+    //
+    // A window node (`BucketTime`, `Interval`, `TumblingWindow`) hands its
+    // output on when a LATER value closes the bucket, after the Dispatcher
+    // wrote that value to the store; it refuses to build when a reader is
+    // waiting after it. Callers leave both false.
+    bool downstreamReads      { false };
+    bool afterDownstreamReads { false };
   };
 
   // ENC-1851: the bound recorded for `spec`, or the default (cap only).

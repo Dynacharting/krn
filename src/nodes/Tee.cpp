@@ -7,6 +7,7 @@ namespace krn {
 Tee::Tee(std::vector<std::shared_ptr<INode>> outputs)
   : outputs_(std::move(outputs)) {
   for (const auto& o : outputs_) {
+    if (o && o->readsBehindClock()) anyOutputReadsBehindClock_ = true;
     if (o && o->samplesAtClock()) {
       anyOutputSamplesAtClock_ = true;
       if (o->bindAdvancesClock()) anyBoundOutputAdvancesClock_ = true;
