@@ -295,3 +295,35 @@ TEST(AsOfSharedBuiltin, AWriteThatThrowsLeavesTheTimesEarlierWriteAsInTheFill) {
     EXPECT_EQ(compare(live, fill), "") << c.what;
   }
 }
+
+// Review: every write at a straggler's own time throws, so the recompute
+// leaves that time with no value (as the fill does) — but the windows of the
+// later times did change, and the bars after it must still re-sample. The
+// store remembers the emptied time (`noValueAt`) for `asOfChangedUntil`.
+TEST(AsOfSharedBuiltin, AStragglerWhoseOwnTimeThrowsStillReFiresTheBarsAfterIt) {
+  static std::atomic<int> n{0};
+  const std::string fn = "enc1882_throwsLast999_" + std::to_string(n++);   // ENC-1102
+  FunctionMap::instance().registerFunction(fn, [](const std::vector<double>& w) {
+    if (!w.empty() && w.back() == 999) throw std::runtime_error("999");
+    double s = 0;
+    for (double x : w) s += x;
+    return s;
+  });
+  util::Config cfg;
+  cfg.taHistoryMax = 4;
+  const std::vector<Tick> ticks = {
+    {20'000,  {{"z", 3}}},
+    {80'000,  {{"z", 5}}},
+    {90'000,  {{"z", 999}}},
+    {120'000, {{"px", 1}, {"z", 999}}},
+    {120'000, {{"z", 5}}},                 // minute 2's bar: z's sum as of 120s
+    {230'000, {{"px", 3}, {"z", 11}}},
+    {90'000,  {{"z", 999}}},               // a straggler whose own write throws
+    {670'000, {{"px", 1}}},
+  };
+  const Bars live = run(fn, {"z", fn}, ticks, cfg);
+  const Bars fill = run(fn, {"z", fn}, fillOrder(ticks), cfg);
+  ASSERT_TRUE(fill.count(kT0Ms + 120'000));
+  EXPECT_EQ(fill.at(kT0Ms + 120'000).value, 999.0 + 999 + 999 + 5);
+  EXPECT_EQ(compare(live, fill), "");
+}
