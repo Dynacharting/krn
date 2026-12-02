@@ -51,6 +51,21 @@ namespace krn {
 // on the clock's thread; a timer fed by a push node in a pooled session is
 // clocked on the executor and samples whatever the store holds then.
 //
+// AS OF THE OPEN BAR'S LAST EVENT (ENC-1883, chart-fill D-f / D-g; the same
+// rule as `BucketTime`'s ENC-1841 option B). Each sample reads its pull child
+// as of the bar's last event time, not the latest arrival, so a field that
+// runs ahead of this clock (another symbol's) is never read ahead of the bar,
+// and live equals a fill replaying in event-time order. The constructor
+// declares it (`AsOfDemand::floor`); the floor is the open bar's last event,
+// since with no lateness nothing older is sampled again. A version the store
+// could not keep answers unknown (counted, `store.asof_unknown_reads`), never
+// a later value (ENC-1871). That covers what the store versions by event
+// time: raw fields and builtin atomics. Computer-written keys (untimed) and
+// provider keys (`ob.*`, live state) still read the latest, as for
+// `BucketTime`, until ENC-1843 / ENC-1844. There is no watcher: a timed write
+// at or before the open bar's last event that arrives AFTER that bar's last
+// sample is not re-sampled into it (it reads earlier than a fill, never later).
+//
 // ONE TIMER PER BIND PATH. A child that is itself a timer, or a join that binds
 // one, would be re-bound on every value with only the latest bind kept, losing
 // its pulses; the constructor refuses it (`INode::bindAdvancesClock`).
