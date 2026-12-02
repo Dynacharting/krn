@@ -462,7 +462,7 @@ TEST_F(WarmColdFlag, APulledComputerKeyIsColdUntilTheComputerIsWarm) {
     "node":{"type":"BucketTime","ms":60000,"latenessMs":0,
               "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"avgN"}}})";
   const auto ts = every(20'000, 600);   // three a minute: kAvgN ticks is ~17 min
-  const std::int64_t x0 = 10 * kMinMs;  // the fill starts one minute before
+  const std::int64_t x0 = 60 * kMinMs;  // the fill starts one minute before
   const auto v = fillAndLive(tree, ts, x0, 30 * kMinMs);
   expectExact(v, x0);
   expectFirstAttemptColdAndWrong(v, x0);
