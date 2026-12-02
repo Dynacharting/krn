@@ -411,8 +411,19 @@ private:
   // COST: a straggler on a declared key recomputes each kept later version
   // over its own window — O(entries since it x taHistoryMax) per subscribed
   // builtin, on the ingress thread. Bounded by the lookback, not small.
+  //
+  // ENC-1882: each entry also carries its ARRIVAL number (`_histArrivals`,
+  // one counter across the Dispatcher). Under the flat key namespace every
+  // field of a symbol writes the same `<fn>` slot, and the fill's version at
+  // a time is the last one written there that did not throw. The arrival
+  // numbers give that order across fields (see `writeBuiltinVersions`).
+  struct HistEntry {
+    std::int64_t  first;    // event time (ns)
+    double        second;   // the value
+    std::uint64_t seq;      // arrival number
+  };
   struct FieldHistory {
-    std::deque<std::pair<std::int64_t, double>> entries;
+    std::deque<HistEntry> entries;
     std::uint64_t lookbackGen{~std::uint64_t{0}};   // store generation seen
     // ENC-1871: what its keys keep, merged; floors are read live per tick.
     AsOfRetention retention;
@@ -424,7 +435,7 @@ private:
   // (index into `entries`) whose time a straggler changed, or npos for an
   // in-order tick; `timed`: false for an untimed tick.
   struct HistoryView {
-    std::vector<std::pair<std::int64_t, double>> entries;
+    std::vector<HistEntry> entries;
     std::vector<double> window;
     std::size_t fromIdx{static_cast<std::size_t>(-1)};
     std::int64_t changedAtNs{0};   // the straggler's own time (0: in order)
@@ -449,6 +460,7 @@ private:
 
   // One builtin's timed store write for a tick (see the call site).
   void writeBuiltinVersions(const std::string& symbol,
+                            const std::string& field,
                             const std::string& storedKey,
                             const Func& fn,
                             const HistoryView& view,
@@ -564,6 +576,7 @@ private:
   std::atomic<bool> _warnedUnresolvedSymbol{false};
 
   mutable std::shared_mutex _histMutex;
+  std::uint64_t _histArrivals{0};   // ENC-1882: HistEntry::seq; under _histMutex
   mutable std::shared_mutex _listenerMutex;
   krn::rt::ThreadPool* _threadPool;
   AtomicStore*         _store;
