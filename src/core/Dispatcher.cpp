@@ -409,7 +409,10 @@ void Dispatcher::ingest(const std::string& symbol,
                              [](std::int64_t x, const auto& v) { return x < v.first; })
           : e.end();
       const bool late = pos != e.end();
-      std::size_t idx = static_cast<std::size_t>(e.insert(pos, {t, raw}) - e.begin());
+      // Two statements: `insert(...) - e.begin()` may read `begin()` before a
+      // front insert moves it.
+      const auto inserted = e.insert(pos, {t, raw});
+      std::size_t idx = static_cast<std::size_t>(inserted - e.begin());
 
       // Trim: the last `_maxHistory` entries, and with a lookback the
       // `_maxHistory` entries before the first one inside it.
