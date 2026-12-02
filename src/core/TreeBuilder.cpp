@@ -796,9 +796,9 @@ public:
 
   // ENC-1841: a clock hop binds its targets at the clock's event time, so the
   // clock's lookback reaches each target it binds.
-  void declareAsOfLookback(std::int64_t lookbackNs) override {
+  void declareAsOfLookback(const krn::AsOfDemand& demand) override {
     for (const auto& w : clockTargets_)
-      if (auto t = w.lock(); t && t->samplesAtClock()) t->declareAsOfLookback(lookbackNs);
+      if (auto t = w.lock(); t && t->samplesAtClock()) t->declareAsOfLookback(demand);
   }
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
     std::int64_t until = sinceNs;
@@ -1146,8 +1146,8 @@ public:
   bool bindAdvancesClock() const noexcept override {
     return head_->bindAdvancesClock();
   }
-  void declareAsOfLookback(std::int64_t lookbackNs) override {   // ENC-1841
-    head_->declareAsOfLookback(lookbackNs);
+  void declareAsOfLookback(const krn::AsOfDemand& demand) override {   // ENC-1841
+    head_->declareAsOfLookback(demand);
   }
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
     return head_->asOfChangedUntil(sinceNs);

@@ -250,12 +250,26 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   lies between it and the key's next version, so for a pull child **each of
   those kept bars re-fires**, oldest first (its own bucket also when it is that
   bucket's newest event), and the open bucket's pending sample is re-taken. A
-  push child keeps ENC-1823's rule. Limits of this first slice: builtin
-  atomics, `IEventComputer` writes and providers are still read latest-arrival
-  (ENC-1842, ENC-1843, ENC-1844); a straggler that carries the sampled field
-  but not the clock's field reaches no clock, so it re-fires nothing; a
-  lookback is never withdrawn and its versions are bounded only by tick rate
-  × lateness (ENC-1869, ENC-1870); pre-epoch event times are not covered.
+  push child keeps ENC-1823's rule.
+  **A late write the clock never sees** (ENC-1869) — a tick that carries the
+  sampled field but not the clock's (a quote-only straggler under a trade
+  clock), or a write to another symbol's key the child reads — still reaches
+  the bucket: the pull child registers `BucketTime` as a watcher on every key
+  it reads (`AtomicStore::watchVersions`, carried by the `AsOfDemand` the
+  clock declares), and a timed write at or before the clock's latest event
+  re-samples, at once, every kept bar it changes (same rule as above) and the
+  open bar's pending sample. The write moves no clock and is no bar's event.
+  **The re-sampled closed bars are delivered with the clock's next value**
+  (manager ruling A, 2026-12-01), through the clock's own delivery path: no
+  executor is handed down the tree and no timer is involved. So a bar
+  corrected that way keeps its earlier view until the clock ticks again —
+  exactly as a quiet open bar waits to close. A feed that may go quiet joins
+  a heartbeat source (D-f, P1). A straggler that carries both fields reaches
+  the bucket both ways; each bar it changes is still sent once.
+  Limits of this slice: builtin atomics, `IEventComputer` writes and providers
+  are still read latest-arrival (ENC-1842, ENC-1843, ENC-1844); a lookback is
+  never withdrawn and its versions are bounded only by tick rate × lateness
+  (ENC-1870); pre-epoch event times are not covered.
   `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.
