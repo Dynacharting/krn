@@ -425,7 +425,9 @@ void Dispatcher::ingest(const std::string& symbol,
           if (static_cast<std::size_t>(firstIn - e.begin()) <= _maxHistory) break;
         }
         e.pop_front();
-        if (idx == 0) { idx = static_cast<std::size_t>(-1); } else { --idx; }
+        // The new entry itself was the oldest: it is gone, nothing changed.
+        if (idx == 0) { idx = static_cast<std::size_t>(-1); }
+        else if (idx != static_cast<std::size_t>(-1)) { --idx; }
       }
 
       // What the builtins need: the window for the current value, and for a
