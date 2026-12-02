@@ -6,6 +6,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include "krn/KeyFlow.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/Span.hpp"
 
@@ -60,13 +61,22 @@ class Worker final : public INode {
 public:
   using Fn = std::function<ArgType(Span<const ArgType>)>;
 
-  Worker(Fn fn, std::shared_ptr<INode> downstream);
+  // `resendKeys` (ENC-1851): how many trailing keyed entries a re-send may
+  // reach, set by the builder from the declared lateness upstream
+  // (`KeyFlowContext::boundHistory`; at most `kMaxHistoryKeys`).
+  Worker(Fn fn, std::shared_ptr<INode> downstream,
+         std::size_t resendKeys = kMaxHistoryKeys);
+
+  // ENC-1851: entries held per symbol (MAX_ACC + resendKeys), and how many
+  // `symbol` holds now.
+  std::size_t hold() const noexcept { return hold_; }
+  std::size_t held(const std::string& symbol) const;
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
   // ENC-1840: re-sent buckets dropped because their output window reached
-  // back past the held history (see HOLD).
+  // back past the held history (see hold_).
   std::uint64_t lateDropped() const noexcept {
     return lateDropped_.load(std::memory_order_relaxed);
   }
@@ -78,11 +88,13 @@ private:
   static constexpr std::size_t MAX_ACC     = 1000;
   static constexpr std::size_t MAX_SYMBOLS = 10000;
   // ENC-1840: entries HELD per symbol. `fn_` still sees at most MAX_ACC (the
-  // window ending at each output's entry); the extra MAX_ACC is the history a
-  // re-sent older entry's window, and every later window, needs to be
-  // recomputed exactly. A re-send further back than that is dropped and
-  // counted, never miscounted.
-  static constexpr std::size_t HOLD        = 2 * MAX_ACC;
+  // window ending at each output's entry); the extra is the history a re-sent
+  // older entry's window, and every later window, needs to be recomputed
+  // exactly. ENC-1851: that extra is the re-send reach the upstream windows
+  // declare (`resendKeys`), no longer a fixed MAX_ACC. A re-send further back
+  // than that is one its window already dropped; it is dropped and counted,
+  // never miscounted.
+  const std::size_t hold_;
 
   std::atomic<bool> warnedLate_{false};
   std::atomic<std::uint64_t> lateDropped_{0};
