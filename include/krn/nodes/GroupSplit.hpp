@@ -16,6 +16,7 @@ struct GroupSplitChildClock {
   bool samplesAtClock{false};
   bool bindAdvancesClock{false};
   bool readsBehindClock{false};
+  bool withholdsValue{false};   // ENC-1854
 };
 
 // Fans an incoming StreamValue out to a per-key child node, constructed on first use.
@@ -60,6 +61,10 @@ public:
   // behind it.
   bool readsBehindClock() const noexcept override {
     return deliverToChild_ && childClock_.readsBehindClock;
+  }
+  // ENC-1854: a value not delivered to the child goes nowhere.
+  bool withholdsValue() const noexcept override {
+    return !deliverToChild_ || childClock_.withholdsValue;
   }
 
 private:

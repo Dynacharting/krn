@@ -51,6 +51,8 @@ public:
   bool bindAdvancesClock() const noexcept override { return anyBoundOutputAdvancesClock_; }
   // ENC-1850: every output is handed the value, so any output's answer.
   bool readsBehindClock() const noexcept override { return anyOutputReadsBehindClock_; }
+  // ENC-1854: every output is handed the value, so only when all withhold it.
+  bool withholdsValue() const noexcept override { return allOutputsWithhold_; }
 
   // Count of live outputs (test / introspection aid). Returns 0 after shutdown.
   std::size_t size() const noexcept;
@@ -59,6 +61,7 @@ private:
   bool anyOutputSamplesAtClock_{false};
   bool anyBoundOutputAdvancesClock_{false};
   bool anyOutputReadsBehindClock_{false};
+  bool allOutputsWithhold_{true};
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
   std::vector<std::shared_ptr<INode>> outputs_;
