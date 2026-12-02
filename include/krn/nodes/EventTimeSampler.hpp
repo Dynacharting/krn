@@ -53,7 +53,8 @@ namespace krn::eventtime {
 // every later kept closed bucket fire again, oldest first, each sampled as of
 // its own last event, and the open bucket's pending sample is re-taken as of
 // its own (see `onLate`). Raw fields and builtin atomics so far (ENC-1841,
-// ENC-1842) and computer keys (ENC-1843); provider keys follow in ENC-1844. A late write to a sampled key that
+// ENC-1842), computer keys (ENC-1843) and provider keys with an as-of resolve
+// (ENC-1844). A late write to a sampled key that
 // never reaches the clock takes the same re-sample through the store's
 // watcher (`onSampledWrite`, ENC-1869); its closed bars ride the clock's next
 // value.
