@@ -85,6 +85,13 @@ public:
   // struck for. Deeper placements keep execution-time sampling, which is their
   // own semantics, not a coherent reading of the clock.
   //
+  // The hops have grown since: `Tee` (ENC-1848, a pure fan-out), `Switch`
+  // (ENC-1850, its selector reads only the clock value, so routing at the bind
+  // picks the branch delivery would), `GroupSplit` (ENC-1850, routing reads
+  // only the key) and a `Chain`'s head. Under an event-time timer a deeper
+  // placement is not "its own semantics" but look-ahead (chart-fill D-f), so
+  // the timer's builder refuses one (`tree::Deps::offClockFeeder`).
+  //
   // Measured reach in `tests/treebuilder/corpus_requests.json`: all 95
   // `AtomicAccessor` occurrences across the 272 entries sit at a bind point —
   // 81 as the head of `node` (directly downstream of the head `Listener`) and
