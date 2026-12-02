@@ -435,3 +435,89 @@ TEST(AsOfComputerGate, TheReferencePluginComputersAreDeclared) {
   ref.stop();
   syn.stop();
 }
+
+// ---------- From the independent review ----------
+
+// A factory registered AFTER the as-of tree was built was never seen by the
+// gate. It is refused when the Dispatcher would instantiate it: it does not
+// run, so its untimed value never reaches a bar.
+TEST(AsOfComputerGate, AFactoryRegisteredAfterTheBuildIsNotInstantiated) {
+  testsupport::ScopedComputerRegistrations scope;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  auto sink = std::make_shared<nodes::Responder>(
+      [](const server::RequestKey&, const StreamValue&) {}, server::RequestKey{1});
+  rapidjson::Document d;
+  const std::string json = barsRequest("px", "untimed", 60'000);
+  d.Parse(json.c_str());
+  auto built = tree::buildForRequest(d, deps, sink);
+  ASSERT_TRUE(store.hasLookbacks());
+
+  engine::EventComputerRegistry::registerFactory(
+      "asof.gate.test", [] { return std::make_unique<UntimedComputer>(); });
+  auto payload = std::make_shared<rapidjson::Document>();
+  payload->SetObject();
+  payload->AddMember("px", 1.0, payload->GetAllocator());
+  Event ev;
+  ev.type        = "asof.gate.test";
+  ev.symbol      = "REF";
+  ev.payload     = payload;
+  ev.eventTimeNs = kT0Ms * kMsNs;
+  disp.onTick(ev);
+  EXPECT_FALSE(store.get("REF", "untimed").has_value())
+      << "a computer that does not write by event time ran under an as-of clock";
+
+  for (auto& n : built.keepAlive) if (n) n->shutdown();
+  if (built.head) built.head->shutdown();
+  // With the clock gone the refusal is not sticky for a NEW Dispatcher.
+  EXPECT_FALSE(store.hasLookbacks());
+}
+
+TEST(AsOfComputerGate, AnAddComputerAfterTheBuildIsRefused) {
+  testsupport::ScopedComputerRegistrations scope;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  store.declareLookback("REF", "px", 1);
+  EXPECT_THROW(disp.addComputer(std::make_unique<UntimedComputer>()), std::logic_error);
+  EXPECT_NO_THROW(disp.addComputer(std::make_unique<UntimedComputer>(), true));
+  store.withdrawLookback("REF", "px", 1);
+  EXPECT_NO_THROW(disp.addComputer(std::make_unique<UntimedComputer>()));
+}
+
+// A reader declared mid-stream reaches further back than the computer kept
+// (it kept only its newest event while nobody read versions). A late event
+// below what was folded has totals that include folded events from AFTER it,
+// so its own value is unknown: no version is written at its time (the review
+// found 1017 written there, a value the sum held at no time). Every later
+// version stays exact.
+TEST(AsOfComputer, ALateEventBelowFoldedEventsWritesNoInventedVersion) {
+  AtomicStore store;
+  ReferenceComputer rc;
+  const std::string sum(ReferenceComputer::kSumKey);
+  auto feed = [&](std::int64_t ms, double x) {
+    engine::ComputeContext ctx{&store, nullptr, nullptr, (kT0Ms + ms) * kMsNs};
+    auto doc = std::make_shared<rapidjson::Document>();
+    doc->SetObject();
+    doc->AddMember("sample", x, doc->GetAllocator());
+    Event e;
+    e.symbol  = "REF";
+    e.payload = doc;
+    rc.computeEvent(e, ctx);
+  };
+  for (const Tick& t : kMinute0) feed(t.ms, t.v);            // 0s..40s, sum 41
+  store.declareLookback("REF", sum, 60'000 * kMsNs);         // a reader arrives
+  feed(65'000, 17);                                          // 58
+  feed(25'000, 1000);                                        // below the folded 30s event
+  const auto at = [&](std::int64_t ms) {
+    auto v = store.getAsOf("REF", sum, (kT0Ms + ms) * kMsNs);
+    return v ? std::get<double>(*v) : -1.0;
+  };
+  EXPECT_DOUBLE_EQ(at(40'000), 1041.0) << "the version in force at 40s";
+  EXPECT_DOUBLE_EQ(at(65'000), 1058.0);
+  EXPECT_EQ(store.versionCount("REF", sum), 2u)
+      << "a version was written at the late event's own time, which is unknown";
+  store.withdrawLookback("REF", sum, 60'000 * kMsNs);
+}

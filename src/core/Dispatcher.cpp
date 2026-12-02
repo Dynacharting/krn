@@ -44,6 +44,14 @@ void Dispatcher::addComputer(std::unique_ptr<engine::IEventComputer> c,
                              bool asOfWrites) {
   if (!c) return;
   std::string type(c->eventType());
+  // ENC-1843: the gate's other half for a computer added after a clock
+  // declared its as-of lookback (the gate never saw it). A setup-time call:
+  // it is not ordered against a concurrent build's declaration.
+  if (!asOfWrites && _store && _store->hasLookbacks())
+    throw std::logic_error(
+        "Dispatcher::addComputer: a computer for event type '" + type +
+        "' that does not write by event time (asOfWrites) is refused while a "
+        "clock here re-reads bars as of event time (chart-fill SPEC M6, ENC-1843)");
   // Guard the append: onTick() may be iterating _computers from an ingress
   // thread. Without the lock this is a data race plus a potential
   // iterator-invalidating realloc (ENC-791/M8).
@@ -380,7 +388,25 @@ void Dispatcher::ingest(const std::string& symbol,
     std::lock_guard<std::mutex> lk(_computerCacheMx);
     auto it = _computersByType.find(eventType);
     if (it == _computersByType.end()) {
-      auto fresh = engine::EventComputerRegistry::createAll(eventType, _cfg);
+      // ENC-1843: the other half of the lookback gate. A factory registered
+      // after a clock declared its as-of lookback was never seen by the gate,
+      // so one that does not write by event time is refused HERE: it is not
+      // instantiated (its keys stay unwritten) rather than leaking untimed
+      // values into bars that are re-read as of event time.
+      const bool asOfLive = _store && _store->hasLookbacks();
+      std::vector<std::unique_ptr<engine::IEventComputer>> fresh;
+      for (auto& c : engine::EventComputerRegistry::createAllDeclared(eventType, _cfg)) {
+        if (asOfLive && !c.asOfWrites) {
+          util::logger().log(util::LogLevel::Error,
+            "Dispatcher: event computer refused — it does not declare "
+            "FillDeclaration::asOfWrites and a clock here re-reads bars as of "
+            "event time; it will not run on this Dispatcher (chart-fill SPEC M6, "
+            "ENC-1843)",
+            {{"eventType", eventType}});
+          continue;
+        }
+        fresh.push_back(std::move(c.computer));
+      }
       it = _computersByType.emplace(eventType, std::move(fresh)).first;
     }
     typedComputers.reserve(it->second.size());

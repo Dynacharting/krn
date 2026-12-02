@@ -477,11 +477,9 @@ void AtomicStore::addLookbackGate(const void* owner, LookbackGate gate) {
   _gates.emplace_back(owner, std::move(gate));
 }
 
-void AtomicStore::removeLookbackGate(const void* owner) noexcept {
-  std::lock_guard<std::mutex> g(_gatesMutex);
-  _gates.erase(std::remove_if(_gates.begin(), _gates.end(),
-                              [owner](const auto& e) { return e.first == owner; }),
-               _gates.end());
+bool AtomicStore::hasLookbacks() const {
+  std::shared_lock lock(_mutex);
+  return !_lookbacks.empty();   // an empty multiset is erased (ENC-1870)
 }
 
 // ENC-1870. See the header: a declaration lives as long as its declarer.

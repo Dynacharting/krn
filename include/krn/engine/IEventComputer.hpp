@@ -54,7 +54,10 @@ namespace krn::engine {
 // fields. Watchers (bucketing clocks) are told once per tick, after every
 // computer and builtin of that tick is written (`deferredWatchers`, set by
 // the Dispatcher); with it null, as in a unit test's context, each write
-// tells them itself.
+// tells them itself. `deferredWatchers` points into the Dispatcher's ingest
+// frame, so a context is valid only during `compute()`: a computer that
+// writes later (from a pool task) copies the context with that pointer set
+// to null, and its writes then tell the watchers themselves.
 struct ComputeContext {
   AtomicStore*    store       { nullptr };
   Dispatcher*     dispatcher  { nullptr };

@@ -77,6 +77,7 @@ void ReferenceComputer::compute(const std::string& symbol,
   Versions sums, sumSqs;
   for (std::size_t i = idx; i < kept.size(); ++i) {
     if (i + 1 < kept.size() && kept[i + 1].timeNs == kept[i].timeNs) continue;
+    if (kept[i].timeNs < h.foldedMaxNs) continue;   // its own value is unknown
     const Totals& a = kept[i].after;
     sums.emplace_back(kept[i].timeNs, outputFor(a.events, a.sum));
     sumSqs.emplace_back(kept[i].timeNs, outputFor(a.events, a.sumSq));
@@ -95,6 +96,7 @@ void ReferenceComputer::compute(const std::string& symbol,
   // and the newest one before it. Fold the rest into the base.
   auto fold = [&h, &kept] {
     h.base = kept.front().after;
+    h.foldedMaxNs = std::max(h.foldedMaxNs, kept.front().timeNs);
     kept.pop_front();
   };
   std::int64_t cutoff = std::numeric_limits<std::int64_t>::min();
