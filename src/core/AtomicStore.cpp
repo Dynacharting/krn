@@ -522,6 +522,15 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
                                   std::int64_t lookbackNs,
                                   std::shared_ptr<const AsOfFloor> floor) {
   if (lookbackNs < 0) return;
+  // ENC-1843: a gate refuses by throwing, before anything is declared. Run
+  // outside `_mutex` (a gate reads registries, never this store's lock).
+  std::vector<LookbackGate> gates;
+  {
+    std::lock_guard<std::mutex> g(_gatesMutex);
+    gates.reserve(_gates.size());
+    for (const auto& [owner, gate] : _gates) gates.push_back(gate);
+  }
+  for (const auto& gate : gates) gate(streamKey, field);
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
@@ -547,6 +556,19 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
   // A new declaration only keeps more (its cutoff joins the minimum).
   s.lookbackNs = declared;
   s.retention  = std::move(kept);
+}
+
+void AtomicStore::addLookbackGate(const void* owner, LookbackGate gate) {
+  if (!owner || !gate) return;
+  std::lock_guard<std::mutex> g(_gatesMutex);
+  for (auto& [o, existing] : _gates)
+    if (o == owner) { existing = std::move(gate); return; }
+  _gates.emplace_back(owner, std::move(gate));
+}
+
+bool AtomicStore::hasLookbacks() const {
+  std::shared_lock lock(_mutex);
+  return !_lookbacks.empty();   // an empty multiset is erased (ENC-1870)
 }
 
 // ENC-1870. See the header: a declaration lives as long as its declarer.

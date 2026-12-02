@@ -29,8 +29,13 @@ void SyntheticEventComputer::compute(const std::string& symbol,
   static const std::string kCounter = "counter";
   double n = 0.0;
   if (!fields.tryGetNumber(kCounter, n)) return;
-  ctx.store->set(symbol, "synthetic.sin", std::sin(n * 0.1));
-  ctx.store->set(symbol, "synthetic.cos", std::cos(n * 0.1));
+  // ENC-1843: each value depends on this tick alone, so a timed write at the
+  // tick's event time is exact as of every time (a late tick lands at its own
+  // time and changes no later value).
+  static const std::string kSin = "synthetic.sin";
+  static const std::string kCos = "synthetic.cos";
+  ctx.setAt(symbol, kSin, std::sin(n * 0.1));
+  ctx.setAt(symbol, kCos, std::cos(n * 0.1));
 }
 
 // ---------- SyntheticConnector ----------
@@ -48,9 +53,12 @@ void SyntheticConnector::registerWith(engine::EngineRegistries& reg) {
 
   // Register the synthetic.tick computer factory. Each Dispatcher's onTick
   // lazily instantiates one fresh SyntheticEventComputer per type.
-  reg.computers->registerFactory("synthetic.tick", [] {
+  // ENC-1843: declared, so a host running it can re-read bars as of event
+  // time. A pure function of the tick's own `counter`: replayable, no
+  // history, written by event time.
+  reg.computers->registerFactory("synthetic.tick", "synthetic.sincos", [] {
     return std::make_unique<SyntheticEventComputer>();
-  });
+  }, engine::FillDeclaration::replayableWith().writingAsOf());
 
   // Allocate the timer here; arming happens in start(), cancel in stop().
   _timer = std::make_unique<boost::asio::steady_timer>(*reg.io);

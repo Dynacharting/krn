@@ -7,6 +7,7 @@
 #include "krn/engine/NodeTypeRegistry.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/Event.hpp"
+#include "../support/ScopedComputerRegistrations.hpp"
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -105,6 +106,7 @@ TEST(EventTypeRegistryTest, NamesListsAll) {
 // registered at bootstrap (e.g. the market "tick" computer once Step 8 lands).
 
 TEST(EventComputerRegistryTest, RegisterAndFactoryCount) {
+  testsupport::ScopedComputerRegistrations scope;   // ENC-1843
   const std::string t = uniqueKey("__test_cr_type__");
   EventComputerRegistry::registerFactory(t,
     [t] { return std::make_unique<NoopComputer>(t); });
@@ -115,6 +117,7 @@ TEST(EventComputerRegistryTest, RegisterAndFactoryCount) {
 }
 
 TEST(EventComputerRegistryTest, CreateAllYieldsFreshInstancesInOrder) {
+  testsupport::ScopedComputerRegistrations scope;   // ENC-1843
   const std::string t = uniqueKey("__test_cr_order__");
   int sinkA = 0, sinkB = 0;
   EventComputerRegistry::registerFactory(t,
@@ -143,6 +146,7 @@ TEST(EventComputerRegistryTest, CreateAllOnMissingTypeReturnsEmpty) {
 }
 
 TEST(EventComputerRegistryTest, NullFactoryIgnored) {
+  testsupport::ScopedComputerRegistrations scope;   // ENC-1843
   const std::string t = uniqueKey("__test_cr_null__");
   EventComputerRegistry::registerFactory(t, EventComputerRegistry::Factory{});
   EXPECT_EQ(EventComputerRegistry::factoryCount(t), 0u);
