@@ -488,6 +488,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/DispatchTest.cpp
     tests/dispatch/EventTimePropagationTest.cpp
     tests/dispatch/EventTimeWindowReplayTest.cpp
+    tests/dispatch/AsOfEventTimeTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp
     tests/dispatch/WatermarkReplayTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp

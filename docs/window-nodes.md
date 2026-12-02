@@ -189,11 +189,15 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   a later event already sampled the bucket, its output is unchanged and
   nothing fires. The bound is `latenessMs` on the node, exactly as for
   `TumblingWindow` (default one period; older is dropped and counted in
-  `window.late_dropped`). A multi-field pull child reads the store as it is
-  when the straggler arrives, so its *other* fields may be newer than the
-  bucket — exact for the field the straggler carries. The store keeps values by
-  arrival, so a straggler's field that later ticks do not carry is also what
-  the **open** bucket's next sample reads (as before ENC-1823). `Interval` stamps no
+  `window.late_dropped`). **Every sample reads each field as of the bucket's
+  own last event time** (ENC-1841, Nick's ruling 2026-12-01): `BucketTime`
+  declares its lateness as a lookback on its pull child, and the `AtomicStore`
+  keeps that key's raw-field versions by event time for that long. So a
+  straggler's field never reaches the **open** bucket unless it is that field's
+  newest by event time (as in the fill), and a re-fired bucket never reads a
+  field written after it. Slice 1 covers raw fields; builtin atomics,
+  `IEventComputer` writes and providers are still read latest-arrival
+  (ENC-1842, ENC-1843, ENC-1844). `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.
 

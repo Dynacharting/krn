@@ -1,6 +1,8 @@
 // src/core/AtomicStore.cpp
 #include "krn/AtomicStore.hpp"
 #include <algorithm>
+#include <iterator>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -121,31 +123,88 @@ void AtomicStore::setCaps(std::size_t maxStreamKeys, std::size_t maxFieldsPerStr
   _maxFieldsPerStreamKey = maxFieldsPerStreamKey;
 }
 
-void AtomicStore::set(const std::string& streamKey, const std::string& field, ArgType value) {
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
+// ── ENC-1841: versions by event time (see the header) ─────────────────────
+namespace {
+// An untimed write sorts before every event time, pre-epoch ones included, so
+// it is in force at any time until a timed version supersedes it.
+constexpr std::int64_t kUntimed = std::numeric_limits<std::int64_t>::min();
+} // namespace
 
+AtomicStore::Slot* AtomicStore::slotForWrite(const std::string& streamKey,
+                                             const std::string& field) {
   auto skIt = _data.find(streamKey);
   if (skIt == _data.end()) {
     if (_maxStreamKeys > 0 && _data.size() >= _maxStreamKeys) {
       // Cap reached — drop the write rather than evict.
-      return;
+      return nullptr;
     }
     skIt = _data.emplace(streamKey, FieldMap{}).first;
   }
+  return slotForWrite(skIt->second, streamKey, field);
+}
 
-  auto& fm = skIt->second;
-  if (!fm.contains(field)) {
-    if (_maxFieldsPerStreamKey > 0 && fm.size() >= _maxFieldsPerStreamKey) {
-      return;
-    }
+AtomicStore::Slot* AtomicStore::slotForWrite(FieldMap& fm, const std::string& streamKey,
+                                             const std::string& field) {
+  auto it = fm.find(field);
+  if (it != fm.end()) return &it->second;
+  if (_maxFieldsPerStreamKey > 0 && fm.size() >= _maxFieldsPerStreamKey) return nullptr;
+  Slot s;
+  if (auto lk = _lookbacks.find(streamKey); lk != _lookbacks.end())
+    if (auto f = lk->second.find(field); f != lk->second.end()) s.lookbackNs = f->second;
+  return &fm.emplace(field, std::move(s)).first->second;
+}
+
+// A NEW slot's `value` is default-constructed and `versions` empty; both are
+// overwritten here, so neither is ever read before its first write.
+void AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
+  if (s.lookbackNs < 0) {          // undeclared: the latest arrival, as always
+    s.value = std::move(value);
+    return;
   }
-  fm[field] = std::move(value);
+  if (eventTimeNs == 0) {          // untimed: one value, in force at every time
+    s.versions.clear();
+    s.versions.emplace_back(kUntimed, value);
+    s.value = std::move(value);
+    return;
+  }
+  // After every version at or before this time: the later arrival wins a tie.
+  auto pos = std::upper_bound(
+      s.versions.begin(), s.versions.end(), eventTimeNs,
+      [](std::int64_t t, const auto& v) { return t < v.first; });
+  s.versions.emplace(pos, eventTimeNs, std::move(value));
+  s.value = s.versions.back().second;
+
+  // Keep [newest - lookback, newest] and the newest version older than that.
+  const std::int64_t newest = s.versions.back().first;
+  const std::int64_t cutoff =
+      newest - s.lookbackNs < newest ? newest - s.lookbackNs : kUntimed;  // no wrap
+  auto firstKept = std::lower_bound(
+      s.versions.begin(), s.versions.end(), cutoff,
+      [](const auto& v, std::int64_t t) { return v.first < t; });
+  if (firstKept != s.versions.begin()) --firstKept;   // the base in force at the cutoff
+  s.versions.erase(s.versions.begin(), firstKept);
+}
+
+void AtomicStore::set(const std::string& streamKey, const std::string& field, ArgType value) {
+  setAt(streamKey, field, std::move(value), 0);
+}
+
+void AtomicStore::setAt(const std::string& streamKey, const std::string& field,
+                        ArgType value, std::int64_t eventTimeNs) {
+  WriterQueueTicket ticket(_writersQueued);
+  std::unique_lock lock(_mutex);
+  ticket.release();
+  if (Slot* s = slotForWrite(streamKey, field)) write(*s, std::move(value), eventTimeNs);
 }
 
 void AtomicStore::setBatch(const std::string& streamKey,
                            const std::vector<std::pair<std::string, ArgType>>& fields) {
+  setBatchAt(streamKey, fields, 0);
+}
+
+void AtomicStore::setBatchAt(const std::string& streamKey,
+                             const std::vector<std::pair<std::string, ArgType>>& fields,
+                             std::int64_t eventTimeNs) {
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
@@ -160,13 +219,74 @@ void AtomicStore::setBatch(const std::string& streamKey,
   auto& fm = skIt->second;
 
   for (const auto& [key, val] : fields) {
-    if (!fm.contains(key)) {
-      if (_maxFieldsPerStreamKey > 0 && fm.size() >= _maxFieldsPerStreamKey) {
-        continue;
-      }
-    }
-    fm[key] = val;
+    if (Slot* s = slotForWrite(fm, streamKey, key)) write(*s, val, eventTimeNs);
   }
+}
+
+std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
+                                            const std::string& field,
+                                            std::int64_t eventTimeNs,
+                                            bool* keyExists) const {
+  if (keyExists) *keyExists = false;
+  for (int i = 0; i < kReaderYieldsWhenWriterQueued &&
+                  _writersQueued.load(std::memory_order_acquire) != 0; ++i) {
+    std::this_thread::yield();
+  }
+  std::shared_lock lock(_mutex);
+  auto skIt = _data.find(streamKey);
+  if (skIt == _data.end()) return std::nullopt;
+  auto it = skIt->second.find(field);
+  if (it == skIt->second.end()) return std::nullopt;
+  if (keyExists) *keyExists = true;
+  const Slot& s = it->second;
+  if (s.lookbackNs < 0 || eventTimeNs == 0) return s.value;
+  // The newest version at or before `eventTimeNs`.
+  auto pos = std::upper_bound(
+      s.versions.begin(), s.versions.end(), eventTimeNs,
+      [](std::int64_t t, const auto& v) { return t < v.first; });
+  if (pos == s.versions.begin()) return std::nullopt;   // no value yet then
+  return std::prev(pos)->second;
+}
+
+void AtomicStore::declareLookback(const std::string& streamKey, const std::string& field,
+                                  std::int64_t lookbackNs) {
+  if (lookbackNs < 0) return;
+  WriterQueueTicket ticket(_writersQueued);
+  std::unique_lock lock(_mutex);
+  ticket.release();
+  auto [dIt, inserted] = _lookbacks[streamKey].try_emplace(field, lookbackNs);
+  if (!inserted) dIt->second = std::max(dIt->second, lookbackNs);   // never shrinks
+  const std::int64_t declared = dIt->second;
+  auto skIt = _data.find(streamKey);
+  if (skIt == _data.end()) return;
+  auto it = skIt->second.find(field);
+  if (it == skIt->second.end()) return;
+  Slot& s = it->second;
+  if (s.lookbackNs < 0) {
+    // An existing value becomes the base, in force until a timed version.
+    s.versions.clear();
+    s.versions.emplace_back(kUntimed, s.value);
+  }
+  s.lookbackNs = declared;
+}
+
+std::int64_t AtomicStore::lookbackNs(const std::string& streamKey,
+                                     const std::string& field) const {
+  std::shared_lock lock(_mutex);
+  auto lk = _lookbacks.find(streamKey);
+  if (lk == _lookbacks.end()) return -1;
+  auto f = lk->second.find(field);
+  return f == lk->second.end() ? -1 : f->second;
+}
+
+std::size_t AtomicStore::versionCount(const std::string& streamKey,
+                                      const std::string& field) const {
+  std::shared_lock lock(_mutex);
+  auto skIt = _data.find(streamKey);
+  if (skIt == _data.end()) return 0;
+  auto it = skIt->second.find(field);
+  if (it == skIt->second.end()) return 0;
+  return it->second.lookbackNs < 0 ? 1 : it->second.versions.size();
 }
 
 std::optional<ArgType> AtomicStore::get(const std::string& streamKey, const std::string& field) const {
@@ -187,7 +307,7 @@ std::optional<ArgType> AtomicStore::get(const std::string& streamKey, const std:
   auto fieldIt = fieldMap.find(field);
   if (fieldIt == fieldMap.end()) return std::nullopt;
 
-  return fieldIt->second;
+  return fieldIt->second.value;
 }
 
 // ENC-1486. See the header for why a parity test needs this and what a
@@ -211,8 +331,8 @@ AtomicStore::snapshot() const {
     for (const auto& [streamKey, fieldMap] : _data) n += fieldMap.size();
     out.reserve(n);
     for (const auto& [streamKey, fieldMap] : _data) {
-      for (const auto& [field, value] : fieldMap) {
-        out.emplace_back(streamKey, field, value);
+      for (const auto& [field, slot] : fieldMap) {
+        out.emplace_back(streamKey, field, slot.value);
       }
     }
   }

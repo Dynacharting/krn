@@ -121,6 +121,15 @@ public:
   // timer bound that way loses the pulses it fires. So a timer refuses such a
   // child on its bind path (the build fails loudly instead of emitting nothing).
   virtual bool bindAdvancesClock() const noexcept { return false; }
+
+  // ENC-1841 (chart-fill D-g): a bucketing clock (`BucketTime`) samples its
+  // pull child as of event times reaching `lookbackNs` behind the newest it
+  // has seen — a late value re-fires its own bucket within the declared
+  // lateness. A node that reads a store at the clock keeps that much history
+  // (`AtomicAccessor` declares it on the `AtomicStore`); a pure clock hop
+  // forwards it to the targets it binds. Called once, at build, by the clock's
+  // constructor. Default: nothing to keep.
+  virtual void declareAsOfLookback(std::int64_t lookbackNs) { (void)lookbackNs; }
 };
 
 } // namespace krn

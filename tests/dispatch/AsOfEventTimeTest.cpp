@@ -1,0 +1,233 @@
+// ENC-1841 (chart-fill SPEC D-g, history = live; D-f, no look-ahead).
+//
+// A BAR READS EACH FIELD AS OF ITS OWN LAST EVENT TIME (Nick, option B,
+// 2026-12-01). BucketTime samples its pull child (an AtomicAccessor) from the
+// AtomicStore. Before this the store kept one latest-ARRIVAL value per key, so
+// a straggler's field that newer ticks do not carry was what the open bar's
+// next sample read — a value from an earlier event time leaking into a later
+// bar — and a re-fired closed bar read a field written after it.
+//
+// Every test runs the same ticks twice through a real Dispatcher → BucketTime
+// → AtomicAccessor → Responder: once as live delivers them (with a straggler)
+// and once in event-time order (an L1 fill). The consumer keeps one value per
+// bucket key, the higher watermark winning (DynaCharting's merge, ENC-1784).
+// Live must equal the fill, key for key.
+//
+// Slice 1 covers RAW fields. Builtin atomics, computer writes and providers
+// are ENC-1842, ENC-1843 and ENC-1844; the end-to-end gate is ENC-1845.
+
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/Event.hpp"
+#include "krn/StreamValue.hpp"
+#include "krn/TreeBuilder.hpp"
+#include "krn/nodes/AtomicAccessor.hpp"
+#include "krn/nodes/BucketTime.hpp"
+#include "krn/nodes/INode.hpp"
+#include "krn/nodes/Responder.hpp"
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+using namespace krn;
+
+namespace {
+
+constexpr std::int64_t kMsNs  = 1'000'000;
+constexpr std::int64_t kT0Ms  = 1'789'862'400'000LL;   // a UTC midnight
+constexpr std::int64_t kMinMs = 60'000;
+
+// One tick: `px` always (it is the clock's field), `vol` only when set.
+struct Tick {
+  std::int64_t          ms;
+  double                px;
+  std::optional<double> vol;
+};
+
+std::vector<Tick> inEventTimeOrder(std::vector<Tick> ticks) {
+  std::stable_sort(ticks.begin(), ticks.end(),
+                   [](const Tick& a, const Tick& b) { return a.ms < b.ms; });
+  return ticks;
+}
+
+struct Merged {
+  std::int64_t watermarkNs;
+  double       value;
+};
+
+// Per bucket key, the view with the higher watermark.
+std::map<std::int64_t, Merged> run(const char* json, const std::vector<Tick>& ticks) {
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  std::map<std::int64_t, Merged> merged;
+  auto responder = std::make_shared<nodes::Responder>(
+      [&merged](const server::RequestKey&, const StreamValue& sv) {
+        const double* d = std::get_if<double>(&sv.value);
+        auto it = merged.find(sv.bucketStartMs);
+        if (it == merged.end() || sv.watermarkNs > it->second.watermarkNs)
+          merged[sv.bucketStartMs] = Merged{sv.watermarkNs, d ? *d : -1.0};
+      },
+      server::RequestKey{1});
+  rapidjson::Document d;
+  d.Parse(json);
+  EXPECT_FALSE(d.HasParseError()) << json;
+  auto chain = tree::buildForRequest(d, deps, responder);
+  for (const auto& t : ticks) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px", t.px, payload->GetAllocator());
+    if (t.vol) payload->AddMember("vol", *t.vol, payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.payload     = payload;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  return merged;
+}
+
+// Clocked by `px`; each one-minute bar samples `vol`.
+constexpr const char* kVolBars = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"vol"}}
+})";
+
+void expectLiveEqualsFill(const std::map<std::int64_t, Merged>& live,
+                          const std::map<std::int64_t, Merged>& fill) {
+  ASSERT_EQ(live.size(), fill.size());
+  for (const auto& [bucket, m] : fill) {
+    auto it = live.find(bucket);
+    ASSERT_NE(it, live.end()) << "bucket " << bucket;
+    EXPECT_EQ(it->second.value, m.value)
+        << "live and fill disagree on bucket +" << (bucket - kT0Ms) << "ms";
+  }
+}
+
+} // namespace
+
+// THE REPRODUCTION. Minute 0 carries vol 1 @0s and 2 @30s. Minute 1's ticks
+// carry no vol. A straggler @10s (vol 99) arrives once minute 1 is open; it is
+// not minute 0's latest event, so nothing re-fires. As of minute 1's last
+// event (65s) the latest vol by event time is the 30s tick's 2 — the fill's
+// answer. The latest-arrival store answered 99: the straggler's field leaked
+// into the open bar.
+TEST(AsOfEventTime, ALateTicksFieldNeverLeaksIntoTheOpenBar) {
+  const std::vector<Tick> live = {
+    {0, 10, 1.0}, {30'000, 11, 2.0},
+    {60'000, 20, std::nullopt},
+    {10'000, 5, 99.0},                        // straggler: minute 0 has closed
+    {65'000, 21, std::nullopt},
+    {120'000, 30, std::nullopt}};             // closes minute 1
+  const auto l = run(kVolBars, live);
+  const auto f = run(kVolBars, inEventTimeOrder(live));
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_EQ(f.at(kT0Ms).value, 2.0);
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 2.0);
+  EXPECT_EQ(l.at(kT0Ms + kMinMs).value, 2.0)
+      << "the straggler's vol (99) leaked into the open minute";
+  expectLiveEqualsFill(l, f);
+}
+
+// The mirror: a re-fired closed bar must not read a field written AFTER it.
+// Minute 0's last tick (55s) arrives late, after minute 1's 62s tick wrote
+// vol 7. The re-fire samples minute 0 as of 55s: vol 2 (the 30s tick), as the
+// fill has it — never 7, which is minute 1's.
+TEST(AsOfEventTime, AReFiredBarDoesNotReadANewerField) {
+  const std::vector<Tick> live = {
+    {0, 10, 1.0}, {30'000, 11, 2.0},
+    {60'000, 20, std::nullopt}, {62'000, 21, 7.0},
+    {55'000, 15, std::nullopt},               // straggler: minute 0's latest
+    {120'000, 30, std::nullopt}};
+  const auto l = run(kVolBars, live);
+  const auto f = run(kVolBars, inEventTimeOrder(live));
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_EQ(f.at(kT0Ms).value, 2.0);
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 7.0);
+  EXPECT_EQ(l.at(kT0Ms).value, 2.0)
+      << "the re-fired minute 0 read minute 1's vol (look-ahead)";
+  expectLiveEqualsFill(l, f);
+}
+
+// A late tick that IS newer than a field's stored version is that field's
+// value as of the open bar — in the fill too. As-of is not "never show a
+// straggler": minute 0's last vol is the straggler's own (50s > 30s), and the
+// open minute, which carries no vol, reads it as the fill does.
+TEST(AsOfEventTime, ALateButNewerFieldIsWhatTheFillShowsToo) {
+  const std::vector<Tick> live = {
+    {0, 10, 1.0}, {30'000, 11, 2.0},
+    {60'000, 20, std::nullopt},
+    {50'000, 14, 5.0},                        // late, but vol's newest by event time
+    {65'000, 21, std::nullopt},
+    {120'000, 30, std::nullopt}};
+  const auto l = run(kVolBars, live);
+  const auto f = run(kVolBars, inEventTimeOrder(live));
+  EXPECT_EQ(f.at(kT0Ms).value, 5.0);
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 5.0);
+  expectLiveEqualsFill(l, f);
+}
+
+// A key no clock declared a lookback on keeps the single latest-ARRIVAL slot,
+// exactly as before ENC-1841, and reports no versions.
+TEST(AsOfEventTime, AnUndeclaredKeyKeepsItsLatestArrivalSlot) {
+  AtomicStore store;
+  store.setAt("BTC", "vol", 1.0, 30 * kMsNs);
+  store.setAt("BTC", "vol", 99.0, 10 * kMsNs);    // older, arrives later
+  EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 99.0);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 20 * kMsNs)), 99.0);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 1u);
+}
+
+// A declared key answers as of a time, keeps arrival order among equal times
+// (the fill's tie-break), says "no value yet" before its first version, and
+// retains only the lookback span plus the newest version older than it.
+TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
+  AtomicStore store;
+  store.declareLookback("BTC", "vol", 10 * kMsNs);
+  store.setAt("BTC", "vol", 1.0, 100 * kMsNs);
+  store.setAt("BTC", "vol", 3.0, 300 * kMsNs);
+  store.setAt("BTC", "vol", 2.0, 200 * kMsNs);    // late
+  store.setAt("BTC", "vol", 2.5, 200 * kMsNs);    // same time, arrives later
+  bool known = false;
+  EXPECT_FALSE(store.getAsOf("BTC", "vol", 50 * kMsNs, &known).has_value());
+  EXPECT_TRUE(known) << "the key exists; it just had no value yet";
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 250 * kMsNs)), 2.5);
+  EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 3.0)
+      << "the latest by event time, not by arrival";
+
+  // Far ahead: everything older than 1000ms - 10ms goes but the newest base.
+  store.setAt("BTC", "vol", 4.0, 1000 * kMsNs);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 2u);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 995 * kMsNs)), 3.0);
+
+  // An untimed write collapses the key to one version: today's behaviour.
+  store.set("BTC", "vol", 8.0);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 1u);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 1 * kMsNs)), 8.0);
+}
+
+// BucketTime declares its lateness span to its pull child, through a clock
+// hop, with no builder plumbing.
+TEST(AsOfEventTime, BucketTimeDeclaresItsLookbackToItsPullChild) {
+  AtomicStore store;
+  auto acc = std::make_shared<AtomicAccessor>("BTC", "vol", &store, nullptr);
+  BucketTime bt(std::chrono::milliseconds(60'000), acc, false,
+                std::chrono::milliseconds(5'000));
+  EXPECT_EQ(store.lookbackNs("BTC", "vol"), 5'000 * kMsNs);
+  EXPECT_EQ(store.lookbackNs("BTC", "px"), -1) << "nobody declared px";
+}

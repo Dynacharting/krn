@@ -23,6 +23,13 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
     throw std::invalid_argument("BucketTime: its child is sampled at the clock but is "
       "itself an event-time timer (Interval/BucketTime, directly or through a "
       "join's input) — nest one timer only; bucket once");
+  // ENC-1841 (chart-fill D-g): every sample is taken as of an event time no
+  // older than the newest seen minus the lateness (an accepted straggler's
+  // own time, or the open bucket's last event), so the pull child must keep
+  // that much history to answer as of it.
+  if (childSamplesAtClock_)
+    child_->declareAsOfLookback(
+        (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000);
 }
 
 // Same driver as `Interval::bindAtClock`; the one difference is the bucket

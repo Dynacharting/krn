@@ -46,12 +46,12 @@ namespace krn::eventtime {
 // the child sampled now (an AtomicAccessor reads the store the Dispatcher just
 // wrote this value into); if an event later than it already sampled the
 // bucket, the bucket's output is unchanged and nothing fires. The open
-// bucket's pending pulse is never re-bound by a late value. That keeps the
-// straggler's own field out of the bar being built only as far as the store
-// allows: the Dispatcher has already written the straggler's fields, which the
-// store keeps by arrival, so the open bucket's NEXT sample of a field the
-// straggler carries but later ticks do not reads the straggler's value (a
-// pre-existing property of the latest-arrival store). A value older than the bound is
+// bucket's pending pulse is never re-bound by a late value. Each pulse carries
+// its bucket's last event time, and a pull child samples AS OF it (ENC-1841):
+// the store keeps a declared key's versions by event time, so neither the open
+// bucket's next sample nor a re-fired bucket reads a field from the wrong time
+// (raw fields; builtin, computer and provider keys follow in ENC-1842..1844).
+// A value older than the bound is
 // dropped and counted. Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
 // before ENC-1823.
