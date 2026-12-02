@@ -369,8 +369,8 @@ TEST(AsOfEventTime, TheLookbackReachesReadersThroughATeeAndAGroupSplit) {
   GroupSplitChildClock cc;
   cc.samplesAtClock = true;
   auto gs = std::make_shared<GroupSplit>(
-      [&store](const std::string& key) {
-        return std::make_shared<AtomicAccessor>(key, "oi", &store, nullptr);
+      [&store](const std::string&) {
+        return std::make_shared<AtomicAccessor>("ETH", "oi", &store, nullptr);
       },
       /*deliverToChild=*/true, cc);
   BucketTime overSplit(std::chrono::milliseconds(60'000), gs, false,
