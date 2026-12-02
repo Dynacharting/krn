@@ -358,6 +358,102 @@ TEST(TimerThroughRouter, WithoutATimerTheChainStillBuilds) {
   EXPECT_FALSE(r.out.empty());
 }
 
+// ─── Found by the review: a reader fed by another reader ────────────────────
+// Each built and read ahead (5004 5008 … where the bars are 5003 5007 …)
+// before this change. A reader delivers its sample when it is handed out, so
+// a reader after it reads then.
+
+TEST(TimerThroughRouter, AReaderBehindAReaderInTheChildIsRefused) {
+  expectRefused(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Chain","stages":[
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}})"));
+}
+
+TEST(TimerThroughRouter, AReaderBehindAFanInInTheChildIsRefused) {
+  expectRefused(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Chain","stages":[
+      {"type":"Aggregate","arity":1,"inputs":[
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}})"));
+}
+
+TEST(TimerThroughRouter, AReaderAfterTheTimerIsRefused) {
+  expectRefused(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerThroughRouter, AChildlessTimerBindsTheReaderAfterIt) {
+  // Control for the rule above: with no child the timer binds its downstream.
+  expectNoLookAhead(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}})"),
+    1, {pxAt}, true);
+}
+
+// ─── Found by the review: trees the clock never reaches a reader through ────
+// A `Chain[Listener, AtomicAccessor]` is bound by its Listener on every tick
+// (the canonical Listener -> AtomicAccessor pattern). Where the timer's value
+// is never handed to it, it must keep building.
+
+TEST(TimerThroughRouter, AMaterializeOnlySplitChildIsNotRefused) {
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"GroupSplit","child":
+      {"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}})"));
+}
+
+TEST(TimerThroughRouter, ASelfClockedFanInInputIsNotRefused) {
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}})"));
+}
+
+TEST(TimerThroughRouter, ASelfClockedPackFieldIsNotRefused) {
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
+      "c":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "q":{"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}}})"));
+}
+
+TEST(TimerThroughRouter, ASelfClockedLetBindingIsNotRefused) {
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Let","bindings":{
+      "q":{"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}},
+      "body":{"type":"Ref","name":"q"}}}})"));
+}
+
+// ─── Found by the review: the GroupSplit probe must not touch the request ───
+
+TEST(TimerThroughRouter, TheSplitProbeNeverShutsTheRequestsDownstreamDown) {
+  // A Let's consumer Tee shuts its consumers down; the probe's must not be
+  // the request's real downstream.
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Let",
+      "bindings":{"a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "body":{"type":"Tee","outputs":[{"type":"Ref","name":"a"},{"type":"Ref","name":"a"}]}}}})"));
+}
+
+TEST(TimerThroughRouter, ATimerUnderASplitOnATimersBindPathIsRefused) {
+  const Replay r = replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"GroupSplit","child":
+      {"type":"BucketTime","ms":300000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})");
+  EXPECT_NE(r.buildError.find("nest one timer only"), std::string::npos) << r.buildError;
+}
+
 // ─── The hops' contracts, on bare nodes ─────────────────────────────────────
 
 namespace {
