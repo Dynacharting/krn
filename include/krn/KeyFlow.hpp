@@ -150,6 +150,14 @@ public:
   static void refuseMemberwise(const KeyFlowState& in, const std::string& type,
                                const std::string& path);
 
+  // ENC-1834. Throws if a value in `in` may carry a key other than the
+  // event-time key (`mayKeys`). `type` at `path` keys its state by the bucket
+  // (`bucketStartMs`) alone and emits values that carry no other key, so the
+  // ack would promise a key no update frame can carry. Only a plugin declares
+  // such a key.
+  static void refuseNonTimeKeys(const KeyFlowState& in, const std::string& type,
+                                const std::string& path);
+
   // ENC-1840. Throws if `in` may carry an event-time key whose grid the
   // window period `periodNs` of the rollup `type` at `path` is not a whole
   // multiple of. Only then does an upstream bucket — whose emissions carry the
