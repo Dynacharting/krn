@@ -2101,8 +2101,16 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
   // `streamKey` would refuse here and build fine for every real key.
   const std::string probeKey =
     blank(defaultStreamKey) ? std::string("<GroupSplit probe>") : defaultStreamKey;
+  // ENC-1867: the request's split children are built after its store's read
+  // set can be sealed. Mirrored into the sandbox so a split nested in this
+  // child sees the same answer.
+  const bool elides =
+    (deps.dispatcher && deps.dispatcher->storeWriteElision()) ||
+    (deps.store && deps.store->readsSealed());
+  krn::util::Config probeCfg;
+  probeCfg.storeWriteElision = elides;
   krn::AtomicStore probeStore;
-  krn::Dispatcher  probeDisp(/*threadPool=*/nullptr, &probeStore);
+  krn::Dispatcher  probeDisp(/*threadPool=*/nullptr, &probeStore, probeCfg);
   krn::tree::Deps probeDeps = deps;
   probeDeps.store        = &probeStore;
   probeDeps.dispatcher   = &probeDisp;
@@ -2132,6 +2140,23 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.readsBehindClock  = probe->readsBehindClock();
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
+    if (elides) {
+      const auto reads = probeStore.readKeys();
+      if (!reads.empty()) {
+        std::string fields;
+        for (const auto& r : reads) {
+          if (!fields.empty()) fields += ", ";
+          fields += "'" + r.second + "'";
+        }
+        throw std::runtime_error(
+          "GroupSplit: 'child' reads the store (" + fields + ") and storeWriteElision "
+          "is on. The child is built per key when that key's first value arrives, "
+          "after the first tick has sealed the store's read set, so its pull read "
+          "can never be declared and the key would emit nothing. Read the field "
+          "with a 'Listener' inside the child, or outside the split, or turn "
+          "storeWriteElision off (ENC-1867).");
+      }
+    }
     if (deps.handOut) {
       for (const auto& f : probeMark->lateFrom) deps.handOut->markLate(f);   // ENC-1857
       if (probeMark->current) deps.handOut->markCurrent();
