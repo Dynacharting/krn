@@ -1,0 +1,343 @@
+// ENC-1839 (chart-fill SPEC specs/2026-12-01-chart-fill/SPEC.md D-p, M4).
+//
+// THE PER-BUCKET WARM/COLD FLAG. Every value carries `StreamValue::warm`: raw
+// values are warm, a window's first bucket is cold, a history node emits cold
+// until its whole declared history was built from warm inputs, a join is warm
+// only when every value it joined is, and a pass-through keeps its input's bit.
+//
+// Each shape below is run twice through a real pool-less Dispatcher:
+//   * LIVE: from the first tick (a run started long before the region);
+//   * FILL: from the region's lower edge x0 minus the walk's planned span,
+//     WIDENED BACKWARD by whole windows while any output at or after x0 is
+//     cold or the warm-up ledger is not satisfied at x0 — the region
+//     evaluator's loop (krn-data ENC-1774 / ENC-1901), driven here directly.
+// The fill's warm outputs at or after x0 must be byte-identical to live's
+// (doubles compared by their exact bits), every live output there must be
+// warm, and the fill must emit no cold output there. The NEGATIVE CONTROL is
+// the unwidened first attempt: for every chained-history shape it holds a
+// cold output at or after x0 whose value differs from live, so the flag is
+// what made the widened fill exact, not luck.
+//
+// These are the shapes ENC-1764 refused as chained history (its interim M4
+// rule): Worker→Worker, window→Worker, Worker→window, and the window→Pack
+// trees ENC-1792 found every manifest view to be (the default 1-minute OHLC
+// tree, and the minimal keyed Pack of one field over a window).
+
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/Event.hpp"
+#include "krn/StreamValue.hpp"
+#include "krn/TreeBuilder.hpp"
+#include "krn/engine/Fillability.hpp"
+#include "krn/nodes/INode.hpp"
+#include "krn/util/Config.hpp"
+
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <variant>
+#include <vector>
+
+using namespace krn;
+
+namespace {
+
+constexpr std::int64_t kMsNs  = 1'000'000;
+constexpr std::int64_t kT0Ms  = 1'789'862'400'000LL;   // a UTC midnight
+constexpr std::int64_t kMinMs = 60'000;
+
+// The exact bits of a value, so "equal" means byte-identical.
+std::string bits(const ArgType& v) {
+  char buf[64];
+  if (const double* d = std::get_if<double>(&v)) {
+    std::snprintf(buf, sizeof buf, "%a", *d);
+    return buf;
+  }
+  if (const int* i = std::get_if<int>(&v)) return "i" + std::to_string(*i);
+  if (const bool* b = std::get_if<bool>(&v)) return *b ? "true" : "false";
+  if (const auto* vec = std::get_if<std::vector<double>>(&v)) {
+    std::string s = "[";
+    for (double x : *vec) {
+      std::snprintf(buf, sizeof buf, "%a,", x);
+      s += buf;
+    }
+    return s + "]";
+  }
+  if (const Record* r = std::get_if<Record>(&v)) {
+    std::string s = "{";
+    for (const auto& f : r->fields) s += f.name + "=" + bits(f.value.value) + ";";
+    return s + "}";
+  }
+  return "?";
+}
+
+struct Out {
+  std::int64_t bucketStartMs{0};
+  std::int64_t eventTimeNs{0};
+  std::string  value;
+  bool         warm{false};
+  // Where the output lies in the region: its bucket, or its event time when
+  // it is unkeyed.
+  std::int64_t at() const { return bucketStartMs != 0 ? bucketStartMs : eventTimeNs / kMsNs; }
+};
+
+class Sink final : public INode {
+public:
+  void onValue(const StreamValue& sv) override {
+    std::lock_guard<std::mutex> lk(mx_);
+    out_.push_back(Out{sv.bucketStartMs, sv.eventTimeNs, bits(sv.value), sv.warm});
+  }
+  void shutdown() noexcept override {}
+  std::vector<Out> out() const {
+    std::lock_guard<std::mutex> lk(mx_);
+    return out_;
+  }
+private:
+  mutable std::mutex mx_;
+  std::vector<Out> out_;
+};
+
+// A deterministic, non-monotone price, distinct per tick.
+double priceAt(std::int64_t i) {
+  return 100.0 + static_cast<double>((i * 37) % 101) + 0.25 * static_cast<double>(i % 7);
+}
+
+struct Run {
+  std::vector<Out> outs;
+  bool ledgerSatisfiedAtX0{false};
+};
+
+// One pool-less evaluation of `json` over the ticks at `ts` (ms offsets from
+// kT0Ms) with offset >= `fromMs`. The warm-up ledger is read just before the
+// first tick at or after `x0Ms`, as the region evaluator reads it.
+Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::int64_t fromMs,
+           std::int64_t x0Ms) {
+  Run run;
+  util::Config cfg;
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store, cfg);
+  auto ledger = std::make_shared<engine::WarmupLedger>(cfg);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+  deps.warmup     = ledger;
+
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  auto sink = std::make_shared<Sink>();
+  tree::BuiltChain chain = tree::buildForRequest(d, deps, sink);
+
+  bool checked = false;
+  for (std::size_t i = 0; i < ts.size(); ++i) {
+    const std::int64_t t = ts[i];
+    if (t < fromMs) continue;
+    if (!checked && t >= x0Ms) {
+      run.ledgerSatisfiedAtX0 = ledger->status().satisfied();
+      checked = true;
+    }
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px", priceAt(static_cast<std::int64_t>(i)), payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.payload     = payload;
+    ev.eventTimeNs = (kT0Ms + t) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  run.outs = sink->out();
+  return run;
+}
+
+bool warmFrom(const Run& r, std::int64_t x0Ms) {
+  if (!r.ledgerSatisfiedAtX0) return false;
+  for (const Out& o : r.outs)
+    if (o.at() >= kT0Ms + x0Ms && !o.warm) return false;
+  return true;
+}
+
+// Per output position at or after x0: the newest view (a re-sent bucket
+// replaces), or for unkeyed outputs the whole sequence.
+std::map<std::int64_t, std::vector<std::string>> view(const std::vector<Out>& outs,
+                                                      std::int64_t x0Ms, bool warmOnly) {
+  std::map<std::int64_t, std::vector<std::string>> m;
+  for (const Out& o : outs) {
+    if (o.at() < kT0Ms + x0Ms) continue;
+    if (warmOnly && !o.warm) continue;
+    const std::string s = std::to_string(o.eventTimeNs) + ":" + o.value;
+    if (o.bucketStartMs != 0) m[o.at()] = {s};
+    else m[o.at()].push_back(s);
+  }
+  return m;
+}
+
+struct Verdict {
+  int widenings{0};
+  Run first;   // the unwidened attempt (the negative control)
+  Run fill;    // the widened one
+  Run live;
+};
+
+// The region evaluator's loop, driven directly: start at x0 minus the walk's
+// planned span, widen back by `windowMs` while anything at x0 or later is cold.
+Verdict fillAndLive(const std::string& json, const std::vector<std::int64_t>& ts,
+                    std::int64_t x0Ms, std::int64_t windowMs) {
+  Verdict v;
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  const auto fa = engine::analyzeFill(d, util::Config{});
+  EXPECT_TRUE(fa.fillable()) << json << "\n" << (fa.refusals.empty() ? "" : fa.refusals[0].reason);
+  std::int64_t start = x0Ms - fa.warmup.spanNs / kMsNs;
+  v.first = replay(json, ts, start, x0Ms);
+  v.fill = v.first;
+  while (!warmFrom(v.fill, x0Ms) && start > ts.front()) {
+    start -= windowMs;
+    ++v.widenings;
+    v.fill = replay(json, ts, start, x0Ms);
+  }
+  v.live = replay(json, ts, ts.front(), x0Ms);
+  return v;
+}
+
+void expectExact(const Verdict& v, std::int64_t x0Ms) {
+  ASSERT_TRUE(warmFrom(v.fill, x0Ms)) << "the data ran out before the tree warmed";
+  for (const Out& o : v.live.outs)
+    if (o.at() >= kT0Ms + x0Ms) {
+      ASSERT_TRUE(o.warm) << "a live output at or after x0 is cold: " << o.value;
+    }
+  const auto live = view(v.live.outs, x0Ms, /*warmOnly=*/false);
+  const auto fill = view(v.fill.outs, x0Ms, /*warmOnly=*/true);
+  ASSERT_GE(live.size(), 3u);
+  EXPECT_EQ(fill, live);
+}
+
+// The negative control: the unwidened fill is cold at or after x0, and a cold
+// value there differs from live's.
+void expectFirstAttemptColdAndWrong(const Verdict& v, std::int64_t x0Ms) {
+  EXPECT_FALSE(warmFrom(v.first, x0Ms));
+  EXPECT_GE(v.widenings, 1);
+  const auto live = view(v.live.outs, x0Ms, false);
+  const auto first = view(v.first.outs, x0Ms, false);
+  EXPECT_NE(first, live) << "the cold outputs equal live: this shape proves nothing";
+}
+
+std::vector<std::int64_t> every(std::int64_t stepMs, std::int64_t n) {
+  std::vector<std::int64_t> ts;
+  for (std::int64_t i = 0; i < n; ++i) ts.push_back(i * stepMs);
+  return ts;
+}
+
+std::string req(const std::string& pipeline, const char* emit = nullptr) {
+  return std::string(R"({"key":1,"streamKey":"BTC","field":"px",)") +
+         (emit ? std::string(R"("emit":")") + emit + "\"," : std::string()) +
+         R"("pipeline":)" + pipeline + "}";
+}
+
+const std::string kWorker = R"({"type":"Worker","fn":"mean"})";
+const std::string kWin    = R"({"type":"TumblingWindow","periodMs":60000})";
+const std::string kLast   = R"({"type":"VectorReducer","fn":"last"})";
+const std::string kMean   = R"({"type":"VectorReducer","fn":"mean"})";
+
+} // namespace
+
+// Worker after Worker: the second Worker's window holds the first's cold
+// partial-window means until they age out, so it warms only after ~2000 values.
+TEST(WarmColdFlag, WorkerThenWorkerFillsExactly) {
+  const auto ts = every(1'000, 6'000);           // a tick a second
+  const std::int64_t x0 = 4'000 * 1'000;
+  const auto v = fillAndLive(req("[" + kWorker + "," + kWorker + "]"), ts, x0, 500'000);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// Window then Worker: the window's first bucket may be partial, so the Worker
+// counts it cold until it leaves its 1000-bucket window.
+TEST(WarmColdFlag, WindowThenWorkerFillsExactly) {
+  const auto ts = every(20'000, 3 * 1'400);      // three ticks a minute
+  const std::int64_t x0 = 1'200 * kMinMs;
+  const auto v = fillAndLive(req("[" + kWin + "," + kLast + "," + kWorker + "]"), ts, x0,
+                             100 * kMinMs);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// Worker then window: the window's buckets are cold while the Worker is.
+TEST(WarmColdFlag, WorkerThenWindowFillsExactly) {
+  const auto ts = every(1'000, 3'000);
+  const std::int64_t x0 = 2'000 * 1'000;
+  const auto v = fillAndLive(req("[" + kWorker + "," + kWin + "," + kMean + "]"), ts, x0,
+                             300'000);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// ENC-1792's default 1-minute OHLC tree: a window, then a Pack of four fields,
+// onBucketClose. Fillable now, exact, and warm at the first attempt: its span
+// plans the warm-up whole, so no widening is needed.
+TEST(WarmColdFlag, DefaultOhlcTreeFillsExactlyWithoutWidening) {
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "pipeline":[{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":60000}},
+    "body":{"type":"Pack","fields":{
+      "o":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"first"}]},
+      "h":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},
+      "l":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"min"}]},
+      "c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}]})";
+  const auto ts = every(7'000, 2'000);
+  const std::int64_t x0 = 100 * kMinMs;
+  const auto v = fillAndLive(tree, ts, x0, 60 * kMinMs);
+  expectExact(v, x0);
+  EXPECT_EQ(v.widenings, 0);
+  // The first bucket the fill replayed is cold; it lies before x0.
+  ASSERT_FALSE(v.first.outs.empty());
+  EXPECT_FALSE(v.first.outs.front().warm);
+  EXPECT_LT(v.first.outs.front().at(), kT0Ms + x0);
+}
+
+// ENC-1792's minimal keyed record tree: a Pack of one field over a window.
+TEST(WarmColdFlag, PackOfOneFieldOverAWindowFillsExactly) {
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "pipeline":[{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":300000}},
+    "body":{"type":"Pack","fields":{
+      "c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}]})";
+  const auto ts = every(13'000, 3'000);
+  const std::int64_t x0 = 300 * kMinMs;
+  const auto v = fillAndLive(tree, ts, x0, 60 * kMinMs);
+  expectExact(v, x0);
+  EXPECT_EQ(v.widenings, 0);
+}
+
+// A region that starts right after a gap: the first bucket the fill sees is
+// the region's own, and a window cannot tell it is whole, so it is cold and
+// the fill widens past the gap. Conservative, never wrong.
+TEST(WarmColdFlag, FirstBucketAfterAGapIsColdAndTheFillWidens) {
+  std::vector<std::int64_t> ts;
+  for (std::int64_t t = 0; t < 60 * kMinMs; t += 7'000) ts.push_back(t);
+  for (std::int64_t t = 180 * kMinMs; t < 240 * kMinMs; t += 7'000) ts.push_back(t);
+  const std::string tree = req("[" + kWin + "," + kLast + "]");
+  const std::int64_t x0 = 180 * kMinMs;
+  const auto v = fillAndLive(tree, ts, x0, 60 * kMinMs);
+  expectExact(v, x0);
+  EXPECT_GE(v.widenings, 1);
+}
+
+// The walk: the shapes ENC-1764 refused as chained history are fillable now,
+// because every history node carries the flag. GroupSplit over history and
+// Aggregate stay refused (the second slice).
+TEST(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
+  for (const std::string& p :
+       {"[" + kWorker + "," + kWorker + "]", "[" + kWin + "," + kLast + "," + kWorker + "]",
+        "[" + kWorker + "," + kWin + "," + kMean + "]"}) {
+    rapidjson::Document d;
+    d.Parse(req(p).c_str());
+    const auto fa = engine::analyzeFill(d, util::Config{});
+    EXPECT_TRUE(fa.fillable()) << p;
+  }
+}
