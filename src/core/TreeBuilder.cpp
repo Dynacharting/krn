@@ -1994,8 +1994,12 @@ void registerBuiltinNodeTypes() {
     // The timers' upstream only moves their clock; the child receives the
     // PULSES. A BucketTime pulse carries its bucket, an Interval pulse none.
     NodeTypeRegistry::declareKeyFlow("BucketTime",
-      [](const rapidjson::Value& v, const KeyFlowState&, KeyFlowContext& ctx,
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
+        // ENC-1853: its clock drops what is older than its own lateness, so a
+        // re-send from a window upstream must reach no further back than that.
+        const std::int64_t ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        KeyFlowContext::refuseShortLateness(in, v, ms * 1'000'000, "BucketTime", path);
         KeyFlowState pulse = ctx.declared(v, path);
         auto c = v.FindMember("child");
         return c == v.MemberEnd() ? pulse : ctx.flow(c->value, pulse, path + ".child");
@@ -2120,6 +2124,8 @@ void registerBuiltinNodeTypes() {
         KeyFlowContext::refuseMemberwise(in, "TumblingWindow", path);
         const std::int64_t ms = intOr(v, "ms", intOr(v, "periodMs", 0));
         KeyFlowContext::refuseMisalignedRollup(in, ms * 1'000'000, "TumblingWindow", path);
+        KeyFlowContext::refuseShortLateness(in, v, std::int64_t{ms} * 1'000'000,
+                                            "TumblingWindow", path);   // ENC-1853
         return ctx.declared(v, path);
       });
     NodeTypeRegistry::declareKeyFlow("Worker",
