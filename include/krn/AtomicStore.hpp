@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -403,12 +404,25 @@ private:
   // Under `_mutex` (unique). Return null when a cap refuses a new key.
   Slot* slotForWrite(const std::string& streamKey, const std::string& field);
   Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
-  // Returns how many versions the cap dropped (ENC-1870).
-  std::size_t write(Slot& s, ArgType value, std::int64_t eventTimeNs);
-  // Trim `s.versions` to its lookback and the cap; returns the cap's drops.
+  // Returns how many versions the cap dropped (ENC-1870). Sets
+  // `*lateWritePruned` when the write itself was erased on insert (ENC-1871).
+  std::size_t write(Slot& s, ArgType value, std::int64_t eventTimeNs,
+                    bool* lateWritePruned);
+  // Trim `s.versions` to its retention and the cap; returns the cap's drops.
   std::size_t prune(Slot& s);
   // Outside `_mutex`: count and warn once.
   void countCapDrops(std::size_t n, const std::string& streamKey, const std::string& field);
+  void countLateWritePruned(const std::string& streamKey, const std::string& field);
+  void countUnknownRead(const std::string& streamKey, const std::string& field,
+                        std::int64_t eventTimeNs) const;
+  // ENC-1871: one live declaration (`declareLookback`'s arguments).
+  struct Decl {
+    std::int64_t lookbackNs;
+    std::shared_ptr<const AsOfFloor> floor;
+  };
+  // Under `_mutex`: what `decls` keep, and the widest lookback (-1: none).
+  static AsOfRetention retentionOf(const std::vector<Decl>& decls);
+  static std::int64_t widestOf(const std::vector<Decl>& decls);
   // ENC-1869: under `_mutex`; appends the live watchers of `(streamKey,
   // field)` to `out`, skipping ones already in it.
   void collectWatchers(const std::string& streamKey, const std::string& field,
@@ -431,13 +445,18 @@ private:
   std::size_t _maxStreamKeys{0};         // 0 = unlimited
   std::size_t _maxFieldsPerStreamKey{0}; // 0 = unlimited
   // ENC-1841: declared lookbacks, including for keys not written yet. Under
-  // `_mutex`. ENC-1870: one entry per live declaration (a multiset); the key
-  // keeps the largest. An empty multiset is erased.
+  // `_mutex`. ENC-1870: one entry per live declaration; ENC-1871: each with
+  // its clock's floor. An empty list is erased.
   std::unordered_map<std::string,
-      std::unordered_map<std::string, std::multiset<std::int64_t>>> _lookbacks;
+      std::unordered_map<std::string, std::vector<Decl>>> _lookbacks;
   std::size_t _maxAsOfVersions{kMaxAsOfVersions};   // ENC-1870, under `_mutex`
   std::atomic<std::uint64_t> _asOfVersionsDropped{0};
   std::atomic<bool> _warnedAsOfCap{false};
+  // ENC-1871. Mutable: a const read counts its own unknown answer.
+  mutable std::atomic<std::uint64_t> _asOfUnknownReads{0};
+  mutable std::atomic<bool> _warnedUnknownRead{false};
+  std::atomic<std::uint64_t> _asOfLateWritesPruned{0};
+  std::atomic<bool> _warnedLateWritePruned{false};
   std::atomic<std::uint64_t> _lookbackGen{0};   // ENC-1842: bumped on (un)declare
   // ENC-1869: watchers per key. Under `_mutex`. Empty in a tree with no
   // bucketing clock, so the write path pays one `empty()` check.
