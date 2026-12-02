@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <iostream>
 // Adversarial review of ENC-1882. Throwaway.
 #include "krn/AtomicStore.hpp"
@@ -77,6 +78,10 @@ Bars run(const std::string& key, const std::vector<std::string>& listen,
     ev.payload = payload;
     ev.eventTimeNs = (kT0Ms + ms) * kMsNs;
     disp.onTick(ev);
+    if (std::getenv("DBG")) {
+      auto v = store.getAsOf("BTC", key, (kT0Ms + 120000) * kMsNs);
+      std::cout << "  after " << ms << ": asOf120k=" << (v && std::get_if<double>(&*v) ? std::get<double>(*v) : -1) << "\n";
+    }
   }
   for (auto& c : chains) {
     for (auto& n : c.keepAlive) if (n) n->shutdown();
@@ -266,10 +271,10 @@ TEST(Enc1882Review, DebugSeed9) {
   const auto& fn = thrName();
   util::Config cfg; cfg.taHistoryMax = 4;
   std::vector<Tick> t = {{20000,{{"z",3}}},{50000,{{"px",999}}},{80000,{{"z",5}}},{90000,{{"a",999}}},{90000,{{"z",999}}},{60000,{{"px",13},{"z",18}}},{120000,{{"a",17},{"px",999},{"z",999}}},{130000,{{"a",1},{"z",11}}},{130000,{{"a",12}}},{130000,{{"z",10}}},{120000,{{"a",999},{"px",15},{"z",5}}},{160000,{{"a",15}}},{180000,{{"px",999},{"z",15}}},{200000,{{"px",4},{"z",5}}},{200000,{{"px",2},{"z",1}}},{230000,{{"px",3},{"z",11}}},{90000,{{"z",999}}},{240000,{{"a",12}}},{180000,{{"a",999},{"px",999}}},{670000,{{"px",1}}}};
-  for (int cut = 11; cut <= (int)t.size(); ++cut) {
+  for (int cut = 17; cut <= 17 && cut <= (int)t.size(); ++cut) {
     std::vector<Tick> s(t.begin(), t.begin() + cut);
     s.push_back({670000,{{"px",1}}});
-    for (const char* k : {"sum", "enc1882rev_thr"}) {
+    for (const char* k : {"enc1882rev_thr"}) {
       auto live = run(k, {"a","z",k}, s, cfg);
       auto fill = run(k, {"a","z",k}, fillOrder(s), cfg);
       std::cout << "cut " << cut << " " << k << ": " << compare(live, fill) << "\n";
