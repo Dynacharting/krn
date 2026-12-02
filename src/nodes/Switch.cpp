@@ -16,6 +16,7 @@ Switch::Switch(expr::Compiled selector,
     default_(std::move(defaultBranch)) {
   auto note = [this](const std::shared_ptr<INode>& b) {
     if (b && b->readsBehindClock()) anyBranchReadsBehindClock_ = true;
+    if (b && !b->withholdsValue()) allBranchesWithhold_ = false;
     if (b && b->samplesAtClock()) {
       anyBranchSamplesAtClock_ = true;
       if (b->bindAdvancesClock()) anyBoundBranchAdvancesClock_ = true;

@@ -140,6 +140,18 @@ public:
   // a subtree the value never reaches (a self-clocked fan-in input, a
   // materialize-only GroupSplit child, a Let binding) is never asked.
   virtual bool readsBehindClock() const noexcept { return false; }
+
+  // ENC-1854 (chart-fill D-f): true when a value handed to this node never
+  // reaches its downstream AT THE MOMENT IT IS HANDED — a window keeps it for
+  // a later bucket's clock (`BucketTime`, `Interval`, `TumblingWindow`), a
+  // fan-in's clock fan-out hands it only to inputs its own builder judged, a
+  // `Ref`'s stub drops it. The builder uses it to tell whether a clock (or an
+  // upstream stage) handed to a node makes a CURRENT value arrive downstream.
+  // The default, false, is the conservative answer: a node that does not say
+  // is treated as passing the value on now, which can only refuse a join
+  // (`tree::HandOut`), never let a look-ahead through. Wrappers answer from
+  // what they hand the value to.
+  virtual bool withholdsValue() const noexcept { return false; }
 };
 
 } // namespace krn
