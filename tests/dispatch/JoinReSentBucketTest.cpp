@@ -13,7 +13,10 @@
 #include "krn/Event.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/nodes/Aggregate.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/nodes/InputPort.hpp"
+#include "krn/nodes/Pack.hpp"
 #include "krn/nodes/Responder.hpp"
 
 #include <gtest/gtest.h>
