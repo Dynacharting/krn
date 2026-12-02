@@ -436,6 +436,15 @@ std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,
 void AtomicStore::declareLookback(const std::string& streamKey, const std::string& field,
                                   std::int64_t lookbackNs) {
   if (lookbackNs < 0) return;
+  // ENC-1843: a gate refuses by throwing, before anything is declared. Run
+  // outside `_mutex` (a gate reads registries, never this store's lock).
+  std::vector<LookbackGate> gates;
+  {
+    std::lock_guard<std::mutex> g(_gatesMutex);
+    gates.reserve(_gates.size());
+    for (const auto& [owner, gate] : _gates) gates.push_back(gate);
+  }
+  for (const auto& gate : gates) gate(streamKey, field);
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
@@ -458,6 +467,21 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
     s.pruned = s.valueEventNs != 0;
   }
   s.lookbackNs = declared;
+}
+
+void AtomicStore::addLookbackGate(const void* owner, LookbackGate gate) {
+  if (!owner || !gate) return;
+  std::lock_guard<std::mutex> g(_gatesMutex);
+  for (auto& [o, existing] : _gates)
+    if (o == owner) { existing = std::move(gate); return; }
+  _gates.emplace_back(owner, std::move(gate));
+}
+
+void AtomicStore::removeLookbackGate(const void* owner) noexcept {
+  std::lock_guard<std::mutex> g(_gatesMutex);
+  _gates.erase(std::remove_if(_gates.begin(), _gates.end(),
+                              [owner](const auto& e) { return e.first == owner; }),
+               _gates.end());
 }
 
 // ENC-1870. See the header: a declaration lives as long as its declarer.
