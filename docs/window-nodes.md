@@ -328,7 +328,9 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   of the bar's own last event, ENC-1823's second known limit is retired: a
   straggler's field (one the newer ticks lack) no longer leaks into the open
   bar, and a re-fired closed bar no longer reads a field newer than itself —
-  for raw fields, builtins, computer writes and as-of providers alike.
+  for raw fields, builtins, computer writes and as-of providers alike. Still
+  not covered: a provider without an as-of resolve, and a provider whose state
+  changes at a past time with no clock value or store write to re-fire a bar.
   `tests/dispatch/LiveEqualsFillGateTest.cpp` pins it: the same ticks through
   one real Dispatcher, live with stragglers inside the lateness (one feed and
   two feed connections, one lagging) and in event-time order, under
