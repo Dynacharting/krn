@@ -65,7 +65,8 @@ public:
   // UNTIMED write (`set` / `setBatch`, or a timed one with event time 0)
   // collapses a declared key to that one value, in force at every time: that
   // is exactly today's behaviour for writers that do not yet carry event time
-  // (builtin atomics, `IEventComputer` writes — ENC-1842, ENC-1843).
+  // (`IEventComputer` writes — ENC-1843). Builtin atomics are timed since
+  // ENC-1842 (`setDerivedAt`, below), except those of an untimed tick.
   //
   // Known limits: (1) the retention is measured from the KEY's newest version.
   // A clock driven by a stream that lags the key's own writer by more than the
@@ -110,6 +111,31 @@ public:
   /// whose last event falls in [sinceNs, end).
   std::int64_t asOfChangedUntil(const std::string& streamKey, const std::string& field,
                                 std::int64_t sinceNs) const;
+
+  // ── ENC-1842: DERIVED KEYS (builtin atomics) ──────────────────────────────
+  //
+  // A builtin's value as of time T is a function of the field's history at or
+  // before T, so a straggler at `t` changes its value as of EVERY later time,
+  // not just up to the next version as a raw field's does. The Dispatcher
+  // recomputes those versions and writes them here in one call.
+
+  /// Write a derived key's versions: `versions` (ascending, non-empty, every
+  /// time non-zero) each REPLACE whatever version the key held at exactly that
+  /// time; the last is the value `get` returns. An undeclared key keeps one
+  /// slot (the last). Marks the key derived for `asOfChangedUntil`. Same cap
+  /// semantics as `set`.
+  void setDerivedAt(const std::string& streamKey, const std::string& field,
+                    const std::vector<std::pair<std::int64_t, ArgType>>& versions);
+
+  /// Every key of `streamKey` that holds a declared lookback, with it. Small;
+  /// the Dispatcher reads it only when `lookbackGeneration` moved.
+  std::vector<std::pair<std::string, std::int64_t>> declaredLookbacks(
+      const std::string& streamKey) const;
+
+  /// Bumped whenever a declared lookback is added or widened.
+  std::uint64_t lookbackGeneration() const noexcept {
+    return _lookbackGen.load(std::memory_order_acquire);
+  }
 
   /// Diagnostics for tests: the declared lookback (-1 when none) and how many
   /// versions a key holds (1 for an undeclared key that has a value).
@@ -214,6 +240,9 @@ private:
     // The event time of `value` (0: untimed), kept for every key so that a
     // later declaration turns the value it finds into a timed base version.
     std::int64_t valueEventNs{0};
+    // ENC-1842: written by `setDerivedAt` — a version at `t` changed every
+    // later one too, so `asOfChangedUntil` answers "forever" for it.
+    bool         derived{false};
     std::deque<std::pair<std::int64_t, ArgType>> versions;
   };
   using FieldMap = std::unordered_map<std::string, Slot>;
@@ -222,6 +251,7 @@ private:
   Slot* slotForWrite(const std::string& streamKey, const std::string& field);
   Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
   static void write(Slot& s, ArgType value, std::int64_t eventTimeNs);
+  static void prune(Slot& s);
 
   mutable std::shared_mutex _mutex;
   // ENC-1340: writer-starvation guard. `std::shared_mutex` on libstdc++ is a
@@ -240,6 +270,7 @@ private:
   // ENC-1841: declared lookbacks, including for keys not written yet. Under
   // `_mutex`.
   std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> _lookbacks;
+  std::atomic<std::uint64_t> _lookbackGen{0};   // ENC-1842
 
   // ENC-1627. Guarded by `_readsMutex` until `_readsSealed`; immutable after.
   mutable std::mutex _readsMutex;

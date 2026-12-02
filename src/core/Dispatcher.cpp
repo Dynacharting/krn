@@ -377,8 +377,14 @@ void Dispatcher::ingest(const std::string& symbol,
     // The caps reject the FIELD, and with it every Listener on it, exactly as
     // before: the per-pair version decided the same way for each pair, since
     // a rejected field is never inserted.
-    std::vector<double> histVec;
+    // ENC-1842: the history is in event-time order and the builtins are
+    // written as of event time (see `FieldHistory` in the header).
+    HistoryView view;
+    view.timed = eventTimeNs != 0;
     {
+      // Read before the lock: a declaration is rare, and a stale generation
+      // only makes the next tick re-read the lookback.
+      const std::uint64_t gen = _store ? _store->lookbackGeneration() : 0;
       std::unique_lock<std::shared_mutex> lock(_histMutex);
       if (_histories.find(symbol) == _histories.end() &&
           _histories.size() >= _maxSymbols) {
@@ -389,13 +395,78 @@ void Dispatcher::ingest(const std::string& symbol,
           symFields.size() >= _maxFieldsPerSymbol) {
         continue;
       }
-      auto& hist = symFields[field];
-      hist.push_back(raw);
-      if (hist.size() > _maxHistory) hist.pop_front();
-      histVec.assign(hist.begin(), hist.end());
+      auto& fh = symFields[field];
+      if (fh.lookbackGen != gen) {
+        fh.lookbackNs  = builtinLookbackNs(symbol, field);
+        fh.lookbackGen = gen;
+      }
+      auto& e = fh.entries;
+      const std::int64_t t =
+          view.timed ? eventTimeNs : (e.empty() ? 0 : e.back().first);
+      // After every entry at or before `t`: in order this is an append.
+      auto pos = view.timed
+          ? std::upper_bound(e.begin(), e.end(), t,
+                             [](std::int64_t x, const auto& v) { return x < v.first; })
+          : e.end();
+      const bool late = pos != e.end();
+      // Two statements: `insert(...) - e.begin()` may read `begin()` before a
+      // front insert moves it.
+      const auto inserted = e.insert(pos, {t, raw});
+      std::size_t idx = static_cast<std::size_t>(inserted - e.begin());
+
+      // Trim: the last `_maxHistory` entries, and with a lookback the
+      // `_maxHistory` entries before the first one inside it.
+      std::int64_t cutoff = 0;
+      const bool keepSpan = fh.lookbackNs >= 0 &&
+          !__builtin_sub_overflow(e.back().first, fh.lookbackNs, &cutoff);
+      const bool keepAll  = fh.lookbackNs >= 0 && !keepSpan;   // overflow: keep
+      while (e.size() > _maxHistory && !keepAll) {
+        if (keepSpan) {
+          const auto firstIn = std::lower_bound(
+              e.begin(), e.end(), cutoff,
+              [](const auto& v, std::int64_t x) { return v.first < x; });
+          if (static_cast<std::size_t>(firstIn - e.begin()) <= _maxHistory) break;
+        }
+        e.pop_front();
+        // The new entry itself was the oldest: it is gone, nothing changed.
+        if (idx == 0) { idx = static_cast<std::size_t>(-1); }
+        else if (idx != static_cast<std::size_t>(-1)) { --idx; }
+      }
+
+      // What the builtins need: the window for the current value, and for a
+      // straggler that stayed in the history every entry from `_maxHistory`
+      // before it (the versions after it are recomputed over their own
+      // windows). The base the store keeps below its lookback is found by
+      // the recompute, which never reaches before `idx`.
+      const std::size_t n = e.size();
+      const std::size_t w = std::min(n, _maxHistory);
+      view.window.reserve(w);
+      for (std::size_t i = n - w; i < n; ++i) view.window.push_back(e[i].second);
+      if (late && view.timed && idx != static_cast<std::size_t>(-1)) {
+        // A version older than the store keeps (below the base in force at
+        // the cutoff) is never read: start no earlier than that base's time.
+        std::size_t start = idx;
+        if (keepSpan) {
+          auto firstIn = std::lower_bound(
+              e.begin(), e.end(), cutoff,
+              [](const auto& v, std::int64_t x) { return v.first < x; });
+          if (firstIn != e.begin()) {
+            const std::int64_t baseT = std::prev(firstIn)->first;
+            const auto baseFirst = std::lower_bound(
+                e.begin(), e.end(), baseT,
+                [](const auto& v, std::int64_t x) { return v.first < x; });
+            start = std::max(start, static_cast<std::size_t>(baseFirst - e.begin()));
+          }
+        }
+        const std::size_t from = start >= _maxHistory ? start - _maxHistory : 0;
+        view.entries.assign(e.begin() + static_cast<std::ptrdiff_t>(from), e.end());
+        view.fromIdx = start - from;
+      } else {
+        view.entries.push_back(e.back());
+      }
     }
 
-    computeAndStoreAtomics(symbol, field, histVec, elide, readKeys, eventTimeNs);
+    storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs);
 
     const StreamValue out{ symbol, raw, 0, eventTimeNs };
     for (auto& node : nodes) {
@@ -471,6 +542,8 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   }
 }
 
+// The pre-ENC-1842 entry point: `history` is one tick's window, in order, and
+// the tick (at `eventTimeNs`, 0 untimed) is its newest entry.
 void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
                                               const std::string& field,
                                               const std::vector<double>& history,
@@ -478,6 +551,104 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
                                               const std::unordered_set<std::string>* readKeys,
                                               std::int64_t eventTimeNs)
 {
+  HistoryView view;
+  view.timed  = eventTimeNs != 0;
+  view.window = history;
+  if (!history.empty()) view.entries.emplace_back(eventTimeNs, history.back());
+  storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs);
+}
+
+// ENC-1842. The widest lookback a clock reader declared on a store key this
+// field's builtins write: `<fn>` (flat) or `<field>.<fn>` (namespaced).
+std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
+                                           const std::string& field) const {
+  if (!_store) return -1;
+  const bool nsByField = _cfg.atomicKeyNamespaceByField;
+  const std::string prefix = field + ".";
+  auto& fmap = FunctionMap::instance();
+  std::int64_t widest = -1;
+  for (const auto& [key, lb] : _store->declaredLookbacks(symbol)) {
+    std::string fn;
+    if (nsByField) {
+      if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0)
+        continue;
+      fn = key.substr(prefix.size());
+    } else {
+      fn = key;
+    }
+    bool isBuiltin = false;
+    try {
+      isBuiltin = static_cast<bool>(fmap.getFunction(fn));
+    } catch (const std::exception&) {   // not a builtin: a raw or computer key
+    }
+    if (isBuiltin) widest = std::max(widest, lb);
+  }
+  return widest;
+}
+
+// ENC-1842. `current` is `fn` over `view.window`, the value as of the newest
+// entry. In order, or for an undeclared key, that is the one version written.
+// For a straggler on a declared key: every distinct time from the change on
+// that the store would keep, each over its own window.
+void Dispatcher::writeBuiltinVersions(const std::string& symbol,
+                                      const std::string& storedKey,
+                                      const Func& fn,
+                                      const HistoryView& view,
+                                      double current) {
+  const auto& e = view.entries;
+  const std::int64_t newest = e.back().first;
+  constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+  const std::int64_t lb =
+      view.fromIdx == kNone ? -1 : _store->lookbackNs(symbol, storedKey);
+  if (lb < 0) {
+    _store->setDerivedAt(symbol, storedKey, {{newest, ArgType{current}}});
+    return;
+  }
+  // Start at the change, or at the base the store keeps below its cutoff if
+  // that is later (anything older is pruned on write).
+  std::size_t start = view.fromIdx;
+  std::int64_t cutoff = 0;
+  if (!__builtin_sub_overflow(newest, lb, &cutoff)) {
+    auto firstIn = std::lower_bound(
+        e.begin(), e.end(), cutoff,
+        [](const auto& v, std::int64_t x) { return v.first < x; });
+    if (firstIn != e.begin()) {
+      const std::int64_t baseT = std::prev(firstIn)->first;
+      const auto baseFirst = std::lower_bound(
+          e.begin(), e.end(), baseT,
+          [](const auto& v, std::int64_t x) { return v.first < x; });
+      start = std::max(start, static_cast<std::size_t>(baseFirst - e.begin()));
+    }
+  }
+  std::vector<std::pair<std::int64_t, ArgType>> versions;
+  std::vector<double> window;
+  for (std::size_t g = start; g < e.size(); ++g) {
+    // `g` ends its time's group when the next entry is later (or none).
+    if (g + 1 < e.size() && e[g + 1].first == e[g].first) continue;
+    if (g + 1 == e.size()) {
+      versions.emplace_back(e[g].first, ArgType{current});
+      break;
+    }
+    const std::size_t lo = g + 1 > _maxHistory ? g + 1 - _maxHistory : 0;
+    window.clear();
+    for (std::size_t i = lo; i <= g; ++i) window.push_back(e[i].second);
+    try {
+      versions.emplace_back(e[g].first, ArgType{fn(window)});
+    } catch (const std::exception&) {
+      // As for the current value: a builtin that cannot answer writes nothing.
+    }
+  }
+  _store->setDerivedAt(symbol, storedKey, versions);
+}
+
+void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
+                                         const std::string& field,
+                                         const HistoryView& view,
+                                         bool elide,
+                                         const std::unordered_set<std::string>* readKeys,
+                                         std::int64_t eventTimeNs)
+{
+  const std::vector<double>& history = view.window;
   // ENC-1008. `field` is folded into the stored key only when
   // `atomicKeyNamespaceByField` is on; see the ATOMIC-KEY CONTRACT on the
   // declaration in Dispatcher.hpp for what the two states mean and what
@@ -544,7 +715,20 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
       // by every field of the symbol, so a second field driving the same
       // builtin destroys the first field's value. `<field>.<fn>` gives each
       // source field its own slot.
-      _store->set(symbol, storedKey, result);
+      //
+      // ENC-1842 (chart-fill M6): written AS OF EVENT TIME. The current value
+      // is the version at the history's newest time (an in-order tick's own).
+      // A straggler changed the value as of its own time and every later one,
+      // so for a key a clock reader declared a lookback on, each of those
+      // versions the store keeps is recomputed over its own window — the
+      // last `taHistoryMax` entries at or before it, exactly what the fill,
+      // replaying in event-time order, computed there. An untimed tick writes
+      // untimed, as before.
+      if (!view.timed || view.entries.empty()) {
+        _store->set(symbol, storedKey, result);
+      } else {
+        writeBuiltinVersions(symbol, storedKey, fn, view, result);
+      }
     }
 
     // Same routing rule as the raw-field path — see Dispatcher::deliver.

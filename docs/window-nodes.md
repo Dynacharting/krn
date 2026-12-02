@@ -250,9 +250,22 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   lies between it and the key's next version, so for a pull child **each of
   those kept bars re-fires**, oldest first (its own bucket also when it is that
   bucket's newest event), and the open bucket's pending sample is re-taken. A
-  push child keeps ENC-1823's rule. Limits of this first slice: builtin
-  atomics, `IEventComputer` writes and providers are still read latest-arrival
-  (ENC-1842, ENC-1843, ENC-1844); a straggler that carries the sampled field
+  push child keeps ENC-1823's rule. **Builtin atomics** (`mean`, `sum`, …,
+  ENC-1842) are read as of event time too: the Dispatcher keeps each field's
+  history in event-time order (a straggler is inserted at its own time) and
+  writes each builtin as a version at the history's newest time. A straggler
+  changes a builtin as of its own time and every later one, so for a declared
+  key the Dispatcher recomputes every version the store keeps from the
+  straggler on, each over the last `taHistoryMax` entries at or before it, and
+  every kept later bar re-fires. For that the history keeps, beside the last
+  `taHistoryMax` entries, every entry inside the widest lookback declared on
+  one of the field's builtin keys plus `taHistoryMax` before them. The pushed
+  value of a builtin Listener is still the current value (over the newest
+  `taHistoryMax` entries) stamped with the tick's own time. Under the flat key
+  namespace, a builtin driven by two fields recomputes over one field's history
+  and replaces the other field's version at a shared time; the namespaced keys
+  (`atomicKeyNamespaceByField`) are exact. Still latest-arrival:
+  `IEventComputer` writes and providers (ENC-1843, ENC-1844); a straggler that carries the sampled field
   but not the clock's field reaches no clock, so it re-fires nothing; a
   lookback is never withdrawn and its versions are bounded only by tick rate
   × lateness (ENC-1869, ENC-1870); pre-epoch event times are not covered.

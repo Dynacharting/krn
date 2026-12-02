@@ -362,10 +362,57 @@ private:
                               std::int64_t eventTimeNs = 0);
 
 private:
+  // ENC-1842 (chart-fill SPEC M6, slice 2): one field's history, in EVENT-TIME
+  // order — a straggler is inserted at its own time, after any entry at the
+  // same time (the later arrival wins, as in the fill). An untimed tick takes
+  // the newest entry's time, so it appends exactly as before.
+  //
+  // It keeps the last `taHistoryMax` entries, and, when a clock reader
+  // declared a lookback on one of the builtin keys this field writes
+  // (`lookbackNs >= 0`), also every entry the versions inside that lookback
+  // need: those at or after `newest - lookbackNs` plus `taHistoryMax` before
+  // them. Bounded the way ENC-1841's raw versions are: only for declared keys,
+  // by tick rate x lookback.
+  struct FieldHistory {
+    std::deque<std::pair<std::int64_t, double>> entries;
+    std::uint64_t lookbackGen{~std::uint64_t{0}};   // store generation seen
+    std::int64_t  lookbackNs{-1};                  // widest of its keys'
+  };
+
+  // A tick's view of one field's history, for the builtins. `entries` is a
+  // suffix of the history; `window` the last `taHistoryMax` values (what a
+  // builtin's current value is computed over). `fromIdx`: the first entry
+  // (index into `entries`) whose time a straggler changed, or npos for an
+  // in-order tick; `timed`: false for an untimed tick.
+  struct HistoryView {
+    std::vector<std::pair<std::int64_t, double>> entries;
+    std::vector<double> window;
+    std::size_t fromIdx{static_cast<std::size_t>(-1)};
+    bool timed{false};
+  };
+
+  void storeAndDeliverBuiltins(const std::string& symbol,
+                               const std::string& field,
+                               const HistoryView& view,
+                               bool elide,
+                               const std::unordered_set<std::string>* readKeys,
+                               std::int64_t eventTimeNs);
+
+  // One builtin's timed store write for a tick (see the call site).
+  void writeBuiltinVersions(const std::string& symbol,
+                            const std::string& storedKey,
+                            const Func& fn,
+                            const HistoryView& view,
+                            double current);
+
+  // The widest lookback declared on a builtin key `field` writes.
+  std::int64_t builtinLookbackNs(const std::string& symbol,
+                                 const std::string& field) const;
+
   // Per-field history buffers per (symbol, field)
   std::unordered_map<
       std::string,
-      std::unordered_map<std::string, std::deque<double>>
+      std::unordered_map<std::string, FieldHistory>
   > _histories;
 
   // Listener lists per (symbol, field), COPY-ON-WRITE (ENC-1634).
