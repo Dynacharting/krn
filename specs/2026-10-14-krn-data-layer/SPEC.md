@@ -2,6 +2,10 @@
 
 **Design reference:** [`docs/data-layer.md`](../../docs/data-layer.md) (revision 3).
 **Origin ticket:** ENC-1478. **Date:** 2026-10-14.
+**Chart fill:** designed in the workspace record `specs/2026-12-01-chart-fill/SPEC.md`, at the
+workspace root rather than in this repo (locked, rev 3.1; this SPEC is its "DL-SPEC"). It amends D9 (§2), settles Q1 and Q5, retires Q10 and Q15
+(§5) and carries the B2 vs B1 verdict that D13 was waiting for. Its decisions are cited here as
+"chart fill D-*x*". Pointer installed by ENC-1765.
 
 ---
 
@@ -105,6 +109,15 @@ so no tolerance recovers it. `StreamValue` gains `eventTimeNs`; the window nodes
 event-time drivers; the wall-clock thread survives in live mode only. `Interval` is defined
 **live-only** and excluded from replay and research. §C1, §14.2.
 
+*D9 amendment, 2026-12-01 — chart fill D-f: no wall clock, ever.* The event-time half stands
+and has shipped (`StreamValue::eventTimeNs`, ENC-1760; the window nodes on event time, ENC-1761).
+The live-mode wall-clock thread and "`Interval` is live-only" are **withdrawn**. No node reads the
+wall clock, in live or in fill; time advances only on data, and a quiet bucket closes on a joined
+heartbeat or time-message source chosen when the krn manifest is written, never on a timer.
+`Interval` fires every N seconds of **event** time, so it is deterministic and fillable, and is no
+longer excluded from replay or research. Nick: "we shouldn't ever use a wall clock... we are
+entirely data-driven." See Q1 in §5.
+
 **D10 — Warm-up depth is derived from the graph, and emission is one rule.**
 The planner computes `effective = requested − warmup` by walking the graph for the deepest
 history requirement, then **emit iff `ts_event >= requested.fromNs`**. A human setting
@@ -138,6 +151,12 @@ a graph reading both double-counts volume. `ObTradeEvent::bookNeutral` is the ex
 live-path precedent. The planner already derives which `kinds` a graph touches and must
 **refuse** a graph reading `trades` and `book_events` for the same symbol and window.
 Reconciliation is a semantic choice masquerading as a convenience. §C13, Q15.
+
+*D12 status, 2026-12-01 — the refusal stands; Q15 is retired by chart fill D-i.* No tree ever
+reads both tables for one symbol and window. What D-i adds is the route for a tree that needs
+both: it reads **MBO only** and derives its trades from the MBO executions (book-neutral, in
+krn-common's record-to-`FeedEvent` adapter); a trades-only tree may read `trades`. The
+MBO-derived trades parity check is deliberately light (Nick: "this is just experimental").
 
 **D13 — Measurement precedes construction.** `B1` (rows/sec ClickHouse → krn, transport
 only) and `B2` (rows/sec through the DAG) run before the shim, event time or any §6 change
