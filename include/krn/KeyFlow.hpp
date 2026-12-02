@@ -37,12 +37,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <rapidjson/document.h>
 
 #include "krn/OutputKey.hpp"
+#include "krn/nodes/HistoryBound.hpp"
 
 namespace krn {
 
@@ -78,6 +80,37 @@ struct KeyFlowState {
   // no keys, yet the keyed values still pass through with their bucket. The
   // member-wise and rollup checks read this, so they cannot be hidden that way.
   std::vector<OutputKey> mayKeys;
+  // ENC-1851 — how far back a value here may RE-SEND a bucket key: for each
+  // event-time grid a value may be keyed on, the largest lateness span
+  // (`latenessMs`, chart-fill D-g / ENC-1823) any window on that grid declares.
+  // Set by a bucketing node (its own grid and lateness), unioned at every
+  // merge, passed on by everything else — exactly where `mayKeys` goes. A node
+  // that keeps per-bucket history (`Pack`, `Aggregate`, `Worker`) is bounded
+  // by it (`KeyFlowContext::boundHistory`).
+  struct Reach {
+    std::int64_t gridNs;
+    std::int64_t latenessNs;
+    bool operator==(const Reach&) const = default;
+  };
+  std::vector<Reach> reach;
+  // ENC-1851 — an event-time key here has no int64 grid, so its re-send reach
+  // in buckets cannot be computed. Every engine window has a grid; only a
+  // plugin's declaration can set this.
+  bool reachUnknown { false };
+  // ENC-1851 — the bucketing nodes (by path) whose buckets reach here, and
+  // whether values here may come from inputs that advance SEPARATELY in event
+  // time: two different bucketing nodes merged (a join's inputs, or branches
+  // with windows of their own). Below such a merge a re-send is bounded by the
+  // lateness PLUS the gap between the inputs, which nothing declares; a
+  // bucketing node bounds it again (it drops what is past its own lateness).
+  std::vector<std::string> reachFrom;
+  bool skewed { false };
+  // ENC-1851 — values here come from a GroupSplit whose child buckets: ONE
+  // window per symbol, each with its own event-time clock. Harmless while
+  // state stays per symbol (every history-keeping node keys on the symbol by
+  // default); a `by:"none"` join merges the symbols into one state, so there
+  // the clocks are skewed by a gap nothing declares (ENC-1851 review F1).
+  bool perSymbolClocks { false };
 };
 
 class KeyFlowContext {
@@ -125,7 +158,43 @@ public:
   static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
                                      const std::string& type, const std::string& path);
 
+  // ENC-1853. Throws if a window upstream of the window `spec` (period
+  // `periodNs`, of `type` at `path`) can re-send a bucket further back than
+  // `spec`'s own lateness accepts: some grid in `in.reach` declares a lateness
+  // longer than `spec`'s (its `latenessMs`, default one period), or the reach
+  // is unknown. An upstream window accepts a straggler at event time
+  // t >= latest_up - lateness_up and re-sends its bucket at an event time
+  // >= t; the downstream window has seen no event time past latest_up, so it
+  // accepts that re-send whenever lateness_down >= lateness_up. Shorter, live
+  // drops the re-send (window.late_dropped) a fill — which has no stragglers —
+  // keeps. Refused rather than approximated. The argument needs every value
+  // reaching the window to come through that one clock, so it also refuses
+  // re-sends arriving beside a GroupSplit's per-symbol windows or a raw source
+  // (`perSymbolClocks`, or reach with no reliable key). A rollup below a join
+  // of windows (`skewed`) is a known limit, not refused (see KeyFlow.cpp).
+  static void refuseShortLateness(const KeyFlowState& in, const rapidjson::Value& spec,
+                                  std::int64_t periodNs, const std::string& type,
+                                  const std::string& path);
+
+  // ENC-1851 (krn/nodes/HistoryBound.hpp). The history a node keeping
+  // per-bucket values needs for every re-send `in` may carry: per grid, the
+  // slots a window's lateness reaches — ceil(lateness / period) + 1 — summed
+  // over the grids. Throws when that exceeds `kMaxHistoryKeys`: refused, never
+  // approximated. `inputs`: a join's inputs in declared order (their reach,
+  // for its per-input frontiers); empty for a Worker. A Worker's bound is the
+  // cap when its input is skewed, or only sometimes keyed (its unkeyed entries
+  // sit between the keyed ones), or of unknown reach — as before ENC-1851.
+  // Recorded against `spec`'s address for the builder (`historyBounds()`); a
+  // node flowed twice (a Let binding read by two Refs) keeps the wider bound.
+  void boundHistory(const rapidjson::Value& spec, const KeyFlowState& in,
+                    const std::vector<KeyFlowState>& inputs,
+                    const std::string& type, const std::string& path);
+
+  using HistoryBounds = std::unordered_map<const rapidjson::Value*, HistoryBound>;
+  const HistoryBounds& historyBounds() const noexcept { return bounds_; }
+
 private:
+  HistoryBounds bounds_;
   struct Scope {
     const rapidjson::Value* bindings;
     KeyFlowState            in;

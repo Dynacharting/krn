@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/JoinBy.hpp"
@@ -109,7 +110,13 @@ public:
   Aggregate(std::size_t arity,
             std::shared_ptr<INode> parent,
             JoinBy by = JoinBy::StreamKey,
-            std::string outStreamKey = {});
+            std::string outStreamKey = {},
+            std::vector<std::int64_t> inputReachMs = {});
+
+  // ENC-1851: each input's reach (krn/nodes/HistoryBound.hpp).
+  const std::vector<std::int64_t>& inputReachMs() const noexcept { return reachMs_; }
+  // The bucket keys `joinKey` holds now.
+  std::size_t keptKeys(const std::string& joinKey) const;
 
   // NOT a join member. A fan-in's data comes from its own declared `inputs`,
   // through the ports; a value arriving on the plain edge is an upstream
@@ -170,15 +177,19 @@ private:
     // the newest key evicted (a value at or before it is too late).
     std::map<std::int64_t, Tuple> byKey;
     std::optional<std::int64_t>   horizon;
+    // ENC-1851: per input, the newest bucket key it has delivered.
+    std::vector<std::optional<std::int64_t>> frontier;
     // Per input: its latest value carried no bucket key. While any does,
     // the join is the barrier above.
     std::vector<bool>             unkeyedPort;
   };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
-  // ENC-1847: bucket keys kept per join key — the reach of a re-send (the same
-  // reach as `Worker`'s MAX_ACC).
-  static constexpr std::size_t MAX_KEYS = 1000;
+  // ENC-1851: per input, its reach in ms (or kNeverKeyed / kReachUnknown).
+  // Empty: unknown for every input (only the safety cap evicts).
+  const std::vector<std::int64_t> reachMs_;
+  bool everyInputIsPast(const std::vector<std::optional<std::int64_t>>& frontier,
+                        std::int64_t k) const;
   std::atomic<bool> warnedLate_{false};
 
   const std::size_t arity_;

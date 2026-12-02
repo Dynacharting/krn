@@ -11,11 +11,15 @@ Pack::Pack(std::vector<std::string> names,
            std::shared_ptr<INode> downstream,
            JoinBy by,
            std::string outStreamKey,
-           EmitPolicy emit)
-  : names_(std::move(names)), by_(by), outKey_(std::move(outStreamKey)),
-    emit_(emit), downstream_(std::move(downstream)) {
+           EmitPolicy emit,
+           std::vector<std::int64_t> inputReachMs)
+  : reachMs_(std::move(inputReachMs)), names_(std::move(names)), by_(by),
+    outKey_(std::move(outStreamKey)), emit_(emit),
+    downstream_(std::move(downstream)) {
   if (names_.empty())
     throw std::invalid_argument("Pack: at least one field required");
+  if (!reachMs_.empty() && reachMs_.size() != names_.size())
+    throw std::invalid_argument("Pack: one reach per field required");
 
   // ENC-1292 / SPEC section 5 Q6 — same invariant as Aggregate's: a join that
   // ignores the symbol has no identity of its own and must be given one.
@@ -25,6 +29,12 @@ Pack::Pack(std::vector<std::string> names,
       "ignores the symbol has no identity of its own and must be given the "
       "request's top-level 'streamKey' (SPEC "
       "specs/2026-09-20-krn-join-correctness section 5 Q6)");
+}
+
+std::size_t Pack::keptKeys(const std::string& joinKey) const {
+  std::lock_guard<std::mutex> lk(mx_);
+  auto it = state_.find(joinKey);
+  return it == state_.end() ? 0 : it->second.keys.size();
 }
 
 void Pack::addPort(std::shared_ptr<INode> port) {
@@ -63,6 +73,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
       it->second.unkeyed.resize(n);
       it->second.byKey.resize(n);
       it->second.floor.resize(n);
+      it->second.frontier.resize(n);
     }
 
     auto& st = it->second;
@@ -73,7 +84,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     // would be evicted the moment it was inserted.
     late = bucket != 0 &&
            ((st.horizon && bucket <= *st.horizon) ||
-            (st.keys.size() >= MAX_KEYS && bucket < *st.keys.begin()));
+            (st.keys.size() >= kMaxHistoryKeys && bucket < *st.keys.begin()));
     if (!late) {
       const bool seen = st.stamp[idx] != 0 || st.unkeyed[idx] ||
                         !st.byKey[idx].empty() || st.floor[idx];
@@ -86,6 +97,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
       } else {
         st.byKey[idx][bucket] = ArgValue{sv.value};
         st.keys.insert(bucket);
+        if (!st.frontier[idx] || bucket > *st.frontier[idx]) st.frontier[idx] = bucket;
         auto& et = st.keyEventNs[bucket];
         et = std::max(et, sv.eventTimeNs);
       }
@@ -164,9 +176,11 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
         if (!outs.empty()) ds = downstream_;
       }
 
-      // Bound the kept keys (ENC-1847). The oldest key goes; each field
-      // keeps its value there as the as-of value of later keys it lacks.
-      while (st.keys.size() > MAX_KEYS) {
+      // Bound the kept keys (ENC-1847, ENC-1851). The oldest key goes once no
+      // field can still send it, or past the safety cap; each field keeps its
+      // value there as the as-of value of later keys it lacks.
+      while (!st.keys.empty() &&
+             (st.keys.size() > kMaxHistoryKeys || everyFieldIsPast(st, *st.keys.begin()))) {
         const std::int64_t oldest = *st.keys.begin();
         for (std::size_t i = 0; i < n; ++i) {
           auto f = st.byKey[i].find(oldest);
@@ -186,7 +200,8 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     if (!warnedLate_.exchange(true, std::memory_order_relaxed))
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "Pack: dropping a value for a bucket key older than every key it keeps "
-        "(more than MAX_KEYS keys back); counted in pack.late_dropped",
+        "(past every field's declared lateness, or past the safety cap of "
+        "kMaxHistoryKeys behind a slow or silent field); counted in pack.late_dropped",
         {{"symbol", sv.symbol}});
     return;
   }
@@ -195,6 +210,22 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   // dated by the arriving field's event time.
   if (ds)
     for (const auto& o : outs) ds->onValue(o);
+}
+
+bool Pack::everyFieldIsPast(const SymState& st, std::int64_t k) const {
+  bool anyKeyed = false;
+  for (std::size_t i = 0; i < reachMs_.size(); ++i) {
+    const std::int64_t r = reachMs_[i];
+    if (r == kNeverKeyed) continue;            // never sends a key
+    if (r == kReachUnknown) return false;
+    anyKeyed = true;
+    // A field that has delivered nothing yet may still send `k` first time;
+    // one whose newest key is within its reach of `k` may still (re-)send it.
+    if (!st.frontier[i] || k > *st.frontier[i] - r) return false;
+  }
+  // No field declared keyed (or no reach given at all): a keyed value here was
+  // not foreseen, so only the safety cap evicts.
+  return anyKeyed;
 }
 
 const ArgValue* Pack::asOf(const SymState& st, std::size_t f,

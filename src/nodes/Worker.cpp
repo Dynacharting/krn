@@ -8,8 +8,15 @@
 
 namespace krn {
 
-Worker::Worker(Fn fn, std::shared_ptr<INode> downstream)
-  : fn_(std::move(fn)), downstream_(std::move(downstream)) {}
+Worker::Worker(Fn fn, std::shared_ptr<INode> downstream, std::size_t resendKeys)
+  : fn_(std::move(fn)), downstream_(std::move(downstream)),
+    hold_(MAX_ACC + resendKeys) {}
+
+std::size_t Worker::held(const std::string& symbol) const {
+  std::lock_guard<std::mutex> lk(mx_);
+  auto it = acc_.find(symbol);
+  return it == acc_.end() ? 0 : it->second.vals.size();
+}
 
 void Worker::onValue(const StreamValue& sv) {
   // Early-out on stopping_ is an optimization; correctness is guaranteed by
@@ -104,8 +111,8 @@ void Worker::onValue(const StreamValue& sv) {
     } else {
       // Hold MAX_ACC entries of history behind every re-sendable one. Trim
       // only after the outputs are computed, so a throw above undoes cleanly.
-      if (a.vals.size() > HOLD) {
-        const auto drop = static_cast<std::ptrdiff_t>(a.vals.size() - HOLD);
+      if (a.vals.size() > hold_) {
+        const auto drop = static_cast<std::ptrdiff_t>(a.vals.size() - hold_);
         a.vals.erase(a.vals.begin(), a.vals.begin() + drop);
         a.keys.erase(a.keys.begin(), a.keys.begin() + drop);
         a.ets.erase(a.ets.begin(), a.ets.begin() + drop);
@@ -121,7 +128,7 @@ void Worker::onValue(const StreamValue& sv) {
     if (!warnedLate_.exchange(true, std::memory_order_relaxed))
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "Worker: dropping a re-sent bucket older than its held history "
-        "(more than MAX_ACC entries back); counted in worker.late_dropped",
+        "(past the declared lateness); counted in worker.late_dropped",
         {{"symbol", sv.symbol}});
     return;
   }
