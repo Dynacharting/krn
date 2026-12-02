@@ -1246,6 +1246,31 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
 // -------- Public API: buildNode / buildSimple / buildForRequest --------
 //
 
+std::size_t historyKeysFor(const Deps& deps, const rapidjson::Value& spec) {
+  if (deps.historyBounds) {
+    auto it = deps.historyBounds->find(&spec);
+    if (it != deps.historyBounds->end()) return it->second;
+  }
+  return krn::kMaxHistoryKeys;
+}
+
+// ENC-1851: `copy` is a deep copy of `orig` (rapidjson keeps member order), so
+// the two are walked in step and each bound in `from` on a node of `orig` is
+// recorded in `to` for the matching node of `copy`.
+void readdressHistoryBounds(const HistoryBounds& from, const rapidjson::Value& orig,
+                            const rapidjson::Value& copy, HistoryBounds& to) {
+  auto it = from.find(&orig);
+  if (it != from.end()) to[&copy] = it->second;
+  if (orig.IsObject() && copy.IsObject() && orig.MemberCount() == copy.MemberCount()) {
+    auto c = copy.MemberBegin();
+    for (auto o = orig.MemberBegin(); o != orig.MemberEnd(); ++o, ++c)
+      readdressHistoryBounds(from, o->value, c->value, to);
+  } else if (orig.IsArray() && copy.IsArray() && orig.Size() == copy.Size()) {
+    for (rapidjson::SizeType i = 0; i < orig.Size(); ++i)
+      readdressHistoryBounds(from, orig[i], copy[i], to);
+  }
+}
+
 std::shared_ptr<krn::INode> buildTree(const rapidjson::Value& rootSpec,
                                       const Deps&             deps) {
   return buildOne(rootSpec, /*defaultStreamKey=*/"", deps, /*downstream=*/nullptr);
@@ -1979,10 +2004,11 @@ void registerBuiltinNodeTypes() {
 
   NodeTypeRegistry::registerNodeType("Worker",
     [](const rapidjson::Value& v, const std::string&,
-       const tree::Deps&, std::shared_ptr<INode> downstream)
+       const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
       auto fn = fnFromName(v);
-      return std::make_shared<Worker>(std::move(fn), downstream);
+      return std::make_shared<Worker>(std::move(fn), downstream,
+                                      tree::historyKeysFor(deps, v));   // ENC-1851
     });
 
   NodeTypeRegistry::registerNodeType("Aggregate",
@@ -2055,7 +2081,8 @@ void registerBuiltinNodeTypes() {
       // and is ignored under the default — SPEC section 5 Q6 and
       // include/krn/nodes/JoinBy.hpp.
       auto agg = std::make_shared<Aggregate>(arity, downstream, by,
-                                             defaultStreamKey);
+                                             defaultStreamKey,
+                                             tree::historyKeysFor(deps, v));   // ENC-1851
 
       // ENC-1291: a throw on input N must not strand inputs 0..N-1. See
       // SubBuildUnwind above.
@@ -2130,6 +2157,15 @@ void registerBuiltinNodeTypes() {
       // No binding scope outlives this builder (see the refusal above).
       tree::Deps lazyDeps = deps;
       lazyDeps.bindingScope = nullptr;
+      // ENC-1851: the history bounds are keyed by JSON address, so carry the
+      // child's over to the copy it will be built from — and ONLY the child's:
+      // the request's own JSON may be freed before a lazy build, and a later
+      // allocation at one of its addresses must not find a stale bound.
+      if (deps.historyBounds) {
+        auto moved = std::make_shared<tree::HistoryBounds>();
+        tree::readdressHistoryBounds(*deps.historyBounds, v["child"], *childDoc, *moved);
+        lazyDeps.historyBounds = std::move(moved);
+      }
 
       GroupSplit::Factory f =
         [childDoc, defaultStreamKey, lazyDeps, downstream](const std::string& sym) {
@@ -2235,7 +2271,8 @@ void registerBuiltinNodeTypes() {
 
       // ENC-1720 (D13): the request's declared emit policy, carried in Deps.
       auto pack = std::make_shared<Pack>(names, downstream, by,
-                                         defaultStreamKey, deps.emit);
+                                         defaultStreamKey, deps.emit,
+                                         tree::historyKeysFor(deps, v));   // ENC-1851
 
       SubBuildUnwind unwind;          // ENC-1291, same hole as Aggregate's
       unwind.keep(pack);

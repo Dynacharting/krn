@@ -107,6 +107,10 @@ namespace tree {
 
   // ENC-1851: the bound recorded for `spec`, or `kMaxHistoryKeys`.
   std::size_t historyKeysFor(const Deps& deps, const rapidjson::Value& spec);
+  // ENC-1851: records in `to` each bound `from` holds for a node of `orig`,
+  // against the matching node of `copy` (a deep copy of `orig`).
+  void readdressHistoryBounds(const HistoryBounds& from, const rapidjson::Value& orig,
+                              const rapidjson::Value& copy, HistoryBounds& to);
 
   // Result of buildForRequest – head plus the downstream chain.
   // `keepAlive` retains every pipeline node to prevent weak_ptr expiry.
