@@ -217,7 +217,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   a bucket closes only when later data passes it, and `BucketTime`/`Interval` fire once per bucket
   that had data, sampled as of that bucket's last value (no look-ahead when clocked on the ingress
   thread; an empty bucket fires nothing — flat bars come from a joined heartbeat source). A timer
-  refuses a timer on its bind path (`INode::bindAdvancesClock`). A quiet final bucket stays open — join a heartbeat source, don't add a timer. A tree
+  refuses a timer on its bind path (`INode::bindAdvancesClock`). A quiet final bucket stays open — join a heartbeat source, don't add a timer.
+  **A bar reads every field as of its own last event time** (chart-fill M6, ENC-1841–1844): raw
+  fields, builtins, computer writes (`ctx.setAt`/`setVersions`) and providers that register an
+  as-of resolve, the open bar and a re-fired bar alike, so ENC-1823's second known limit (a newer
+  field in a re-fired bar, a straggler's field in the open bar) is retired and a `BucketTime`'s
+  merged bars equal the fill within its lateness. Limits that remain: `Interval` re-sends no
+  closed bar (a write after its bar closed is not in it); a provider without an as-of resolve is
+  read live; a provider whose state changes at a past time re-fires no bar by itself. The
+  end-to-end gate is `tests/dispatch/LiveEqualsFillGateTest.cpp` (ENC-1845; red with any one
+  slice reverted). A tree
   builds on a pool-less Dispatcher (the fill replay shape); the live session alone refuses one.
   `krn_nodes_no_wall_clock` (`tools/check_no_wall_clock.py`) fails the build's tests on any clock or
   timed wait in `src/nodes/` or `include/krn/nodes/`.

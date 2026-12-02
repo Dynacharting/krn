@@ -37,6 +37,17 @@ namespace krn {
 // counted (`lateDropped()`, metric `window.late_dropped`). Rule:
 // `eventtime::Lateness`; mechanics: `eventtime::BucketSampler`.
 //
+// EVERY SAMPLE IS AS OF ITS BAR'S OWN LAST EVENT TIME (ENC-1841..ENC-1844,
+// chart-fill M6, Nick's option B): a pull child reads raw fields, builtins,
+// computer writes and providers with an as-of resolve as of that time, the
+// open bar and every re-fired bar alike, so live equals the fill within the
+// lateness. ENC-1823's second known limit (a re-fired bar reading a newer
+// field; a straggler's field leaking into the open bar) is retired for those.
+// Not covered: a provider without an as-of resolve, or one whose state changes
+// at a past time with no clock value or store write to re-fire a bar
+// (`AtomicProviderRegistry.hpp`). End-to-end gate:
+// tests/dispatch/LiveEqualsFillGateTest.cpp (ENC-1845).
+//
 // A LATE WRITE TO A SAMPLED KEY THAT NEVER REACHES THE CLOCK (ENC-1869): a
 // pull child's keys are watched in the store, so a timed write to one at or
 // before the clock's latest event — a quote-only straggler under a trade
