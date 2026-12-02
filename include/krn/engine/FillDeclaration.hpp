@@ -96,6 +96,16 @@ struct FillDeclaration {
   // the value (`StreamValue out = sv;`), and a fresh value defaults to cold.
   bool tracksWarmth { false };
 
+  // NODES ONLY — ENC-1839. The node drops or routes a value by what the value
+  // IS (Filter's predicate, Switch's selector). On a cold value that decision
+  // may differ from live's, and a dropped value leaves no cold mark: a window
+  // downstream sees only the values that passed and can judge a bucket warm
+  // while it lacks values live put in it. So a tree with such a node and any
+  // history-holding node is refused until silence after a cold value is
+  // represented (the second slice of ENC-1839). Alone, over raw values, it is
+  // exact: raw values are always warm.
+  bool dropsByValue { false };
+
   // NODES ONLY — what the node reads at execution time, so the walk can follow
   // it to the components that produce it without knowing the node's shape.
   //   * `reads`   — atomic keys of the stream the node reads (pushed or

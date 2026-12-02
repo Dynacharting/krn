@@ -9,10 +9,12 @@ namespace krn {
 AtomicAccessor::AtomicAccessor(std::string symbol,
                                std::string field,
                                AtomicStore* store,
-                               std::shared_ptr<INode> downstream)
+                               std::shared_ptr<INode> downstream,
+                               WarmGate derivedWarm)
   : symbol_(std::move(symbol))
   , field_(std::move(field))
   , store_(store)
+  , derivedWarm_(std::move(derivedWarm))
   , downstream_(std::move(downstream))
 {
   // ENC-1627. Declare this pull read to the store, so a Dispatcher with
@@ -88,6 +90,11 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   }
   if (!ds) return {};
 
+  // ENC-1839: as warm as the clock, and only once what computers write for
+  // this stream had its declared warm-up by the clock's event time.
+  const bool warm = clock.warm && derivedWarm_ &&
+                    derivedWarm_(symbol_, clock.eventTimeNs);
+
   // ENC-1280: an AtomicAccessor is clocked by its upstream, which for the
   // ENC-101 canonical pattern may be a BucketTime pulse. Sampling happens
   // in the bucket that pulse closed, so inherit its identity (SPEC D9).
@@ -99,10 +106,8 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   return [ds = std::move(ds),
           // ENC-1760: sampled at the clock's event, so dated by it.
           // ENC-1834: and for the clock's keys, as for its bucket.
-          // ENC-1839: and as warm as the clock. A value the store holds was
-          // written by this run, so it is the one live reads at this time.
           out = StreamValue{ symbol_, opt.value(), clock.bucketStartMs,
-                             clock.eventTimeNs, 0, clock.keys, clock.warm }]() {
+                             clock.eventTimeNs, 0, clock.keys, warm }]() {
     ds->onValue(out);
   };
 }

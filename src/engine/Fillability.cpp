@@ -100,6 +100,7 @@ struct Walk {
   struct Placed { std::string type, path; };
   std::vector<Placed> historyNodes;
   std::vector<Placed> lazyNodes;
+  std::vector<Placed> valueDroppers;   // ENC-1839: FillDeclaration::dropsByValue
 
   void refuse(std::string culprit, std::string path, std::string reason) {
     out.refusals.push_back(
@@ -272,6 +273,7 @@ struct Walk {
              "built from cold inputs could be filled as warm (chart-fill SPEC D-p, "
              "M4, ENC-1839)");
     if (d.buildsLazily) lazyNodes.push_back({type, path});
+    if (d.dropsByValue) valueDroppers.push_back({type, path});
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) readKey(k, path);
   }
@@ -366,6 +368,18 @@ struct Walk {
                "); a child built after the warm-up is judged starts cold, and "
                "the warm/cold flag does not yet cover a lazily built child "
                "(ENC-1839, second slice)");
+    // ALSO STILL REFUSED: a node that drops or routes by value in a tree that
+    // holds history. Its decision on a cold value may differ from live's and
+    // leaves no cold mark, so a window after it can judge a bucket warm while
+    // it lacks values live put in it (found in ENC-1839's review).
+    if (!historyNodes.empty())
+      for (const auto& f : valueDroppers)
+        refuse("node type '" + f.type + "'", f.path,
+               "it drops or routes values by what they are and this tree holds "
+               "history (" + historyNodes.front().type + " at " +
+               historyNodes.front().path + "); a cold value it drops leaves no "
+               "cold mark downstream, so a bucket could be filled as warm while "
+               "missing values live has (ENC-1839, second slice)");
 
     out.warmup = planned;
   }
@@ -482,9 +496,15 @@ void registerBuiltinFillDeclarations() {
     d.buildsLazily = true;
     NodeTypeRegistry::declareFill(t, d);
   }
-  for (const char* t : {"VectorReducer", "Field", "Expr", "Filter", "Switch", "Tee",
-                        "Chain", "Ref", "Let"})
+  for (const char* t : {"VectorReducer", "Field", "Expr", "Tee", "Chain", "Ref", "Let"})
     NodeTypeRegistry::declareFill(t, FillDeclaration::replayableWith());
+  // ENC-1839: they decide by the value, so a cold one can be dropped where
+  // live keeps it, with no mark left (refused alongside history; see finish).
+  for (const char* t : {"Filter", "Switch"}) {
+    auto d = FillDeclaration::replayableWith();
+    d.dropsByValue = true;
+    NodeTypeRegistry::declareFill(t, d);
+  }
 }
 
 // ---------- WarmupLedger ----------

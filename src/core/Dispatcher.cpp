@@ -1,4 +1,6 @@
 #include "krn/Dispatcher.hpp"
+
+#include <limits>
 #include "krn/engine/JsonFieldSource.hpp"
 #include "krn/util/Logger.hpp"
 
@@ -24,13 +26,14 @@ namespace {
 struct IngestTime {
   const Dispatcher* owner  { nullptr };
   std::int64_t      timeNs { 0 };
+  bool              warm   { false };   // ENC-1839: the computers' warm-up is met
 };
 thread_local IngestTime tlIngest{};
 
 class IngestTimeScope {
 public:
-  IngestTimeScope(const Dispatcher* d, std::int64_t t) : saved_(tlIngest) {
-    tlIngest = IngestTime{ d, t };
+  IngestTimeScope(const Dispatcher* d, std::int64_t t, bool warm) : saved_(tlIngest) {
+    tlIngest = IngestTime{ d, t, warm };
   }
   ~IngestTimeScope() { tlIngest = saved_; }
   IngestTimeScope(const IngestTimeScope&) = delete;
@@ -377,7 +380,7 @@ void Dispatcher::ingest(const std::string& symbol,
   // here to the end of the computer loops. Scoped to exactly those loops —
   // the fan-out below stamps its own values explicitly.
   std::optional<IngestTimeScope> timeScope;
-  timeScope.emplace(this, eventTimeNs);
+  timeScope.emplace(this, eventTimeNs, noteIngested(symbol, eventTimeNs));
 
   // Per-type cache fed from EventComputerRegistry. First event of a given
   // type instantiates the registered factories; subsequent events reuse the
@@ -672,6 +675,49 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   notifyListeners(symbol, field, value, t);
 }
 
+// ENC-1839 (chart-fill D-p, M4): what every registered event computer
+// declares it needs, summed — the same sum the fill walk plans. An undeclared
+// or throwing declaration needs everything: its values are never warm (the
+// walk refuses such a computer anyway; live ignores the bit).
+engine::HistoryDepth Dispatcher::computerWarmup() const {
+  engine::HistoryDepth sum;
+  for (const auto& c : engine::EventComputerRegistry::fillDeclarations()) {
+    engine::HistoryDepth d;
+    try {
+      if (c.fill) d = c.fill(_cfg).depth;
+      else d = {std::numeric_limits<std::int64_t>::max(),
+                std::numeric_limits<std::uint64_t>::max()};
+    } catch (...) {
+      d = {std::numeric_limits<std::int64_t>::max(),
+           std::numeric_limits<std::uint64_t>::max()};
+    }
+    sum += d;
+  }
+  return sum;
+}
+
+bool Dispatcher::noteIngested(const std::string& symbol, std::int64_t eventTimeNs) {
+  std::lock_guard<std::mutex> lk(_warmMx);
+  if (!_warmNeed) _warmNeed = computerWarmup();
+  WarmState& w = _warm[symbol];
+  // Warm when the records BEFORE this one meet the declared count, and the
+  // stream's event time has run the declared span since its first record.
+  if (w.records == 0) w.firstNs = eventTimeNs;
+  const bool spanMet = _warmNeed->spanNs <= 0 ||
+      (eventTimeNs != 0 && w.firstNs != 0 && eventTimeNs - w.firstNs >= _warmNeed->spanNs);
+  const bool warm = w.records >= _warmNeed->count && spanMet;
+  if (warm && !w.warmSinceNs) w.warmSinceNs = eventTimeNs;
+  ++w.records;
+  return warm;
+}
+
+bool Dispatcher::derivedWarmAt(const std::string& symbol, std::int64_t eventTimeNs) const {
+  std::lock_guard<std::mutex> lk(_warmMx);
+  auto it = _warm.find(symbol);
+  if (it == _warm.end() || !it->second.warmSinceNs) return false;
+  return eventTimeNs >= *it->second.warmSinceNs;
+}
+
 void Dispatcher::notifyListeners(const std::string& symbol,
                                  const std::string& field,
                                  double value,
@@ -685,7 +731,12 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   const auto& targets = fit->second;
   if (targets.empty()) return;
 
-  StreamValue out{ symbol, value, 0, eventTimeNs, 0, {}, /*warm=*/true };   // ENC-1839
+  // ENC-1839: a computer's value is warm once the stream has ingested what
+  // every computer declares it needs (its warm-up count and span); before
+  // that it may be a partial-history value, e.g. an SMA of fewer ticks.
+  const bool warm = (tlIngest.owner == this) ? tlIngest.warm
+                                             : derivedWarmAt(symbol, eventTimeNs);
+  StreamValue out{ symbol, value, 0, eventTimeNs, 0, {}, warm };
   for (auto& node : targets) {
     deliver(node, out);
   }
