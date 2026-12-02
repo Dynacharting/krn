@@ -79,7 +79,7 @@ Bars run(const std::string& key, const std::vector<std::string>& listen,
     ev.eventTimeNs = (kT0Ms + ms) * kMsNs;
     disp.onTick(ev);
     if (std::getenv("DBG")) {
-      auto v = store.getAsOf("BTC", key, (kT0Ms + 120000) * kMsNs);
+      auto v = store.getAsOf("BTC", key, (kT0Ms + std::atoll(std::getenv("DBG"))) * kMsNs);
       std::cout << "  after " << ms << ": asOf120k=" << (v && std::get_if<double>(&*v) ? std::get<double>(*v) : -1) << "\n";
     }
   }
@@ -270,14 +270,9 @@ TEST(Enc1882Review, FuzzNsThrow) { thrName(); util::Config c; c.atomicKeyNamespa
 TEST(Enc1882Review, DebugSeed9) {
   const auto& fn = thrName();
   util::Config cfg; cfg.taHistoryMax = 4;
-  std::vector<Tick> t = {{20000,{{"z",3}}},{50000,{{"px",999}}},{80000,{{"z",5}}},{90000,{{"a",999}}},{90000,{{"z",999}}},{60000,{{"px",13},{"z",18}}},{120000,{{"a",17},{"px",999},{"z",999}}},{130000,{{"a",1},{"z",11}}},{130000,{{"a",12}}},{130000,{{"z",10}}},{120000,{{"a",999},{"px",15},{"z",5}}},{160000,{{"a",15}}},{180000,{{"px",999},{"z",15}}},{200000,{{"px",4},{"z",5}}},{200000,{{"px",2},{"z",1}}},{230000,{{"px",3},{"z",11}}},{90000,{{"z",999}}},{240000,{{"a",12}}},{180000,{{"a",999},{"px",999}}},{670000,{{"px",1}}}};
-  for (int cut = 17; cut <= 17 && cut <= (int)t.size(); ++cut) {
-    std::vector<Tick> s(t.begin(), t.begin() + cut);
-    s.push_back({670000,{{"px",1}}});
-    for (const char* k : {"enc1882rev_thr"}) {
-      auto live = run(k, {"a","z",k}, s, cfg);
-      auto fill = run(k, {"a","z",k}, fillOrder(s), cfg);
-      std::cout << "cut " << cut << " " << k << ": " << compare(live, fill) << "\n";
-    }
-  }
+  std::vector<Tick> t = {{10000,{{"a",9},{"px",9}}},{20000,{{"px",999}}},{30000,{{"a",999},{"z",16}}},{0,{{"px",19},{"z",12}}},{40000,{{"a",999},{"px",999}}},{50000,{{"a",18},{"z",11}}},{70000,{{"px",9},{"z",999}}},{80000,{{"px",16}}},{80000,{{"px",7},{"z",14}}},{110000,{{"a",15},{"z",1}}},{140000,{{"px",10}}},{160000,{{"px",999}}},{180000,{{"px",3}}},{180000,{{"z",14}}},{110000,{{"a",1},{"z",5}}},{190000,{{"a",1},{"px",14},{"z",8}}},{220000,{{"a",1},{"px",6}}},{250000,{{"a",2},{"z",2}}},{280000,{{"px",999}}},{300000,{{"a",11},{"z",999}}},{220000,{{"px",13},{"z",14}}},{190000,{{"z",2}}},{320000,{{"px",20}}},{340000,{{"a",15},{"px",999},{"z",1}}},{350000,{{"a",8},{"px",1},{"z",999}}},{370000,{{"a",13},{"z",13}}},{300000,{{"px",999}}},{380000,{{"px",8},{"z",1}}},{370000,{{"a",999},{"z",2}}},{300000,{{"z",3}}},{680000,{{"px",1}}}};
+  auto live = run(fn, {"a","z",fn}, t, cfg);
+  std::cout << "----fill\n";
+  auto fill = run(fn, {"a","z",fn}, fillOrder(t), cfg);
+  std::cout << "cmp " << compare(live, fill) << "\n";
 }
