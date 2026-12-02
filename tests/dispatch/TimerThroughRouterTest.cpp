@@ -667,6 +667,18 @@ TEST(TimerReaderLaterStage, AReaderLaterAfterATumblingWindowIsRefused) {
       {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
 }
 
+// A sampler after a window binds its reader on the window's hand-out, so the
+// sample is taken after the next minute's first tick was written. This tree
+// was `OutputKeysTest.WindowThenSamplerReportsTheSamplersKey`'s until
+// ENC-1852.
+TEST(TimerReaderLaterStage, ASamplerReadingAfterAWindowIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[
+      {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+      {"type":"BucketTime","ms":300000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]})"));
+}
+
 // ─── ENC-1852 controls: no reader after the timer, or a bound one ───────────
 
 TEST(TimerReaderLaterStage, PushStagesAfterATimerStillBuildAndReadTheirBucket) {
