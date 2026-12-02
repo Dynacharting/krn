@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <functional>
@@ -191,24 +192,22 @@ public:
   // Try to resolve and evaluate a key of the form "<ns>.<rest>"
   // Returns std::nullopt if no provider is found.
   static std::optional<double> tryResolve(const std::string& symbol, const std::string& key) {
-    auto dot = key.find('.');
-    if (dot == std::string::npos) return std::nullopt;
-    const std::string ns = key.substr(0, dot);
+    return resolve(symbol, key, 0);
+  }
 
-    // Copy the provider function under lock, then call outside lock
-    // to avoid blocking all concurrent resolves while one provider executes.
-    ProviderFn fn;
-    {
-      std::lock_guard<std::mutex> lk(mx());
-      auto it = map().find(ns);
-      if (it == map().end()) return std::nullopt;
-      fn = it->second;
-    }
-    try {
-      return fn(symbol, key);
-    } catch (...) {
-      return std::nullopt;
-    }
+  // ENC-1844 — resolve as of event time `asOfEventTimeNs`: through the
+  // namespace's `AsOfProviderFn` when it registered one and the time is set
+  // (> 0), otherwise exactly `tryResolve`. A throw from either is a miss.
+  static std::optional<double> tryResolveAsOf(const std::string& symbol, const std::string& key,
+                                              std::int64_t asOfEventTimeNs) {
+    return resolve(symbol, key, asOfEventTimeNs);
+  }
+
+  // ENC-1844 — true iff `ns`'s provider registered an as-of resolve.
+  static bool hasAsOf(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    auto it = map().find(ns);
+    return it != map().end() && static_cast<bool>(it->second.asOf);
   }
 
   // ENC-1575: a namespace a plugin declares PIPELINE-ONLY is written into the
@@ -279,6 +278,35 @@ public:
   }
 
 private:
+  struct Provider {
+    ProviderFn     fn;
+    AsOfProviderFn asOf;   // ENC-1844; empty = no as-of resolve
+  };
+
+  static std::optional<double> resolve(const std::string& symbol, const std::string& key,
+                                       std::int64_t asOfEventTimeNs) {
+    auto dot = key.find('.');
+    if (dot == std::string::npos) return std::nullopt;
+    const std::string ns = key.substr(0, dot);
+
+    // Copy the provider function under lock, then call outside lock
+    // to avoid blocking all concurrent resolves while one provider executes.
+    Provider p;
+    {
+      std::lock_guard<std::mutex> lk(mx());
+      auto it = map().find(ns);
+      if (it == map().end()) return std::nullopt;
+      p = it->second;
+    }
+    try {
+      if (asOfEventTimeNs > 0 && p.asOf) return p.asOf(symbol, key, asOfEventTimeNs);
+      if (!p.fn) return std::nullopt;
+      return p.fn(symbol, key);
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
   static std::unordered_set<std::string>& providerNamespaces() {
     static std::unordered_set<std::string> instance;
     return instance;
@@ -295,8 +323,8 @@ private:
     static std::unordered_set<std::string> instance;
     return instance;
   }
-  static std::unordered_map<std::string, ProviderFn>& map() {
-    static std::unordered_map<std::string, ProviderFn> instance;
+  static std::unordered_map<std::string, Provider>& map() {
+    static std::unordered_map<std::string, Provider> instance;
     return instance;
   }
   static std::mutex& mx() {
