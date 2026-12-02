@@ -474,8 +474,8 @@ void Dispatcher::ingest(const std::string& symbol,
       const std::int64_t cutoff = declared ? fh.retention.cutoffNs(e.back().first) : 0;
       const bool keepAll  = declared && cutoff == std::numeric_limits<std::int64_t>::min();
       const bool keepSpan = declared && !keepAll;
-      const std::size_t hardCap =
-          (_store ? _store->maxAsOfVersions() : kMaxAsOfVersions) + _maxHistory;
+      const std::size_t hardCap = !declared ? 0
+          : (_store ? _store->maxAsOfVersions() : kMaxAsOfVersions) + _maxHistory;
       while (e.size() > _maxHistory && (!keepAll || e.size() > hardCap)) {
         if (keepSpan && e.size() <= hardCap) {
           const auto firstIn = std::lower_bound(
