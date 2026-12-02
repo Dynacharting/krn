@@ -184,21 +184,25 @@ TEST(AsOfSharedBuiltin, ATwoFieldMeanOnTheFlatKeyEqualsTheFill) {
   EXPECT_EQ(compare(live, fill), "");
 }
 
-// The other field's straggler, on its own: a qty tick at 45s changes qty's
-// versions from 45s on, but not 130s if px owned it.
-TEST(AsOfSharedBuiltin, TheOtherFieldsStragglerLeavesTheClocksVersionsAlone) {
+// The smallest shape: one clock straggler whose recompute reaches a time the
+// other field wrote last. Minute 1's bar is read as of 60s, where qty's sum
+// (1 + 3) is the fill's answer; px's straggler at 45s must leave it.
+TEST(AsOfSharedBuiltin, AClockStragglerLeavesTheOtherFieldsVersionAlone) {
   util::Config cfg;
   const std::vector<Tick> ticks = {
     {0,       {{"px", 10}, {"qty", 1}}},
-    {60'000,  {{"px", 30}, {"qty", 3}}},
-    {130'000, {{"px", 40}}},             // px owns 130s
-    {45'000,  {{"qty", 50}}},
+    {60'000,  {{"px", 30}, {"qty", 3}}},   // qty last at 60s
+    {130'000, {{"px", 40}}},
+    {45'000,  {{"px", 50}}},
     {190'000, {{"px", 50}}},
   };
   const Bars live = run("sum", {"qty", "sum"}, ticks, cfg);
   const Bars fill = run("sum", {"qty", "sum"}, fillOrder(ticks), cfg);
+  ASSERT_TRUE(fill.count(kT0Ms + 60'000));
+  EXPECT_EQ(fill.at(kT0Ms + 60'000).value, 1.0 + 3);
+  // Minute 2's bar, as of 130s (px's own): px's sum over 10, 50, 30, 40.
   ASSERT_TRUE(fill.count(kT0Ms + 120'000));
-  EXPECT_EQ(fill.at(kT0Ms + 120'000).value, 10.0 + 30 + 40);
+  EXPECT_EQ(fill.at(kT0Ms + 120'000).value, 10.0 + 50 + 30 + 40);
   EXPECT_EQ(compare(live, fill), "");
 }
 
