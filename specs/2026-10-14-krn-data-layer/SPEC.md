@@ -184,8 +184,10 @@ B2 profile shows symbol handling as a measurable share of the value path.
 Quoted from krn-data `data/bench/b2-results-nvda-da161fc.md` (ENC-1750, krn-data #24, `9caedb1`)
 and `data/bench/sql-baseline-nvda.md` (ENC-1751); the numbers are theirs, not re-derived here.
 The multi-granule sample the 2026-11-10 status waited for is the NVDA `XNAS.ITCH` trades and mbo
-of 2026-10-27, 10-29 and 11-05; B2 ran at krn `da161fc` (past ENC-1634) under the shared bench
-lock, a load gate, pinned cores and the D13 ClickHouse caps.
+of 2026-10-27, 10-29 and 11-05; B2 ran at krn `da161fc` (past ENC-1634) from the retained DBN,
+under the shared bench lock and a load gate, with 1-thread rows on `taskset -c 2,3`. B2 does not
+touch ClickHouse; the D13 caps were checked in force on the box's only server. ENC-1751's SQL ran
+on L1 under those caps, with server threads pinned.
 
 - **ENC-1750, the verdict:** "B2 < B1 on every day, graph and schema. ENC-1634 does not change
   that." On trades, B1 is **128–168×** faster than krn's best B2 step on the default graph and
@@ -195,17 +197,19 @@ lock, a load gate, pinned cores and the D13 ClickHouse caps.
 - **Where the time goes (ENC-1750 §5):** recomputing statistics over 1000-value windows on every
   record — the Dispatcher's builtins over each field's history (about 43% default, 83% wide;
   `median`'s sort alone 65% wide), the graph's `Worker(sum)` window (about 29% default) and the
-  walk over every registered reducer (about 15% default). Not the transport, and not the harness's
-  capture sink. Even at a 1-value history, B1 is still about 94× faster.
+  walk over every registered reducer (about 15% default). Delivery through the DAG, including the
+  harness's capture sink, is about 9%. Even at a 1-value history, B1 is still about 94× faster.
 - **ENC-1751, the yardstick:** ClickHouse SQL computing the same two-pass statistics runs at
   **parity with krn on the default graph (0.95–1.02×)** and **1.21–1.27× on the wide graph**
   (ENC-1750's figures against its own step 3; ENC-1751 quoted 0.98–1.02× and 1.26–1.27× against
   the older pin). ClickHouse's one-pass operators are **7×** and **2.2×** faster, at the cost of up
-  to **1.6e-4** relative error and 2.2e-6 for a window of equal prices, where krn is within
-  3.5e-14 of the exact value. Every deterministic column is bit-identical on N/N rows.
-- **What it means.** B1 only moves bytes; the B2 vs B1 gap is the cost of computing, not krn
-  slowness, and SQL that computes the same thing is no faster — so nothing here argues against D1.
-  The faster SQL is faster only with an operator whose answers differ, which *is* D1's point. The
+  to **1.6e-4** relative error, and they return 2.2e-6 for one window whose prices are all equal
+  (true answer 0; krn gives 0). krn is within 3.5e-14 of the exact value. Every deterministic column is bit-identical on N/N rows.
+- **What it means.** B1 only moves bytes; in ENC-1750's words, "most of the B2 vs B1 gap is the
+  cost of recomputing over windows on every record". In ENC-1751's: "On equal algorithms, SQL is no
+  faster than krn on the default graph and 1.26× on the wide graph, so no big speed gap argues
+  against D1. SQL is 7× faster only with an operator whose answers differ from krn's at 1e-6. That
+  is the D1 point: a second implementation of an operator is a second set of answers." The
   v1 bar is set by chart fill D-y (Nick, 16:08Z): "workable", i.e. B3 fill latency of **seconds,
   not minutes**, for a large region; "optimisations will come regardless of today's speeds".
 - **Transport** (open in the 2026-11-10 status) was settled separately by B1 on the NVDA month,
@@ -264,7 +268,7 @@ Resolve before the ticket that depends on each. None block the first slice.
 | id | question | blocks |
 |---|---|---|
 | ~~**Q1**~~ | ~~`bucketStartMs` under event time: amend `specs/2026-09-20-timestamps-on-the-wire` D9/D10, or carry both bases on the wire?~~ **SETTLED: amend** — chart fill D-f. Every window keys off the data; the wire carries the bucket key without assuming it is time; TOW D9/D10 are amended to match (workspace ticket ENC-1766). See the D9 amendment. | — |
-| ~~**Q5**~~ | ~~Is bit-identical output promised for *all* graphs, or only those avoiding C11's execution-time-sampling case?~~ **SETTLED as chart fill D-o.** Bit-identity is the hard guarantee, parity-tested. Under D-f everything is data-driven, so the only determinism refusals left are anything that still touches a wall clock and anything that depends on multi-symbol interleaving. A refused tree is **unfillable**, never filled approximately. Engine only: plugin parity is the plugin owner's (chart fill D-e). | — |
+| ~~**Q5**~~ | ~~Is bit-identical output promised for *all* graphs, or only those avoiding C11's execution-time-sampling case?~~ **SETTLED as chart fill D-o.** Bit-identity is the hard guarantee, parity-tested. Under D-f everything is data-driven, so the only determinism refusals left are anything that still touches a wall clock and anything that depends on multi-symbol interleaving (see also chart fill D-l's no-`event_time`-key rule and §2.4 item 1's undeclared-means-unfillable). A refused tree is **unfillable**, never filled approximately. Engine only: plugin parity is the plugin owner's (chart fill D-e). | — |
 | **Q7** | Cross-symbol graphs (`by:"none"`, ENC-1292) cannot shard. Unsharded, or symbol-group shard, and who picks the group? | sharding |
 | **Q8** | Long-interval fill: accept the raw scan, or one narrow exception to D4? | after B3 |
 | ~~**Q10**~~ | ~~Chart fill depth at scene-init: accept bounded attach-with-N-bars, or change the wire?~~ **RETIRED** by chart fill D-b and D-z2: a view requests any region of key space it moves into, including before live data began, so there is no attach-time depth to bound; the recipe path that the question assumed keeps its frozen `baseMs` and gets no fill. Nick: "spot on". | — |
@@ -532,7 +536,8 @@ comments.
   with 1, byte-identical in 399 of 399 comparisons, 4 of 4 falsifications red.
 - **⚠ The B2 numbers predate ENC-1624.** The krn-data engine pin (`ca544ec`) still appended
   each value to history and recomputed atomics once per Listener, which ENC-1624 removed. B2
-  is re-measured after ENC-1631 bumps the pin.
+  is re-measured after ENC-1631 bumps the pin. *(These are the T5-sample figures; the NVDA
+  re-measure at a pin past ENC-1624 and ENC-1634 is ENC-1750, in D13's verdict note.)*
 - ~~**Open until a multi-granule sample exists:** the transport choice (design doc §5.2) and any
   `B2 ≥ B1` comparison (D13).~~ **Both answered on NVDA:** transport by ENC-1662 (native), and
   `B2 < B1` by ENC-1750 and ENC-1751. See D13's verdict note.
