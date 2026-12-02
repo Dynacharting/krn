@@ -3,12 +3,23 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 
 #include "krn/StreamValue.hpp"
 #include "krn/AtomicStore.hpp"
 
 namespace krn {
+
+// ENC-1841 / ENC-1869: what a bucketing clock asks of the store readers it
+// samples (`INode::declareAsOfLookback`).
+struct AsOfDemand {
+  // Keep each read key's versions this far behind its newest (>= 0).
+  std::int64_t lookbackNs{0};
+  // Told of every timed write to a read key (`AtomicStore::watchVersions`).
+  // May be null: then only the lookback is declared.
+  std::shared_ptr<AsOfWatcher> watcher;
+};
 
 class INode {
 public:
@@ -139,7 +150,14 @@ public:
   // (`AtomicAccessor` declares it on the `AtomicStore`); a pure clock hop
   // forwards it to the targets it binds. Called once, at build, by the clock's
   // constructor. Default: nothing to keep.
-  virtual void declareAsOfLookback(std::int64_t lookbackNs) { (void)lookbackNs; }
+  //
+  // ENC-1869: the demand also names the clock's `watcher`. A store reader
+  // registers it on every key it reads, so a timed write to that key that the
+  // clock itself never sees (a quote-only straggler under a trade clock, a
+  // cross-symbol read) still reaches the clock and re-samples the bars it
+  // changes. A hop forwards the whole demand unchanged — new fields need no
+  // forwarder change.
+  virtual void declareAsOfLookback(const AsOfDemand& demand) { (void)demand; }
 
   // ENC-1841: after a late value at `sinceNs`, the end of the event-time range
   // in which this node's as-of sample may have changed — a bar whose last

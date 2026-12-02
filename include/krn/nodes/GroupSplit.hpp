@@ -60,8 +60,10 @@ public:
     return samplesAtClock() && childClock_.bindAdvancesClock;
   }
   // ENC-1841: children are built per key, later; remember it for them.
-  void declareAsOfLookback(std::int64_t lookbackNs) override {
-    if (samplesAtClock()) lookbackNs_.store(lookbackNs, std::memory_order_release);
+  void declareAsOfLookback(const AsOfDemand& demand) override {
+    if (!samplesAtClock()) return;
+    std::unique_lock lk(mx_);
+    asOfDemand_ = demand;
   }
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // A materialize-only child is never handed the value, so it cannot read
@@ -88,7 +90,9 @@ private:
   std::unordered_map<std::string, std::shared_ptr<INode>> children_;
   // ENC-1833: set by shutdown(); guarded by mx_. Once set, no child is built.
   bool stopping_{false};
-  std::atomic<std::int64_t> lookbackNs_{-1};   // ENC-1841
+  // ENC-1841 / ENC-1869: the clock's demand, for children built later.
+  // Guarded by mx_.
+  std::optional<AsOfDemand> asOfDemand_;
 };
 
 } // namespace krn

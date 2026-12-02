@@ -7,6 +7,38 @@
 
 namespace krn {
 
+// ENC-1869. The store calls it on the writer's thread with its own lock
+// released. `owner_` is cleared under `mx_` by the destructor, which therefore
+// waits out a call in flight.
+class BucketTime::Watcher final : public AsOfWatcher {
+public:
+  explicit Watcher(BucketTime* owner) : owner_(owner) {}
+  void onVersionWritten(std::int64_t eventTimeNs) override {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (owner_) owner_->onSampledWrite(eventTimeNs);
+  }
+  void detach() noexcept {
+    std::lock_guard<std::mutex> lk(mx_);
+    owner_ = nullptr;
+  }
+private:
+  std::mutex mx_;
+  BucketTime* owner_;
+};
+
+BucketTime::~BucketTime() {
+  if (watcher_) watcher_->detach();
+}
+
+void BucketTime::onSampledWrite(std::int64_t eventTimeNs) {
+  if (stopping_.load(std::memory_order_acquire)) return;
+  std::string err;
+  sampler_.onSampledWrite(child_, eventTimeNs, err);
+  if (!err.empty())
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "BucketTime: child exception re-sampling for a late write", {{"err", err}});
+}
+
 BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
                        bool ownsChild, std::chrono::milliseconds lateness)
   : periodMs_(period.count()),
@@ -27,9 +59,22 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
   // older than the newest seen minus the lateness (an accepted straggler's
   // own time, or the open bucket's last event), so the pull child must keep
   // that much history to answer as of it.
-  if (childSamplesAtClock_)
-    child_->declareAsOfLookback(
-        (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000);
+  // ENC-1869: and watch what it reads, so a late write the clock never sees
+  // (a quote-only straggler, another symbol's key) still re-samples bars.
+  if (childSamplesAtClock_) {
+    watcher_ = std::make_shared<Watcher>(this);
+    try {
+      child_->declareAsOfLookback(AsOfDemand{
+          (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000,
+          watcher_});
+    } catch (...) {
+      // A partial declaration may have handed the watcher to someone who keeps
+      // it strongly (GroupSplit, for children built later). This object never
+      // finishes constructing, so its destructor will not detach: do it here.
+      watcher_->detach();
+      throw;
+    }
+  }
 }
 
 // Same driver as `Interval::bindAtClock`; the one difference is the bucket

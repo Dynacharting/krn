@@ -200,10 +200,17 @@ void AtomicStore::set(const std::string& streamKey, const std::string& field, Ar
 
 void AtomicStore::setAt(const std::string& streamKey, const std::string& field,
                         ArgType value, std::int64_t eventTimeNs) {
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
-  if (Slot* s = slotForWrite(streamKey, field)) write(*s, std::move(value), eventTimeNs);
+  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    Slot* s = slotForWrite(streamKey, field);
+    if (!s) return;
+    write(*s, std::move(value), eventTimeNs);
+    if (eventTimeNs != 0 && !_watchers.empty()) collectWatchers(streamKey, field, watchers);
+  }
+  notify(watchers, eventTimeNs);   // ENC-1869: outside the lock
 }
 
 void AtomicStore::setBatch(const std::string& streamKey,
@@ -214,22 +221,67 @@ void AtomicStore::setBatch(const std::string& streamKey,
 void AtomicStore::setBatchAt(const std::string& streamKey,
                              const std::vector<std::pair<std::string, ArgType>>& fields,
                              std::int64_t eventTimeNs) {
+  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+
+    auto skIt = _data.find(streamKey);
+    if (skIt == _data.end()) {
+      if (_maxStreamKeys > 0 && _data.size() >= _maxStreamKeys) {
+        return;
+      }
+      skIt = _data.emplace(streamKey, FieldMap{}).first;
+    }
+    auto& fm = skIt->second;
+
+    const bool watched = eventTimeNs != 0 && _watchers.contains(streamKey);
+    for (const auto& [key, val] : fields) {
+      Slot* s = slotForWrite(fm, streamKey, key);
+      if (!s) continue;
+      write(*s, val, eventTimeNs);
+      if (watched) collectWatchers(streamKey, key, watchers);
+    }
+  }
+  // ENC-1869: one call per distinct watcher for the whole batch, outside the
+  // lock, so a watcher may read the store.
+  notify(watchers, eventTimeNs);
+}
+
+// ENC-1869. Under `_mutex` (unique: dead entries are pruned in place).
+void AtomicStore::collectWatchers(const std::string& streamKey, const std::string& field,
+                                  std::vector<std::shared_ptr<AsOfWatcher>>& out) {
+  auto sk = _watchers.find(streamKey);
+  if (sk == _watchers.end()) return;
+  auto f = sk->second.find(field);
+  if (f == sk->second.end()) return;
+  auto& list = f->second;
+  for (auto it = list.begin(); it != list.end();) {
+    if (auto w = it->lock()) {
+      if (std::find(out.begin(), out.end(), w) == out.end()) out.push_back(std::move(w));
+      ++it;
+    } else {
+      it = list.erase(it);
+    }
+  }
+}
+
+void AtomicStore::notify(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
+                         std::int64_t eventTimeNs) {
+  for (const auto& w : ws) w->onVersionWritten(eventTimeNs);
+}
+
+void AtomicStore::watchVersions(const std::string& streamKey, const std::string& field,
+                                const std::shared_ptr<AsOfWatcher>& watcher) {
+  if (!watcher) return;
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
-
-  auto skIt = _data.find(streamKey);
-  if (skIt == _data.end()) {
-    if (_maxStreamKeys > 0 && _data.size() >= _maxStreamKeys) {
-      return;
-    }
-    skIt = _data.emplace(streamKey, FieldMap{}).first;
-  }
-  auto& fm = skIt->second;
-
-  for (const auto& [key, val] : fields) {
-    if (Slot* s = slotForWrite(fm, streamKey, key)) write(*s, val, eventTimeNs);
-  }
+  auto& list = _watchers[streamKey][field];
+  for (const auto& w : list)
+    if (w.lock() == watcher) return;
+  list.emplace_back(watcher);
 }
 
 std::optional<ArgType> AtomicStore::getAsOf(const std::string& streamKey,

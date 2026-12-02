@@ -23,14 +23,14 @@ Tee::Tee(std::vector<std::shared_ptr<INode>> outputs, Outputs ownership)
 // push output's value travels with it, so its `onValue` is deferred with the
 // clock value. The deliveries run in output order, as `onValue` would.
 // ENC-1841: called once, at build, by a bucketing clock above this Tee.
-void Tee::declareAsOfLookback(std::int64_t lookbackNs) {
+void Tee::declareAsOfLookback(const AsOfDemand& demand) {
   std::vector<std::shared_ptr<INode>> outs;
   {
     std::lock_guard<std::mutex> lk(mx_);
     outs = outputs_;
   }
   for (auto& o : outs)
-    if (o && o->samplesAtClock()) o->declareAsOfLookback(lookbackNs);
+    if (o && o->samplesAtClock()) o->declareAsOfLookback(demand);
 }
 
 std::int64_t Tee::asOfChangedUntil(std::int64_t sinceNs) {
