@@ -533,16 +533,19 @@ std::vector<Tick> oneFeedWithStragglers() {
 
 // THE GATE. BucketTime over one trade feed with stragglers inside the
 // lateness: a straggler in a closed bar that is not its newest event, one that
-// is (re-firing its own bar), one two minutes late (re-firing every later bar
-// it changes), and one inside the open bar. Every key's merged live bars equal
-// the fill's, and the fill is the oracle.
+// is (re-firing its own bar), one nearly three minutes late (re-firing every
+// later bar it changes), and one inside the open bar. Every key's merged live
+// bars equal the fill's, and the fill is the oracle.
 TEST(LiveEqualsFillGate, BucketTimeOneFeed) {
   const auto ticks = oneFeedWithStragglers();
   const Result live = runGate(Clock::BucketTime, ticks);
   const Result fill = runGate(Clock::BucketTime, inEventTimeOrder(ticks));
   expectFillIsTheOracle(fill, ticks, Clock::BucketTime);
   expectMergedLiveEqualsFill(live, fill);
-  EXPECT_GT(resends(live), 0u) << "the live run re-sent no bar: the stragglers did nothing";
+  // Every key re-sent at least one bar: no key's equality is two in-order runs.
+  for (const Reader& r : live.readers)
+    EXPECT_GT(r.pulses.size(), r.bars.size())
+        << r.key << ": the live run re-sent no bar for this key";
 }
 
 // Two feed connections: the trades (the clock) and a quote-only feed carrying
