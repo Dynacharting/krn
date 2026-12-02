@@ -34,7 +34,7 @@ public:
   void declareAsOfLookback(const AsOfDemand& demand) override {
     if (!store_ || demand.lookbackNs < 0) return;
     store_->declareLookback(symbol_, field_, demand.lookbackNs);
-    if (demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
+    if (false && demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
     asOf_.store(true, std::memory_order_release);
   }
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
