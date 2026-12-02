@@ -297,3 +297,27 @@ TEST(ProbeENC1847, PackOnUpdateReSendAmplification) {
   p0->onValue(pat(2, kMinMs));
   std::cout << "records from ONE re-sent value: " << sink->out.size() - before << "\n";
 }
+
+#include <fstream>
+namespace { long rssKb() { std::ifstream f("/proc/self/status"); std::string l;
+  while (std::getline(f, l)) if (l.rfind("VmRSS:", 0) == 0) return std::stol(l.substr(6)); return 0; } }
+TEST(ProbeENC1847, MemoryPerSymbol) {
+  auto sink = std::make_shared<PSink>();
+  auto pack = std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
+                                     JoinBy::StreamKey, "", EmitPolicy::OnBucketClose);
+  auto p0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 0);
+  auto p1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 1);
+  const long before = rssKb();
+  const int syms = 1000;
+  for (int k = 1; k <= 1000; ++k) {
+    for (int s = 0; s < syms; ++s) {
+      StreamValue a{"S" + std::to_string(s), ArgType{1.0 * k}, k * kMinMs, 1};
+      StreamValue b{"S" + std::to_string(s), ArgType{2.0 * k}, k * kMinMs, 1};
+      p0->onValue(a); p1->onValue(b);
+    }
+    sink->out.clear(); sink->out.shrink_to_fit();
+  }
+  const long after = rssKb();
+  std::cout << "Pack 2 fields, " << syms << " symbols x 1000 keys: +" << (after - before) / 1024
+            << " MiB (sizeof ArgValue=" << sizeof(ArgValue) << ", ArgType=" << sizeof(ArgType) << ")\n";
+}
