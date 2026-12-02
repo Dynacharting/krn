@@ -391,12 +391,20 @@ private:
     bool timed{false};
   };
 
+  // ENC-1842: `ingest` runs the builtins in two phases — `Store` for every
+  // field of the tick (compute + store write, results kept), then `Deliver`
+  // per field (fan-out from the kept results). `Both` is the one-call form.
+  enum class BuiltinPhase { Store, Deliver, Both };
+  using BuiltinResults = std::unordered_map<std::string, std::optional<double>>;
+
   void storeAndDeliverBuiltins(const std::string& symbol,
                                const std::string& field,
                                const HistoryView& view,
                                bool elide,
                                const std::unordered_set<std::string>* readKeys,
-                               std::int64_t eventTimeNs);
+                               std::int64_t eventTimeNs,
+                               BuiltinPhase phase,
+                               BuiltinResults* results);
 
   // One builtin's timed store write for a tick (see the call site).
   void writeBuiltinVersions(const std::string& symbol,
