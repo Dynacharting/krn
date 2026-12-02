@@ -170,8 +170,8 @@ public:
   // keeps. Refused rather than approximated. The argument needs every value
   // reaching the window to come through that one clock, so it also refuses
   // re-sends arriving beside a GroupSplit's per-symbol windows or a raw source
-  // (`perSymbolClocks`, or reach with no reliable key). A rollup below a join
-  // of windows (`skewed`) is a known limit, not refused (see KeyFlow.cpp).
+  // (`perSymbolClocks`, or reach with no reliable key), and below a join of
+  // windows (`skewed`, ENC-1855): their clocks advance separately too.
   static void refuseShortLateness(const KeyFlowState& in, const rapidjson::Value& spec,
                                   std::int64_t periodNs, const std::string& type,
                                   const std::string& path);
