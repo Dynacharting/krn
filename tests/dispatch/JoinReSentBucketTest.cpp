@@ -18,11 +18,13 @@
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/Pack.hpp"
 #include "krn/nodes/Responder.hpp"
+#include "krn/nodes/TumblingWindow.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -391,6 +393,74 @@ std::string buildError(const std::string& json) {
   return {};
 }
 } // namespace
+
+// The reproduction above, kept executable: the join and Field are built by the
+// builder (that much is allowed), and the refused rollup is a real
+// TumblingWindow attached past the Responder, so only the build check is
+// bypassed. Live drops p's re-send that a fill keeps.
+TEST(JoinReSentBucket, ARollupBelowAJoinOfWindowsDropsLiveWhatAFillKeeps) {
+  struct Rollup {
+    std::shared_ptr<Sink> sink = std::make_shared<Sink>();
+    std::shared_ptr<TumblingWindow> window = std::make_shared<TumblingWindow>(
+        std::chrono::milliseconds(60'000), sink, std::chrono::milliseconds(180'000));
+    std::map<std::int64_t, std::string> merged() const {
+      std::map<std::int64_t, std::string> m;
+      for (const auto& v : sink->out)
+        if (auto vec = std::get_if<std::vector<double>>(&v.value); vec && !vec->empty()) {
+          std::ostringstream os;
+          os << vec->back();
+          m[v.bucketStartMs] = os.str();
+        }
+      return m;
+    }
+  };
+  const std::string json =
+    R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)"
+    R"({"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}},)"
+    R"({"type":"Field","name":"p"}]}})";
+  const std::vector<Tick> live = {
+    {10'000, 1, 1}, {70'000, 5, 2}, {130'000, std::nullopt, 3},
+    {190'000, std::nullopt, 4}, {230'000, std::nullopt, 5}, {250'000, std::nullopt, 6},
+    {20'000, 7, std::nullopt},                          // straggler: p re-sends minute 0
+    {400'000, 2, 7}};
+  auto drive = [&](const std::vector<Tick>& ticks, Rollup& r) {
+    AtomicStore store;
+    Dispatcher disp(/*threadPool=*/nullptr, &store);
+    tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = &disp;
+    auto responder = std::make_shared<nodes::Responder>(
+        [&r](const server::RequestKey&, const StreamValue& sv) { r.window->onValue(sv); },
+        server::RequestKey{1});
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    auto chain = tree::buildForRequest(d, deps, responder);
+    for (const auto& t : ticks) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      if (t.px)  payload->AddMember("px", *t.px, payload->GetAllocator());
+      if (t.qty) payload->AddMember("qty", *t.qty, payload->GetAllocator());
+      Event ev;
+      ev.symbol      = "BTC";
+      ev.payload     = payload;
+      ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+      disp.onTick(ev);
+    }
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+  };
+  Rollup l, f;
+  drive(live, l);
+  drive(inEventTimeOrder(live), f);
+  const auto lm = l.merged(), fm = f.merged();
+  ASSERT_EQ(fm.size(), 4u) << "minutes 0..3 closed";
+  EXPECT_EQ(fm.at(kT0Ms), "7");
+  EXPECT_EQ(lm.at(kT0Ms), "1") << "the re-sent minute 0 reached the rollup live";
+  for (std::int64_t m = 1; m <= 3; ++m)
+    EXPECT_EQ(lm.at(kT0Ms + m * kMinMs), fm.at(kT0Ms + m * kMinMs)) << "minute " << m;
+  EXPECT_EQ(f.window->lateDropped(), 0u);
+  EXPECT_EQ(l.window->lateDropped(), 1u) << "window.late_dropped";
+}
 
 TEST(JoinReSentBucket, ARollupBelowAJoinOfWindowsIsRefused) {
   const std::string pack = R"({"type":"Pack","fields":{"p":)" P_INPUT R"(,"q":)" Q_INPUT R"(}})";
