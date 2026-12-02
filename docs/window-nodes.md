@@ -324,6 +324,17 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   owes for live = fill). A provider without one is read from its live state,
   as before, so a re-fired bar reads it as it is now. A change to a provider's
   state re-fires no bar by itself.
+  **Live equals the fill, end to end** (ENC-1845). With all four kinds read as
+  of the bar's own last event, ENC-1823's second known limit is retired: a
+  straggler's field (one the newer ticks lack) no longer leaks into the open
+  bar, and a re-fired closed bar no longer reads a field newer than itself —
+  for raw fields, builtins, computer writes and as-of providers alike.
+  `tests/dispatch/LiveEqualsFillGateTest.cpp` pins it: the same ticks through
+  one real Dispatcher, live with stragglers inside the lateness (one feed and
+  two feed connections, one lagging) and in event-time order, under
+  `BucketTime` and (stragglers inside the open bar) `Interval`; the merged
+  bars are identical and the fill equals an oracle computed from the ticks.
+  It goes red when any one slice's mechanism is reverted.
   Limits of these slices: pre-epoch event times are not covered. (A lookback lives as long as its declarer and a key's versions are
   capped: ENC-1870.)
   `Interval` stamps no
