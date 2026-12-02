@@ -242,11 +242,21 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   a later event already sampled the bucket, its output is unchanged and
   nothing fires. The bound is `latenessMs` on the node, exactly as for
   `TumblingWindow` (default one period; older is dropped and counted in
-  `window.late_dropped`). A multi-field pull child reads the store as it is
-  when the straggler arrives, so its *other* fields may be newer than the
-  bucket — exact for the field the straggler carries. The store keeps values by
-  arrival, so a straggler's field that later ticks do not carry is also what
-  the **open** bucket's next sample reads (as before ENC-1823). `Interval` stamps no
+  `window.late_dropped`). **Every sample reads each field as of the bucket's
+  own last event time** (ENC-1841, Nick's ruling 2026-12-01: live equals the
+  fill). `BucketTime` declares its lateness as a lookback on its pull child,
+  and the `AtomicStore` keeps that key's raw-field versions by event time for
+  that long. A straggler changes the as-of answer of every bar whose last event
+  lies between it and the key's next version, so for a pull child **each of
+  those kept bars re-fires**, oldest first (its own bucket also when it is that
+  bucket's newest event), and the open bucket's pending sample is re-taken. A
+  push child keeps ENC-1823's rule. Limits of this first slice: builtin
+  atomics, `IEventComputer` writes and providers are still read latest-arrival
+  (ENC-1842, ENC-1843, ENC-1844); a straggler that carries the sampled field
+  but not the clock's field reaches no clock, so it re-fires nothing; a
+  lookback is never withdrawn and its versions are bounded only by tick rate
+  × lateness (ENC-1869, ENC-1870); pre-epoch event times are not covered.
+  `Interval` stamps no
   bucket, so it has no key to re-emit under: there a late value still joins
   the open bucket without moving its clock or its time backwards.
 
@@ -255,6 +265,25 @@ pulse carries none. Both carry the bucket's latest event time. `Interval`'s
 grid is epoch-aligned too: a start-relative grid would move with wherever a
 replay began. The cost of no look-ahead is one store read per value rather than
 per period. Neither owns a thread or needs a pool.
+
+**An `Interval`'s output may not be joined with another window's (ENC-1857).**
+A join (`Pack`, `Aggregate`) pairs window outputs by bucket key. With no key it
+can take an `Interval`'s value only as its latest, and which bucket that is
+depends on when the Interval's clock last moved. On another clock (an `Interval`
+behind its own `Listener`) it may already have closed bucket N+1 when the other
+window hands N on: look-ahead. On the same clock it is N or N-1 by input order.
+The build refuses such a join wherever the values meet. That includes a store read
+at an `Interval`'s pulse (a join inside its child) beside another window. Use
+`BucketTime` for every window input of the join, on one period. Values from one
+`Interval` only still build: a join inside its child that reads only the
+store, or two `Ref`s to one `Interval` binding. Two `Interval`s of one period
+on one clock are refused too, although they would pair correctly. The check
+cannot see that they share a clock, and on different clocks the same shape
+reads ahead. `Interval` stays unkeyed on purpose (ENC-1823): `BucketTime` is the
+keyed timer. Whether a window type is keyed is read from its output-key
+declaration. A plugin window that builds through `tree::pulseChildDeps` and
+`tree::markWindowHandsOut` is paired by key when it declares an event-time key,
+and treated as an `Interval` when it declares none.
 
 ### Resource caps
 

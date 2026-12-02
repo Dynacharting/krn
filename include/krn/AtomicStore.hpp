@@ -3,6 +3,8 @@
 #include "StreamValue.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -37,6 +39,82 @@ public:
                 const std::vector<std::pair<std::string, ArgType>>& fields);
 
   std::optional<ArgType> get(const std::string& streamKey, const std::string& field) const;
+
+  // ── ENC-1841: AS OF AN EVENT TIME (chart-fill SPEC D-g, history = live) ───
+  //
+  // A bar reads each field as of ITS OWN last event time (Nick, 2026-12-01),
+  // so a live bar that took a straggler equals the bar an L1 fill — which
+  // replays in event-time order — computes. A latest-ARRIVAL slot cannot answer
+  // that: a straggler's field that newer ticks do not carry would be what the
+  // open bar reads, and a re-fired closed bar would read fields written after
+  // it.
+  //
+  // So a key that a clock reader DECLARED a lookback on (`declareLookback`;
+  // `BucketTime` does it for its pull child, through `INode::
+  // declareAsOfLookback`) keeps event-time-ordered VERSIONS, back as far as
+  // the lookback from its newest version, plus the newest version older than
+  // that (the value in force at the cutoff). Among equal event times the later
+  // arrival wins, which is the fill's tie-break too. Only `getAsOf` reads the
+  // versions: `get` and `snapshot` still return the latest ARRIVAL for every
+  // key, and `AtomicAccessor` asks for a time only when a bucketing clock
+  // declared a lookback on it — so a tree with no bucketing clock reads
+  // exactly what it read before, whatever its neighbours declared. The
+  // retention costs tick rate x lookback versions per declared key; an
+  // in-order write is an append and pruning pops from the front. A
+  // declaration is never withdrawn (like `declareRead`). An
+  // UNTIMED write (`set` / `setBatch`, or a timed one with event time 0)
+  // collapses a declared key to that one value, in force at every time: that
+  // is exactly today's behaviour for writers that do not yet carry event time
+  // (builtin atomics, `IEventComputer` writes — ENC-1842, ENC-1843).
+  //
+  // Known limits: (1) the retention is measured from the KEY's newest version.
+  // A clock driven by a stream that lags the key's own writer by more than the
+  // lookback reads the oldest kept version, which may be newer than it asked
+  // for (never nothing). (2) A key that already held a value when it was
+  // declared keeps that value as its base version at the value's own event
+  // time (every write records it); an untimed value is in force at every
+  // time. Older history than that value was never kept.
+
+  /// Timed write: `value` in force from `eventTimeNs`. Event time 0 means
+  /// untimed (see `set`). Same cap semantics as `set`.
+  void setAt(const std::string& streamKey, const std::string& field, ArgType value,
+             std::int64_t eventTimeNs);
+
+  /// `setBatch` with every field timed at `eventTimeNs` (0 = untimed).
+  void setBatchAt(const std::string& streamKey,
+                  const std::vector<std::pair<std::string, ArgType>>& fields,
+                  std::int64_t eventTimeNs);
+
+  /// The value in force at `eventTimeNs`: for a declared key, the newest
+  /// version at or before it; for an undeclared key, or event time 0, `get`.
+  /// Empty when the key is missing, or when a declared key had no version yet
+  /// at that time
+  /// — `*keyExists` (optional) tells the two apart, so a caller does not fall
+  /// back to another source for a key that exists but had no value then.
+  std::optional<ArgType> getAsOf(const std::string& streamKey, const std::string& field,
+                                 std::int64_t eventTimeNs,
+                                 bool* keyExists = nullptr) const;
+
+  /// Keep versions of `(streamKey, field)` back `lookbackNs` (>= 0) from its
+  /// newest. The widest declaration wins; it never shrinks. May precede the
+  /// key's first write. A key that already holds a value keeps it as its
+  /// base version.
+  void declareLookback(const std::string& streamKey, const std::string& field,
+                       std::int64_t lookbackNs);
+
+  /// The end of the as-of range a timed write at `sinceNs` changed: the time
+  /// of the key's next version after it, or INT64_MAX when none. `sinceNs`
+  /// itself when the key holds no version at exactly `sinceNs` (nothing at
+  /// that time changed it). INT64_MAX for an undeclared or missing key
+  /// (unknown, so conservative). A bucketing clock re-fires only the bars
+  /// whose last event falls in [sinceNs, end).
+  std::int64_t asOfChangedUntil(const std::string& streamKey, const std::string& field,
+                                std::int64_t sinceNs) const;
+
+  /// Diagnostics for tests: the declared lookback (-1 when none) and how many
+  /// versions a key holds (1 for an undeclared key that has a value).
+  std::int64_t lookbackNs(const std::string& streamKey, const std::string& field) const;
+  std::size_t versionCount(const std::string& streamKey, const std::string& field) const;
 
   /// ENC-1486 — DIAGNOSTIC FULL ENUMERATION of everything the store holds, as
   /// `(streamKey, field, value)` triples sorted by key then field.
@@ -124,7 +202,26 @@ public:
   std::vector<std::pair<std::string, std::string>> readKeys() const;
 
 private:
-  using FieldMap = std::unordered_map<std::string, ArgType>;
+  // ENC-1841. `value` is what `get` returns: the latest arrival for an
+  // undeclared or declared key alike: the latest ARRIVAL. `versions` is
+  // empty unless the key is declared (`lookbackNs >= 0`); then it is sorted
+  // by event time, `kUntimed` marking an untimed write. `pruned`: some
+  // version older than the lookback was dropped since the last untimed write.
+  struct Slot {
+    ArgType      value;
+    std::int64_t lookbackNs{-1};
+    bool         pruned{false};
+    // The event time of `value` (0: untimed), kept for every key so that a
+    // later declaration turns the value it finds into a timed base version.
+    std::int64_t valueEventNs{0};
+    std::deque<std::pair<std::int64_t, ArgType>> versions;
+  };
+  using FieldMap = std::unordered_map<std::string, Slot>;
+
+  // Under `_mutex` (unique). Return null when a cap refuses a new key.
+  Slot* slotForWrite(const std::string& streamKey, const std::string& field);
+  Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
+  static void write(Slot& s, ArgType value, std::int64_t eventTimeNs);
 
   mutable std::shared_mutex _mutex;
   // ENC-1340: writer-starvation guard. `std::shared_mutex` on libstdc++ is a
@@ -140,6 +237,9 @@ private:
   std::unordered_map<std::string, FieldMap> _data;
   std::size_t _maxStreamKeys{0};         // 0 = unlimited
   std::size_t _maxFieldsPerStreamKey{0}; // 0 = unlimited
+  // ENC-1841: declared lookbacks, including for keys not written yet. Under
+  // `_mutex`.
+  std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> _lookbacks;
 
   // ENC-1627. Guarded by `_readsMutex` until `_readsSealed`; immutable after.
   mutable std::mutex _readsMutex;

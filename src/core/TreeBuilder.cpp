@@ -31,6 +31,7 @@
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"
 #include "krn/nodes/Switch.hpp"
+#include "krn/engine/Fillability.hpp"
 
 // Runtime deps
 #include "krn/AtomicStore.hpp"
@@ -741,6 +742,22 @@ public:
   // it makes them hand on; nothing reaches the fan-in's downstream directly.
   bool withholdsValue() const noexcept override { return true; }
 
+  // ENC-1764: a fan-in (`Aggregate`, `Pack`) is built behind this node, so it
+  // is what the warm-up ledger records under the fan-in's type. Satisfied
+  // only when every root that reports is; `nullopt` when none reports.
+  std::optional<bool> warmupSatisfied() const noexcept override {
+    if (stopping_.load(std::memory_order_acquire)) return std::nullopt;
+    std::optional<bool> out;
+    for (const auto& r : roots_) {
+      if (!r) continue;
+      const auto s = r->warmupSatisfied();
+      if (!s) continue;
+      if (!*s) return false;
+      out = true;
+    }
+    return out;
+  }
+
   void onValue(const krn::StreamValue& sv) override {
     // The clock tick. Empty for every fan-in whose inputs are all Listeners
     // (45 of the 52 `node`+`pipeline` corpus entries), which is exactly the
@@ -775,6 +792,20 @@ public:
   // them; they keep `onValue` exactly as it is.
   bool samplesAtClock() const noexcept override {
     return anyTargetSamplesAtClock_;
+  }
+
+  // ENC-1841: a clock hop binds its targets at the clock's event time, so the
+  // clock's lookback reaches each target it binds.
+  void declareAsOfLookback(std::int64_t lookbackNs) override {
+    for (const auto& w : clockTargets_)
+      if (auto t = w.lock(); t && t->samplesAtClock()) t->declareAsOfLookback(lookbackNs);
+  }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
+    std::int64_t until = sinceNs;
+    for (const auto& w : clockTargets_)
+      if (auto t = w.lock(); t && t->samplesAtClock())
+        until = std::max(until, t->asOfChangedUntil(sinceNs));
+    return until;
   }
 
   std::function<void()> bindAtClock(const krn::StreamValue& sv) override {
@@ -1115,6 +1146,12 @@ public:
   bool bindAdvancesClock() const noexcept override {
     return head_->bindAdvancesClock();
   }
+  void declareAsOfLookback(std::int64_t lookbackNs) override {   // ENC-1841
+    head_->declareAsOfLookback(lookbackNs);
+  }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
+    return head_->asOfChangedUntil(sinceNs);
+  }
   // ENC-1850: a value handed to the head reaches every later stage through
   // the stage before it, never through a clock. So a later stage that reads
   // the store reads when its predecessor delivers, not at the clock — and so
@@ -1270,7 +1307,11 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
       "specs/2026-09-20-krn-join-correctness section 5 Q3).");
 
   if (const auto* builder = krn::engine::NodeTypeRegistry::find(type)) {
-    return (*builder)(v, defaultStreamKey, deps, downstream);
+    auto node = (*builder)(v, defaultStreamKey, deps, downstream);
+    // ENC-1764: the one place every JSON-built node passes, so recording here
+    // covers plugin types with no change to their builders.
+    if (deps.warmup) deps.warmup->record(type, v, node);
+    return node;
   }
   throw std::runtime_error("TreeBuilder: unknown node type '" + type + "'");
 }
@@ -1285,6 +1326,33 @@ HistoryBound historyBoundFor(const Deps& deps, const rapidjson::Value& spec) {
     if (it != deps.historyBounds->end()) return it->second;
   }
   return {};
+}
+
+// ENC-1857 — see TreeBuilder.hpp. Whether a window stamps a bucket key is
+// read from its type's output-key declaration (an event-time key); no
+// declaration, one naming no event-time key (`Interval`), or one that throws
+// is unkeyed, which only refuses more.
+bool windowStampsBucket(const std::string& type, const rapidjson::Value& spec) {
+  auto decl = krn::engine::NodeTypeRegistry::outputKeysDeclaration(type);
+  if (!decl) return false;
+  try {
+    for (const auto& k : decl(spec)) if (k.eventTime) return true;
+  } catch (...) {}
+  return false;
+}
+
+void markWindowHandsOut(const Deps& deps, const std::string& type,
+                        const rapidjson::Value& spec) {
+  if (deps.handOut) deps.handOut->markLate({&spec, !windowStampsBucket(type, spec)});
+}
+
+Deps pulseChildDeps(const Deps& deps, const std::string& type,
+                    const rapidjson::Value& spec) {
+  Deps child = deps;
+  child.underPulse   = true;
+  child.pulseOrigin  = &spec;
+  child.pulseUnkeyed = !windowStampsBucket(type, spec);
+  return child;
 }
 
 // ENC-1851: `copy` is a deep copy of `orig` (rapidjson keeps member order), so
@@ -1714,8 +1782,9 @@ namespace {
 // ingress thread — the inline-the-DAG design `INode::samplesAtClock`'s
 // adjacency rule exists to refuse — so the tree is refused instead.
 //
-// The refusal has its own type so the GroupSplit probe, which swallows a
-// child that does not build, can still surface it at build time.
+// The refusal has its own type so it reads as one at the throw sites. (The
+// GroupSplit probe used to re-throw only this type; since ENC-1863 it
+// re-throws every build error — see `probeChildClock`.)
 class LookAheadRefused final : public std::invalid_argument {
 public:
   using std::invalid_argument::invalid_argument;
@@ -1805,8 +1874,11 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 //
 //   BucketTime, Interval  LATE: marks its handOut. Withholds (the value only
 //                         moves its clock). Its child is driven by its pulse:
-//                         built `underPulse`.
-//   TumblingWindow        LATE: marks its handOut. Withholds (bucket N waits
+//                         built `underPulse`. Each late mark names the
+//                         window it came from, and whether that window
+//                         stamps no bucket (Interval; read from the type's
+//                         output-key declaration) — ENC-1857.
+//   TumblingWindow       LATE: marks its handOut. Withholds (bucket N waits
 //                         for N+1's first value).
 //   Listener              ORIGINATES current values (its own clock's ticks):
 //                         marks its handOut current, even inside a window's
@@ -1840,10 +1912,6 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 // all read at the pulse. Not this rule: two windows of different grids in one
 // tree (`resolveOutputKeys`), and a window re-firing a closed bucket for a
 // straggler, which samples the store as it is at the straggler.
-void markHandsOutLate(const krn::tree::Deps& deps) {
-  if (deps.handOut) deps.handOut->markLate();
-}
-
 void markHandsOutCurrent(const krn::tree::Deps& deps) {
   if (deps.handOut) deps.handOut->markCurrent();
 }
@@ -1854,8 +1922,11 @@ void markHandsOutCurrent(const krn::tree::Deps& deps) {
 void markClockDriven(const krn::tree::Deps& deps,
                      const std::shared_ptr<krn::INode>& head) {
   if (!head || head->withholdsValue()) return;
-  if (deps.underPulse) markHandsOutLate(deps);
-  else                 markHandsOutCurrent(deps);
+  if (!deps.underPulse) markHandsOutCurrent(deps);
+  // ENC-1857: a pulse of unknown origin (a type that set `underPulse` without
+  // `pulseChildDeps`) is unkeyed: that can only refuse more.
+  else if (deps.handOut)
+    deps.handOut->markLate({deps.pulseOrigin, deps.pulseUnkeyed || !deps.pulseOrigin});
 }
 
 // The `Deps` for one input of a fan-in: a fresh mark that feeds the fan-in's.
@@ -1894,15 +1965,91 @@ void checkJoin(const krn::tree::JoinCensus::Join& j) {
     "(ENC-1854).");
 }
 
+// ENC-1857 / chart-fill D-f, D-k, D-g — a join over late inputs pairs them by
+// bucket key: Pack keeps each field's values per `bucketStartMs` and assembles
+// bucket N's record from every field's value for N. A window that stamps no
+// bucket (`Interval`) gives the join nothing to pair by, so the join takes its
+// LATEST value, and which bucket that is depends on when its clock last moved:
+//   * on another clock (an Interval behind its own Listener) it may already
+//     have closed bucket N+1 when the other window hands N on — look-ahead.
+//     The ticket's repro read bar 0 as 1035004 where it is 1035003;
+//   * on the same clock it is N or N-1 by the join's input order (a 1 s
+//     Interval beside a 60 s BucketTime read bar 0 as 1035002), and bar N's
+//     keyed record can carry bar N-1's value under N's key, corrected only by
+//     an unkeyed record no keyed consumer files under N.
+// Refused, whatever the clocks: put every window input of a join on a window
+// that stamps its bucket (BucketTime instead of Interval). The keyed form on
+// another grid is already refused by the output-key flow (two event-time keys
+// in one output).
+//
+// What is NOT refused: values from ONE unkeyed window only — a join inside an
+// Interval's child whose inputs all read at its pulse, or two Refs to one
+// Interval binding. They are that window's bucket, together. (Pack's
+// combineLatest can still emit one record pairing a field's bucket N with
+// another's N-1 before the second field lands; that is Pack's unkeyed
+// behaviour, not a clock skew, and not this rule.)
+//
+// ACCEPTED OVER-REFUSAL: two Intervals of one period on ONE clock emit what the
+// single-Interval forms above emit, but the check is structural and cannot
+// see that two windows share a clock — on different clocks the same shape
+// reads ahead. Refused all the same; one Interval around the join, or
+// BucketTime for each input, builds.
+[[noreturn]] void throwUnkeyedWindowInJoin(const std::string& type,
+                                           const std::string& unkeyed,
+                                           const std::string& other) {
+  const std::string where = (unkeyed == other)
+    ? "input '" + unkeyed + "' receives values from a window that stamps no "
+      "bucket key ('Interval') and from another window"
+    : "input '" + unkeyed + "' is handed on by a window that stamps no bucket "
+      "key ('Interval'), beside input '" + other + "', handed on by another window";
+  throw LookAheadRefused(type + ": " + where + ". A join pairs window outputs "
+    "by bucket key; with no key it can only take the unkeyed window's latest "
+    "value, whose bucket depends on when that window's clock last moved and on "
+    "the join's input order: on another clock, a bucket after bar N "
+    "(look-ahead, chart-fill D-f); on the same clock, N or N-1, filed under the "
+    "wrong key (D-k, D-g). Refused rather than approximated (ENC-1857): use "
+    "'BucketTime' (the same event-time timer, stamped with its bucket) for "
+    "every window input of the join, on one period, or put the whole join "
+    "inside one Interval's child with store reads only.");
+}
+
+void checkUnkeyedWindowInJoin(const krn::tree::JoinCensus::Join& j) {
+  if (j.inputs.size() < 2) return;   // one input: nothing to pair
+  std::size_t lateInputs = 0;
+  for (const auto& [name, mark] : j.inputs)
+    if (mark && mark->late) ++lateInputs;
+  if (lateInputs < 2) return;   // beside a current value: checkJoin's (ENC-1854)
+  for (const auto& [uName, uMark] : j.inputs) {
+    if (!uMark) continue;
+    for (const auto& u : uMark->lateFrom) {
+      if (!u.unkeyed) continue;
+      for (const auto& [oName, oMark] : j.inputs) {
+        if (!oMark) continue;
+        for (const auto& o : oMark->lateFrom) {
+          if (o.origin == u.origin) continue;
+          throwUnkeyedWindowInJoin(j.type, uName, oName);
+        }
+      }
+    }
+  }
+}
+
 void checkJoins(const krn::tree::JoinCensus& c) {
-  for (const auto& j : c.joins) checkJoin(j);
+  for (const auto& j : c.joins) {
+    checkJoin(j);
+    checkUnkeyedWindowInJoin(j);   // ENC-1857
+  }
 }
 
 // A fan-in's inputs are built: check it now, or once every `Let` producer is
 // built when a build-wide census is collecting.
 void recordJoin(const krn::tree::Deps& deps, krn::tree::JoinCensus::Join j) {
-  if (deps.joins) deps.joins->joins.push_back(std::move(j));
-  else            checkJoin(j);
+  if (deps.joins) {
+    deps.joins->joins.push_back(std::move(j));
+  } else {
+    checkJoin(j);
+    checkUnkeyedWindowInJoin(j);   // ENC-1857
+  }
 }
 
 // What a GroupSplit's probe child is built into. It answers the clock
@@ -1931,13 +2078,32 @@ private:
 // built from the same JSON and has the same shape, so build ONE in a sandbox —
 // its own store, a pool-less Dispatcher of its own, no strand — ask it, and
 // shut it down. Nothing it builds touches the request's store, Dispatcher or
-// downstream (`ProbeDownstream`). A child that does not build probes as "not a
-// hop", which is what it was before; the real build for a key then throws
-// where it always did.
+// downstream (`ProbeDownstream`).
+//
+// ENC-1863 (chart-fill SPEC §2.7 B, D-o): A CHILD THAT DOES NOT BUILD REFUSES
+// THE SPLIT, WITH THE CHILD'S OWN MESSAGE. The per-key build runs later, when
+// the key's first value arrives: at the clock a throw is logged and binds
+// nothing, and on delivery it unwinds into whatever delivered the value
+// (`src/nodes/GroupSplit.cpp`). Either way the client gets no error and the
+// key emits nothing. The probe used to re-throw only the look-ahead refusals and
+// swallow the rest, so a bad `latenessMs` (B1, B2), a timer on a timer's bind
+// path (B3), a bad `by`, a wrong arity or an unknown node type in a child all
+// built silently. Every key's child is built from the same JSON, so a child
+// that cannot build here cannot build for any key — the only input the probe
+// does not share with a per-key build is the key itself, and the probe stands
+// a placeholder in for a blank one (below) so a child that reads its key from
+// the split is not refused for having none. The sandbox (its own store, a
+// pool-less Dispatcher, no strand) is not an input any builder refuses on.
 krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpec,
                                             const std::string&          defaultStreamKey,
                                             const krn::tree::Deps&      deps,
                                             std::shared_ptr<krn::INode> downstream) {
+  // A per-key build uses the arriving value's symbol, falling back to the
+  // default only for an empty one. With no default in scope (a `buildOne` with
+  // an empty key) the probe still needs a key, or a child `Listener` with no
+  // `streamKey` would refuse here and build fine for every real key.
+  const std::string probeKey =
+    blank(defaultStreamKey) ? std::string("<GroupSplit probe>") : defaultStreamKey;
   krn::AtomicStore probeStore;
   krn::Dispatcher  probeDisp(/*threadPool=*/nullptr, &probeStore);
   krn::tree::Deps probeDeps = deps;
@@ -1956,16 +2122,13 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
 
   krn::GroupSplit::ChildClock out;
   std::shared_ptr<krn::INode> probe;
-  try {
-    probe = krn::tree::buildOne(childSpec, defaultStreamKey, probeDeps,
-                                std::make_shared<ProbeDownstream>(downstream));
-  } catch (const LookAheadRefused&) {
-    // ENC-1852: every key's child would be refused the same way, at run time,
-    // where nothing reports it. Refuse the split at build instead.
-    throw;
-  } catch (...) {
-    return out;
-  }
+  // ENC-1852, ENC-1863: every key's child would be refused the same way, at
+  // run time, where nothing reports it. Refuse the split at build instead —
+  // any error, not only a look-ahead one. A failed probe leaves nothing in the
+  // request's census or hand-out marks (they are merged only below), and what
+  // it subscribed is on its own Dispatcher, gone with this frame.
+  probe = krn::tree::buildOne(childSpec, probeKey, probeDeps,
+                              std::make_shared<ProbeDownstream>(downstream));
   if (probe) {
     out.samplesAtClock    = probe->samplesAtClock();
     out.bindAdvancesClock = probe->bindAdvancesClock();
@@ -1973,7 +2136,7 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
     if (deps.handOut) {
-      if (probeMark->late)    deps.handOut->markLate();
+      for (const auto& f : probeMark->lateFrom) deps.handOut->markLate(f);   // ENC-1857
       if (probeMark->current) deps.handOut->markCurrent();
     }
     if (deps.joins)
@@ -1995,6 +2158,10 @@ namespace krn {
 void registerBuiltinNodeTypes() {
   using krn::engine::NodeTypeRegistry;
   using krn::engine::NodeBuilderFn;
+
+  // ENC-1764: each builtin's replayable / history-depth declaration for chart
+  // fill, kept beside these registrations (src/engine/Fillability.cpp).
+  krn::engine::registerBuiltinFillDeclarations();
 
   NodeTypeRegistry::registerNodeType("Listener",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
@@ -2044,8 +2211,8 @@ void registerBuiltinNodeTypes() {
 
       auto child = downstream;
       if (v.HasMember("child")) {
-        tree::Deps childDeps = deps;
-        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
+        // ENC-1854: driven by this timer's pulse; ENC-1857: from this timer.
+        const tree::Deps childDeps = tree::pulseChildDeps(deps, "Interval", v);
         child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
       }
 
@@ -2059,7 +2226,7 @@ void registerBuiltinNodeTypes() {
         refuseReadBehindClock("Interval", child, downstream, deps);
         auto node = std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
-        markHandsOutLate(deps);   // ENC-1854
+        tree::markWindowHandsOut(deps, "Interval", v);   // ENC-1854, ENC-1857
         return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
@@ -2086,8 +2253,8 @@ void registerBuiltinNodeTypes() {
 
       auto child = downstream;
       if (v.HasMember("child")) {
-        tree::Deps childDeps = deps;
-        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
+        // ENC-1854: driven by this timer's pulse; ENC-1857: from this timer.
+        const tree::Deps childDeps = tree::pulseChildDeps(deps, "BucketTime", v);
         child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
       }
 
@@ -2100,7 +2267,7 @@ void registerBuiltinNodeTypes() {
         auto node = std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));
-        markHandsOutLate(deps);   // ENC-1854
+        tree::markWindowHandsOut(deps, "BucketTime", v);   // ENC-1854, ENC-1857
         return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
@@ -2125,7 +2292,7 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
       refuseReadAfterWindow(downstream, deps);   // ENC-1852
-      markHandsOutLate(deps);                    // ENC-1854
+      tree::markWindowHandsOut(deps, "TumblingWindow", v);   // ENC-1854, ENC-1857
 
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
           downstream,
@@ -2665,8 +2832,8 @@ void registerBuiltinNodeTypes() {
   // Tee fans each incoming value out to every output subtree, unchanged. Each
   // entry of "outputs" is built as an independent subtree terminating in the
   // shared `downstream`, so a Tee taps one upstream value into N parallel
-  // branches. The data-plane multi-downstream primitive underpinning
-  // let-bindings (ENC-647) and Switch (ENC-650).
+  // branches. It owns (and shuts down) every branch it built; a Let's Ref
+  // fan-out is a Tee over BORROWED outputs, which it never shuts (ENC-1837).
   NodeTypeRegistry::registerNodeType("Tee",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
@@ -2837,7 +3004,7 @@ void registerBuiltinNodeTypes() {
   // Ref taps a named let-binding (ENC-647). It registers its downstream as a
   // consumer of the binding in the active scope and returns a no-op stub — the
   // binding's producer (built by the enclosing Let) fans its values into this
-  // downstream via a Tee. Errors if used outside a Let or naming an unknown
+  // downstream via a borrowing Tee (ENC-1837). Errors if used outside a Let or naming an unknown
   // binding.
   NodeTypeRegistry::registerNodeType("Ref",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
@@ -2870,8 +3037,9 @@ void registerBuiltinNodeTypes() {
   // tree into a reuse DAG. Shape: {"type":"Let","bindings":{name:<producer>},
   // "body":<subtree-with-Refs>}. Two passes: (1) build the body under a fresh
   // scope so Refs register their consumers; (2) for each referenced binding,
-  // build its producer ONCE feeding a Tee over its consumers (or the lone
-  // consumer directly). Unreferenced bindings are not built. Producers see the
+  // build its producer ONCE feeding a Tee over its consumers (or the
+  // lone consumer directly). The consumers are borrowed, so the fan-out never
+  // shuts them down (ENC-1837). Unreferenced bindings are not built. Producers see the
   // OUTER scope only, so sibling bindings can't reference each other — no
   // cycles, preserving the bounded/total invariant.
   NodeTypeRegistry::registerNodeType("Let",
@@ -2915,9 +3083,11 @@ void registerBuiltinNodeTypes() {
         if (consumers.size() == 1) {
           sink = consumers.front();
         } else {
-          auto tee = std::make_shared<Tee>(consumers);
-          roots.push_back(tee);  // own the Tee (a Listener producer holds it weakly)
-          sink = tee;            // lifecycle, NOT a clock target (ENC-1290)
+          // Borrowed consumers: a Tee over Outputs::Borrowed, so tearing the Let
+          // down never shuts a node the Let did not build (ENC-1837).
+          auto fan = std::make_shared<Tee>(consumers, Tee::Outputs::Borrowed);
+          roots.push_back(fan);  // own the fan-out (a Listener producer holds it weakly)
+          sink = fan;            // lifecycle, NOT a clock target (ENC-1290)
         }
 
         // ENC-1852: what reads after the producer is what reads at or after
