@@ -1556,6 +1556,12 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
 
   std::shared_ptr<krn::INode> midHead = terminal;
 
+  // ENC-1852: what reads after `midHead`, moved up one stage per build. The
+  // terminal is the last node; nothing is after it.
+  Deps midDeps = deps;
+  midDeps.downstreamReads      = readsWhenHanded(terminal);
+  midDeps.afterDownstreamReads = false;
+
   // The pipeline, built tail-first. `midHead` stays `terminal` when absent.
   const char* pipeKeys[] = {"pipeline", "stages"};
   for (const char* k : pipeKeys) {
@@ -1565,10 +1571,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       for (size_t i = arr.Size(); i > 0; --i) {
         curDown = buildOne(arr[static_cast<rapidjson::SizeType>(i - 1)],
                            streamKey,
-                           deps,
+                           midDeps,
                            curDown);
         keepAlive.push_back(curDown);
         ours.push_back(curDown);
+        midDeps = feeding(midDeps, curDown);
       }
       midHead = curDown;
       break;
@@ -1577,7 +1584,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
 
   // The `node` subtree, upstream of whatever the pipeline left in `midHead`.
   if (rq.HasMember("node") && rq["node"].IsObject()) {
-    midHead = buildOne(rq["node"], streamKey, deps, midHead);
+    midHead = buildOne(rq["node"], streamKey, midDeps, midHead);
     keepAlive.push_back(midHead);
     ours.push_back(midHead);
   }
