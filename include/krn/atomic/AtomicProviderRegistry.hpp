@@ -74,7 +74,7 @@ public:
   // under it as a raw field: with no declaration it is refused as undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn) {
     std::lock_guard<std::mutex> lk(mx());
-    map()[ns] = Provider{ std::move(fn), {} };
+    map()[ns] = Resolvers{ std::move(fn), {} };
     fills().erase(ns);
     providerNamespaces().insert(ns);
   }
@@ -92,11 +92,13 @@ public:
   // step. An empty `asOf` registers a provider with no as-of resolve; an
   // empty `fill` leaves the namespace undeclared. Replacing a namespace
   // replaces both functions: a re-registration without `asOf` has none.
+  // `fill` has no default on purpose: with one, `registerNamespace(ns, fn,
+  // {})` would be ambiguous with the fill overload above.
   static void registerNamespace(const std::string& ns, ProviderFn fn,
                                 AsOfProviderFn asOf,
-                                engine::ComponentFillFn fill = {}) {
+                                engine::ComponentFillFn fill) {
     std::lock_guard<std::mutex> lk(mx());
-    map()[ns] = Provider{ std::move(fn), std::move(asOf) };
+    map()[ns] = Resolvers{ std::move(fn), std::move(asOf) };
     if (fill) fills()[ns] = std::move(fill);
     else      fills().erase(ns);
     providerNamespaces().insert(ns);
@@ -279,7 +281,7 @@ public:
   }
 
 private:
-  struct Provider {
+  struct Resolvers {
     ProviderFn     fn;
     AsOfProviderFn asOf;   // ENC-1844; empty = no as-of resolve
   };
@@ -292,7 +294,7 @@ private:
 
     // Copy the provider function under lock, then call outside lock
     // to avoid blocking all concurrent resolves while one provider executes.
-    Provider p;
+    Resolvers p;
     {
       std::lock_guard<std::mutex> lk(mx());
       auto it = map().find(ns);
@@ -324,8 +326,8 @@ private:
     static std::unordered_set<std::string> instance;
     return instance;
   }
-  static std::unordered_map<std::string, Provider>& map() {
-    static std::unordered_map<std::string, Provider> instance;
+  static std::unordered_map<std::string, Resolvers>& map() {
+    static std::unordered_map<std::string, Resolvers> instance;
     return instance;
   }
   static std::mutex& mx() {

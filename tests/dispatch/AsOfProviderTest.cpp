@@ -82,7 +82,8 @@ public:
             const std::int64_t ms = t / kMsNs - kT0Ms;
             calls->asOfMs.push_back(ms);
             return static_cast<double>(ms);
-          });
+          },
+          engine::ComponentFillFn{});
     } else {
       AtomicProviderRegistry::registerNamespace(ns_, std::move(plain));
     }
@@ -324,7 +325,8 @@ TEST(AsOfProvider, RegistryResolvesAsOfOnlyWithATimeAndAnAsOfResolve) {
   // Replacing a namespace replaces both resolves: no as-of resolve survives.
   AtomicProviderRegistry::registerNamespace(
       ns, [](const std::string&, const std::string&) { return 1.0; },
-      [](const std::string&, const std::string&, std::int64_t) { return 2.0; });
+      [](const std::string&, const std::string&, std::int64_t) { return 2.0; },
+      engine::ComponentFillFn{});
   EXPECT_TRUE(AtomicProviderRegistry::hasAsOf(ns));
   AtomicProviderRegistry::registerNamespace(
       ns, [](const std::string&, const std::string&) { return 4.0; });
@@ -336,8 +338,14 @@ TEST(AsOfProvider, RegistryResolvesAsOfOnlyWithATimeAndAnAsOfResolve) {
       ns, [](const std::string&, const std::string&) { return 4.0; },
       [](const std::string&, const std::string&, std::int64_t) -> double {
         throw std::out_of_range("older than kept");
-      });
+      },
+      engine::ComponentFillFn{});
   EXPECT_FALSE(AtomicProviderRegistry::tryResolveAsOf("BTC", key, kT0Ms * kMsNs).has_value());
+  // `{}` as the third argument still means "no fill declaration", unambiguously.
+  AtomicProviderRegistry::registerNamespace(
+      ns, [](const std::string&, const std::string&) { return 5.0; }, {});
+  EXPECT_FALSE(AtomicProviderRegistry::hasAsOf(ns));
+  EXPECT_EQ(AtomicProviderRegistry::tryResolve("BTC", key), 5.0);
   AtomicProviderRegistry::forgetNamespaceForTest(ns);
   EXPECT_FALSE(AtomicProviderRegistry::tryResolveAsOf("BTC", key, kT0Ms * kMsNs).has_value());
 }
