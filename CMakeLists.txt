@@ -490,6 +490,8 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/EventTimeWindowReplayTest.cpp
     tests/dispatch/ReSentBucketReplayTest.cpp
     tests/dispatch/JoinReSentBucketTest.cpp
+    tests/dispatch/HistoryBoundByLatenessTest.cpp
+    tests/dispatch/RollupLatenessTest.cpp
     tests/dispatch/TimerThroughTeeTest.cpp
     tests/dispatch/TimerThroughRouterTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp

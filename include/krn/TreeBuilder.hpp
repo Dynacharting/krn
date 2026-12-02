@@ -4,12 +4,14 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "krn/OutputKey.hpp"
 #include "krn/Span.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/nodes/EmitPolicy.hpp"
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/rt/Strand.hpp"
 #include "krn/rt/ThreadPool.hpp"
@@ -102,6 +104,12 @@ namespace tree {
     std::vector<Join> joins;
   };
 
+  // ENC-1851 — the bucket keys each history-keeping node (`Pack`, `Aggregate`,
+  // `Worker`) must keep for re-sends, by the address of its JSON spec, as the
+  // key flow computed them from the declared lateness upstream of it
+  // (`KeyFlowContext::boundHistory`).
+  using HistoryBounds = std::unordered_map<const rapidjson::Value*, HistoryBound>;
+
   // Dependencies needed to build a tree
   struct Deps {
     AtomicStore*      store      { nullptr };   // for AtomicAccessor
@@ -154,6 +162,12 @@ namespace tree {
     // GroupSplit children) sees the same policy. See krn/nodes/EmitPolicy.hpp.
     EmitPolicy emit { EmitPolicy::OnUpdate };
 
+    // ENC-1851 — set by `buildForRequest` from the key flow; sub-builds copy
+    // it, and a GroupSplit re-addresses it onto its copied child JSON. A node
+    // whose spec is not in it (a direct `buildOne`, or a plugin combinator
+    // whose sub-nodes the key flow does not visit) keeps only the safety cap.
+    std::shared_ptr<const HistoryBounds> historyBounds;
+
     // ENC-1852 / chart-fill SPEC D-f (no look-ahead) — what the builder knows
     // about the nodes AFTER the `downstream` a node is built into. Both are
     // relative to that `downstream`, and a sequential builder (`Chain`, the
@@ -190,6 +204,13 @@ namespace tree {
     bool underPulse { false };
   };
 
+  // ENC-1851: the bound recorded for `spec`, or the default (cap only).
+  HistoryBound historyBoundFor(const Deps& deps, const rapidjson::Value& spec);
+  // ENC-1851: records in `to` each bound `from` holds for a node of `orig`,
+  // against the matching node of `copy` (a deep copy of `orig`).
+  void readdressHistoryBounds(const HistoryBounds& from, const rapidjson::Value& orig,
+                              const rapidjson::Value& copy, HistoryBounds& to);
+
   // Result of buildForRequest – head plus the downstream chain.
   // `keepAlive` retains every pipeline node to prevent weak_ptr expiry.
   struct BuiltChain {
@@ -208,6 +229,10 @@ namespace tree {
   // an invalid key, on two differing declarations of one key, and on two
   // event-time keys. Builds nothing; `buildForRequest` calls it first.
   std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request);
+  // ENC-1851: also hands back each history-keeping node's bound, and refuses a
+  // tree whose declared lateness needs more than `kMaxHistoryKeys` of it.
+  std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request,
+                                           HistoryBounds* bounds);
 
   // Convenience alias for Worker functions
   using Fn = std::function<ArgType(Span<const ArgType>)>;
