@@ -327,14 +327,6 @@ private:
     return out;
   }
 
-  // A bucket's start in ns; saturates at INT64_MIN (keep everything).
-  std::int64_t bucketStartNs(std::int64_t idx) const noexcept {
-    std::int64_t ns = 0;
-    if (__builtin_mul_overflow(bucketStartMs(idx, periodMs_), std::int64_t{1'000'000}, &ns))
-      return kAsOfFloorUnset;
-    return ns;
-  }
-
   static std::function<void()> sequence(std::vector<std::function<void()>> steps) {
     if (steps.empty()) return {};
     if (steps.size() == 1) return std::move(steps.front());

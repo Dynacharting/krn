@@ -111,10 +111,19 @@ TEST(AsOfLookbackWithdraw, TheReproWithoutTeardownStopsAtTheCapAndCounts) {
   const auto after = util::MetricRegistry::instance().snapshotCounters();
   ASSERT_TRUE(after.contains("store.asof_versions_dropped"));
   EXPECT_GE(after.at("store.asof_versions_dropped") - metric0, 4'000.0);
-  // A time older than what the cap kept reads the oldest kept, never nothing.
-  auto old = rig.store.getAsOf("BTC", "vol", (kT0Ms + 10) * kMsNs);
-  ASSERT_TRUE(old.has_value());
-  EXPECT_EQ(std::get<double>(*old), 4'000.0);
+  // ENC-1871 (manager ruling): a time older than what the cap kept is
+  // answered UNKNOWN and counted — never the oldest kept (4,000), which is
+  // from after the time asked.
+  const std::uint64_t unknown0 = rig.store.asOfUnknownReads();
+  bool known = false;
+  auto old = rig.store.getAsOf("BTC", "vol", (kT0Ms + 10) * kMsNs, &known);
+  EXPECT_FALSE(old.has_value());
+  EXPECT_TRUE(known);
+  EXPECT_EQ(rig.store.asOfUnknownReads(), unknown0 + 1);
+  // The oldest kept time itself still reads exactly.
+  auto edge = rig.store.getAsOf("BTC", "vol", (kT0Ms + 4'000) * kMsNs);
+  ASSERT_TRUE(edge.has_value());
+  EXPECT_EQ(std::get<double>(*edge), 4'000.0);
   teardown(chain);
   EXPECT_EQ(rig.store.versionCount("BTC", "vol"), 1u);
 }

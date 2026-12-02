@@ -331,12 +331,16 @@ TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
   store.setAt("BTC", "vol", 4.0, 2000 * kMsNs);
   EXPECT_EQ(store.versionCount("BTC", "vol"), 2u);
   EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 1995 * kMsNs)), 3.0);
-  // A reader lagging by more than the lookback gets the oldest kept version
-  // (the documented limit), never silence.
+  // ENC-1871 (manager ruling: refuse, never approximate): a reader asking
+  // for a time whose version was pruned is answered UNKNOWN — empty, with the
+  // key known so no provider fills it in — and counted. Never the oldest
+  // kept version (3.0), which is newer than the time asked.
   known = false;
+  const std::uint64_t unknown0 = store.asOfUnknownReads();
   auto lag = store.getAsOf("BTC", "vol", 150 * kMsNs, &known);
-  ASSERT_TRUE(lag.has_value());
-  EXPECT_EQ(std::get<double>(*lag), 3.0);
+  EXPECT_FALSE(lag.has_value());
+  EXPECT_TRUE(known);
+  EXPECT_EQ(store.asOfUnknownReads(), unknown0 + 1);
 
   // An untimed write collapses the key to one version: today's behaviour.
   store.set("BTC", "vol", 8.0);
