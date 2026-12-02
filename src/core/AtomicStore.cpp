@@ -349,7 +349,7 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
   // ENC-1842: a derived key's version at `sinceNs` was recomputed with every
   // later one (a builtin over the history carries the change forward).
-  if (false && it->second.derived) return kForever;
+  if (it->second.derived) return kForever;
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
                              [](std::int64_t t, const auto& x) { return t < x.first; });
   return hi == v.end() ? kForever : hi->first;
