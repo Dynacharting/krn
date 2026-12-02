@@ -1139,3 +1139,89 @@ TEST(TimerBesideJoinInput, ATimerBindingJoinedOnlyWithTimersStillBuilds) {
         "b":{"type":"BucketTime","ms":60000,"child":
           {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}}})").c_str()));
 }
+
+// ===== SCRATCH (adversarial review; to be reverted) =====
+#include <iostream>
+namespace {
+void dump(const char* name, const Replay& r, std::size_t maxN = 14) {
+  std::cout << "=== " << name << ": ";
+  if (!r.buildError.empty()) {
+    std::cout << "REFUSED (" << (r.buildError.find("ENC-1854") != std::string::npos ? "1854" : "other")
+              << ") listeners=" << r.listenersAfterRefusal << " :: " << r.buildError.substr(0, 160) << "\n";
+    return;
+  }
+  std::cout << "BUILT, " << r.out.size() << " outs\n";
+  for (std::size_t i = 0; i < r.out.size() && i < maxN; ++i) {
+    const auto& o = r.out[i];
+    std::cout << "   v=" << static_cast<long long>(o.value)
+              << " bucket=" << (o.bucketStartMs ? (o.bucketStartMs - kT0Ms) : -1)
+              << " et=" << (o.eventTimeNs / kMsNs - kT0Ms) << "\n";
+  }
+}
+std::string R(const std::string& s) { return withBar(s); }
+}
+TEST(ScratchReview, Shapes) {
+  // S1 Tee mixing a window and a current read inside ONE join input
+  dump("S1 tee-mix in input a", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Tee","outputs":[
+          {"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}})").c_str()));
+  dump("S1b tee-mix, onBucketClose", replay(R(R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Tee","outputs":[
+          {"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}})").c_str()));
+  dump("S1c switch-mix", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Switch","select":1,"cases":[
+          {"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}}})").c_str()));
+  // S2 Listener as a window's child, beside a window
+  const std::vector<Tick> qfirst = {
+    {0}, {15'000}, {30'000}, {45'000},
+    {60'000, false, true},
+    {75'000}, {90'000}, {105'000}, {120'000}, {135'000}};
+  dump("S2 listener as timer child", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"BucketTime","ms":60000,"child":{"type":"Listener","streamKey":"BTC","field":"qty"}}}}})").c_str(), &qfirst));
+  // S3 Listener inside a join inside the window's child
+  dump("S3 listener in join in timer child", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
+      "a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}}})").c_str(), &qfirst));
+  dump("S3b same, onBucketClose", replay(R(R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
+      "a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}}})").c_str(), &qfirst));
+  // S8 Ref as a window's child (bypasses the window)
+  dump("S8 ref as timer child", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{"q":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+      "body":{"type":"Pack","fields":{
+        "b":{"type":"BucketTime","ms":60000,"child":{"type":"Ref","name":"q"}},
+        "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}}})").c_str()));
+  // S4 two periods
+  dump("S4 60s+120s onUpdate", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"BucketTime","ms":120000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}})").c_str()));
+  dump("S4b 60s+120s onBucketClose", replay(R(R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"BucketTime","ms":120000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}})").c_str()));
+  // S5 Interval (no key) + BucketTime, interval longer
+  dump("S5 bucket60 + interval120", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Interval","ms":120000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}})").c_str()));
+  // S6 lateness re-fire reading another field
+  const std::vector<Tick> strag = {
+    {0}, {15'000}, {30'000}, {45'000}, {60'000}, {75'000},
+    {50'000, true, false}, {90'000}, {105'000}, {120'000}};
+  dump("S6 lateness refire qty", replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"latenessMs":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}})", &strag));
+}
