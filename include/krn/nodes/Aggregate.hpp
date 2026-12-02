@@ -1,6 +1,8 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -57,6 +59,20 @@ namespace krn {
 //   * Emission order is DECLARED PORT ORDER, not arrival order. `inputs[0]`'s
 //     value is forwarded first, always. Before ENC-1291 the order was whatever
 //     order the values happened to arrive in.
+//   * KEYED VALUES ARE JOINED BY BUCKET KEY (ENC-1847, chart-fill SPEC D-g/
+//     D-h). A value carrying a bucket key (`bucketStartMs != 0`) goes into the
+//     tuple for THAT key, and the tuple for key K completes when every input
+//     has a value for K. A completed keyed tuple is kept: a later value for K
+//     (a window re-sending a closed bucket) replaces its slot and the tuple
+//     for K is emitted again, under K — never paired with another input's
+//     next bucket, and never lost under the next one. So a live run with a
+//     straggler merges to what a fill computes. A bucket that one input never
+//     emits completes no tuple (gaps are data problems first). Per join key
+//     the newest MAX_KEYS keys are kept; a value for an older key is dropped
+//     and counted in `aggregate.late_dropped`. Values with no bucket key keep
+//     the barrier above. A join mixing keyed and unkeyed inputs is refused at
+//     build (TreeBuilder's Aggregate key flow), since an unkeyed value has no
+//     bucket to pair with.
 //
 // WHAT THIS DELIBERATELY DOES NOT CHANGE (SPEC section 5 Q5, still open). A
 // completed tuple is still forwarded MEMBER BY MEMBER — one `onValue` per
@@ -141,13 +157,24 @@ public:
   static std::size_t pipelineEdgeValues() noexcept;
 
 private:
-  struct SymBuf {
+  struct Tuple {
     // Exactly `arity_` slots, one per declared input. Never grows.
     std::vector<std::optional<ArgType>> slots;
     std::size_t filled = 0;
   };
+  struct SymBuf : Tuple {
+    // ENC-1847: keyed values, one tuple per bucket key, kept after it
+    // completes so a re-sent bucket updates and re-emits its own tuple; and
+    // the newest key evicted (a value at or before it is too late).
+    std::map<std::int64_t, Tuple> byKey;
+    std::optional<std::int64_t>   horizon;
+  };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
+  // ENC-1847: bucket keys kept per join key — the reach of a re-send (the same
+  // reach as `Worker`'s MAX_ACC).
+  static constexpr std::size_t MAX_KEYS = 1000;
+  std::atomic<bool> warnedLate_{false};
 
   const std::size_t arity_;
   const JoinBy      by_;

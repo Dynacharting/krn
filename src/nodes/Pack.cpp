@@ -1,5 +1,7 @@
 #include "krn/nodes/Pack.hpp"
 #include "krn/util/Logger.hpp"
+#include "krn/util/Metrics.hpp"
+#include <iterator>
 #include <stdexcept>
 
 namespace krn {
@@ -37,8 +39,10 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   const std::string& joinKey =
       (by_ == JoinBy::None) ? outKey_ : sv.symbol;
 
-  Record rec;
+  const std::int64_t bucket = sv.bucketStartMs;   // 0 = no bucket key
+  std::vector<StreamValue> outs;
   std::shared_ptr<INode> ds;
+  bool late = false;
   {
     std::lock_guard<std::mutex> lk(mx_);
 
@@ -53,68 +57,150 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
           "Pack: max symbols reached, dropping", {{"symbol", sv.symbol}});
         return;
       }
-      it->second.latest.resize(names_.size());
-      if (emit_ == EmitPolicy::OnBucketClose)
-        it->second.stamp.resize(names_.size(), 0);
+      const std::size_t n = names_.size();
+      it->second.stamp.resize(n, 0);
+      it->second.unkeyed.resize(n);
+      it->second.byKey.resize(n);
+      it->second.floor.resize(n);
     }
 
     auto& st = it->second;
-    if (!st.latest[idx].has_value()) ++st.filled;
-    st.latest[idx] = ArgValue{sv.value};
-    // Stamp BEFORE the completeness check: the first bucket's leading fields
-    // arrive while the record is still incomplete.
-    if (emit_ == EmitPolicy::OnBucketClose) st.stamp[idx] = sv.bucketStartMs;
-
-    if (st.filled < names_.size()) return;   // not yet complete for this symbol
-
-    // ENC-1720 / SPEC D13 — onBucketClose: one complete record per bucket.
-    // The record is emitted only when EVERY field's latest value belongs to
-    // the arriving value's bucket, so it never mixes the previous bucket's
-    // trailing inputs with this bucket's leading ones. OnUpdate skips this
-    // block entirely, so its emission is exactly the pre-ENC-1720
-    // combineLatest.
-    //
-    // ENC-1762 / chart-fill SPEC D-g: a closed bucket is only LOGICAL. A late
-    // straggler that completes a set for a bucket already emitted — the same
-    // one or an older one — emits that bucket AGAIN. Nothing here remembers
-    // what was emitted, so nothing can refuse it; the re-emission leaves the
-    // Responder with a strictly higher watermark, and the consumer's per-key
-    // merge keeps it over the first.
-    if (emit_ == EmitPolicy::OnBucketClose) {
-      const std::int64_t bucket = sv.bucketStartMs;
-      bool unbucketed = (bucket == 0);
-      for (std::size_t i = 0; i < names_.size() && !unbucketed; ++i)
-        unbucketed = (st.stamp[i] == 0);
-      if (unbucketed) {
-        // Some field has no bucket basis — the arriving value or one already
-        // held: such a set can never share a bucket. Say so once rather than
-        // emitting nothing in silence.
-        if (!warnedUnbucketed_.exchange(true, std::memory_order_relaxed))
-          krn::util::logger().log(krn::util::LogLevel::Warn,
-            "Pack: emit onBucketClose but a field of a complete input set "
-            "carries no bucketStartMs; nothing is emitted (feed every field from a bucketed "
-            "source such as TumblingWindow or BucketTime)",
-            {{"symbol", sv.symbol}});
-        return;
+    const std::size_t n = names_.size();
+    // ENC-1847: a value for a bucket key older than every key kept cannot be
+    // joined with the other fields' values for its bucket any more.
+    late = bucket != 0 && st.horizon && bucket <= *st.horizon;
+    if (!late) {
+      const bool seen = st.stamp[idx] != 0 || st.unkeyed[idx] ||
+                        !st.byKey[idx].empty() || st.floor[idx];
+      if (!seen) ++st.filled;
+      // Stamp BEFORE the completeness check: the first bucket's leading
+      // fields arrive while the record is still incomplete.
+      st.stamp[idx] = bucket;
+      if (bucket == 0) {
+        st.unkeyed[idx] = ArgValue{sv.value};
+      } else {
+        st.byKey[idx][bucket] = ArgValue{sv.value};
+        st.keys.insert(bucket);
       }
-      for (std::size_t i = 0; i < names_.size(); ++i)
-        if (st.stamp[i] != bucket) return;   // bucket not complete yet
-    }
 
-    // Assemble the record from the latest per-field values, in declared order.
-    rec.fields.reserve(names_.size());
-    for (std::size_t i = 0; i < names_.size(); ++i)
-      rec.fields.push_back(RecordField{names_[i], *st.latest[i]});
-    ds = downstream_;
+      // The record under key `k` (nullopt: the latest record), or nothing if
+      // some field has no value for it.
+      auto recordAt = [&](std::optional<std::int64_t> k,
+                          bool exact) -> std::optional<Record> {
+        Record rec;
+        rec.fields.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+          const ArgValue* v = nullptr;
+          if (exact) {
+            auto f = st.byKey[i].find(*k);
+            if (f != st.byKey[i].end()) v = &f->second;
+          } else {
+            v = asOf(st, i, k);
+          }
+          if (!v) return std::nullopt;
+          rec.fields.push_back(RecordField{names_[i], *v});
+        }
+        return rec;
+      };
+
+      if (st.filled == n) {
+        // ENC-1720 / SPEC D13 — onBucketClose: one complete record per
+        // bucket, emitted only when EVERY field holds a value for the
+        // arriving value's bucket, so it never mixes two buckets' inputs.
+        //
+        // ENC-1762 / chart-fill SPEC D-g: a closed bucket is only LOGICAL. A
+        // late straggler that completes a set for a bucket already emitted —
+        // the same one or an older one — emits that bucket AGAIN, assembled
+        // from every field's value for THAT bucket (ENC-1847), and the
+        // Responder gives it a strictly higher watermark.
+        if (emit_ == EmitPolicy::OnBucketClose) {
+          bool unbucketed = (bucket == 0);
+          for (std::size_t i = 0; i < n && !unbucketed; ++i)
+            unbucketed = (st.stamp[i] == 0);
+          if (unbucketed) {
+            // Some field has no bucket basis — the arriving value or one
+            // already held: such a set can never share a bucket. Say so once
+            // rather than emitting nothing in silence.
+            if (!warnedUnbucketed_.exchange(true, std::memory_order_relaxed))
+              krn::util::logger().log(krn::util::LogLevel::Warn,
+                "Pack: emit onBucketClose but a field of a complete input set "
+                "carries no bucketStartMs; nothing is emitted (feed every field from a bucketed "
+                "source such as TumblingWindow or BucketTime)",
+                {{"symbol", sv.symbol}});
+          } else if (auto rec = recordAt(bucket, /*exact=*/true)) {
+            outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, bucket,
+                                       sv.eventTimeNs});
+          }
+        } else if (bucket == 0) {
+          // combineLatest (ENC-643): the latest record, under no key.
+          if (auto rec = recordAt(std::nullopt, /*exact=*/false))
+            outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, 0,
+                                       sv.eventTimeNs});
+        } else {
+          // ENC-1847 — OnUpdate, keyed: the record for this key, and for every
+          // later key whose record reads this field's value for it (up to the
+          // field's next key), since those records changed with it. In key
+          // order that is only this key: exactly combineLatest.
+          const auto& mine = st.byKey[idx];
+          auto next = mine.upper_bound(bucket);
+          for (auto k = st.keys.lower_bound(bucket); k != st.keys.end(); ++k) {
+            if (next != mine.end() && *k >= next->first) break;
+            if (auto rec = recordAt(*k, /*exact=*/false))
+              outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, *k,
+                                         sv.eventTimeNs});
+          }
+        }
+        if (!outs.empty()) ds = downstream_;
+      }
+
+      // Bound the kept keys (ENC-1847). The oldest key goes; each field
+      // keeps its value there as the as-of value of later keys it lacks.
+      while (st.keys.size() > MAX_KEYS) {
+        const std::int64_t oldest = *st.keys.begin();
+        for (std::size_t i = 0; i < n; ++i) {
+          auto f = st.byKey[i].find(oldest);
+          if (f == st.byKey[i].end()) continue;
+          st.floor[i] = std::move(f->second);
+          st.byKey[i].erase(f);
+        }
+        st.keys.erase(st.keys.begin());
+        st.horizon = oldest;
+      }
+    }
   }
 
-  // ENC-1280: a record is completed by the field that arrived last, so the
-  // record belongs to that field's bucket. Slots filled in earlier buckets
-  // are last-value-wins already — this does not make them older than they
-  // are, it dates the record by its completion.
-  // ENC-1760: dated by its completion too — the arriving field's event time.
-  if (ds) ds->onValue(StreamValue{joinKey, ArgType{std::move(rec)},
-                                  sv.bucketStartMs, sv.eventTimeNs});
+  if (late) {
+    krn::util::MetricRegistry::instance().increment("pack.late_dropped");
+    if (!warnedLate_.exchange(true, std::memory_order_relaxed))
+      krn::util::logger().log(krn::util::LogLevel::Warn,
+        "Pack: dropping a value for a bucket key older than every key it keeps "
+        "(more than MAX_KEYS keys back); counted in pack.late_dropped",
+        {{"symbol", sv.symbol}});
+    return;
+  }
+
+  // ENC-1280: a record belongs to the bucket it was assembled for. ENC-1760:
+  // dated by the arriving field's event time.
+  if (ds)
+    for (const auto& o : outs) ds->onValue(o);
+}
+
+const ArgValue* Pack::asOf(const SymState& st, std::size_t f,
+                           std::optional<std::int64_t> k) {
+  const auto& m = st.byKey[f];
+  if (!k) {
+    // The latest record: the field's most recent value, keyed (its greatest
+    // key) or not.
+    if (st.stamp[f] == 0) return st.unkeyed[f] ? &*st.unkeyed[f] : nullptr;
+    if (!m.empty()) return &m.rbegin()->second;
+    return st.floor[f] ? &*st.floor[f] : nullptr;
+  }
+  // Its value for the greatest key <= k; else for the greatest key evicted
+  // (always older than k); else its value with no key (a raw source).
+  auto it = m.upper_bound(*k);
+  if (it != m.begin()) return &std::prev(it)->second;
+  if (st.floor[f]) return &*st.floor[f];
+  return st.unkeyed[f] ? &*st.unkeyed[f] : nullptr;
 }
 
 void Pack::shutdown() noexcept {

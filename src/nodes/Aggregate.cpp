@@ -1,5 +1,6 @@
 #include "krn/nodes/Aggregate.hpp"
 #include "krn/util/Logger.hpp"
+#include "krn/util/Metrics.hpp"
 #include <stdexcept>
 #include <utility>
 
@@ -85,6 +86,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
 
   std::vector<ArgType> batch;
   std::shared_ptr<INode> p;
+  bool late = false;
   {
     std::lock_guard<std::mutex> lk(mx_);
     // Cap distinct symbol count to prevent unbounded map growth. Under
@@ -109,19 +111,53 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
     }
 
     auto& sb = it->second;
-    if (!sb.slots[portIndex].has_value()) ++sb.filled;
-    sb.slots[portIndex] = sv.value;          // last-value-wins within the tuple
+    const std::int64_t bucket = sv.bucketStartMs;
+    if (bucket != 0) {
+      // ENC-1847 — keyed: the tuple for THIS bucket key, kept once complete
+      // so a re-sent bucket updates and re-emits its own tuple.
+      late = sb.horizon && bucket <= *sb.horizon;
+      if (!late) {
+        auto& t = sb.byKey[bucket];
+        if (t.slots.empty()) t.slots.resize(arity_);
+        if (!t.slots[portIndex].has_value()) ++t.filled;
+        t.slots[portIndex] = sv.value;
+        if (t.filled == arity_) {
+          batch.reserve(arity_);
+          for (std::size_t i = 0; i < arity_; ++i) batch.push_back(*t.slots[i]);
+          p = parent_;
+        }
+        // Bound the kept keys: the oldest goes, and a value for it or an
+        // older key is too late from then on.
+        while (sb.byKey.size() > MAX_KEYS) {
+          sb.horizon = sb.byKey.begin()->first;
+          sb.byKey.erase(sb.byKey.begin());
+        }
+      }
+    } else {
+      if (!sb.slots[portIndex].has_value()) ++sb.filled;
+      sb.slots[portIndex] = sv.value;        // last-value-wins within the tuple
 
-    if (sb.filled < arity_) return;          // tuple not complete yet
+      if (sb.filled < arity_) return;        // tuple not complete yet
 
-    // Complete. Emit in DECLARED PORT ORDER, then reset the barrier.
-    batch.reserve(arity_);
-    for (std::size_t i = 0; i < arity_; ++i)
-      batch.push_back(std::move(*sb.slots[i]));
-    for (auto& s : sb.slots) s.reset();
-    sb.filled = 0;
+      // Complete. Emit in DECLARED PORT ORDER, then reset the barrier.
+      batch.reserve(arity_);
+      for (std::size_t i = 0; i < arity_; ++i)
+        batch.push_back(std::move(*sb.slots[i]));
+      for (auto& s : sb.slots) s.reset();
+      sb.filled = 0;
 
-    p = parent_;
+      p = parent_;
+    }
+  }
+
+  if (late) {
+    krn::util::MetricRegistry::instance().increment("aggregate.late_dropped");
+    if (!warnedLate_.exchange(true, std::memory_order_relaxed))
+      krn::util::logger().log(krn::util::LogLevel::Warn,
+        "Aggregate: dropping a value for a bucket key older than every key it "
+        "keeps (more than MAX_KEYS keys back); counted in aggregate.late_dropped",
+        {{"symbol", sv.symbol}});
+    return;
   }
 
   // Forward outside the lock to avoid holding it during downstream calls.
