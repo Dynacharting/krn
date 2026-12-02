@@ -494,6 +494,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/AsOfEventTimeTest.cpp
     tests/dispatch/AsOfBuiltinTest.cpp
     tests/dispatch/AsOfSharedBuiltinTest.cpp
+    ../_tmp/ENC-1882/review/ReviewTest.cpp
     tests/dispatch/AsOfSampledWriteTest.cpp
     tests/dispatch/AsOfLookbackWithdrawTest.cpp
     tests/dispatch/ReSentBucketReplayTest.cpp
