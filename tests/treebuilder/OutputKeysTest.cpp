@@ -383,6 +383,52 @@ TEST(OutputKeysTest, APluginTypeDeclaresKeysWithNoOtherChange) {
   shutdownAll(chain);
 }
 
+// ENC-1834: Worker, Pack and Aggregate key their state by the event-time
+// bucket alone and their outputs carry no other key, so a plugin's
+// non-event-time key reaching one is refused at subscribe — the ack would
+// otherwise promise a key no update frame can carry. The same key through a
+// one-value transform (Expr) is accepted; that is the control.
+TEST(OutputKeysTest, ANonTimeKeyIntoAWorkerOrJoinIsRefused) {
+  krn::registerBuiltinNodeTypes();
+  krn::registerBuiltinFunctions();
+  const std::string depth = uniqueType("DepthJ");
+  NodeTypeRegistry::registerNodeType(depth,
+    [](const rapidjson::Value&, const std::string&, const krn::tree::Deps&,
+       std::shared_ptr<krn::INode> downstream) { return downstream; });
+  NodeTypeRegistry::declareOutputKeys(depth, [](const rapidjson::Value&) {
+    OutputKey price;
+    price.name  = "price";
+    price.dtype = OutputKey::Dtype::Float64;
+    return std::vector<OutputKey>{OutputKey::eventTimeBucket(60000), price};
+  });
+  const std::string d = R"({"type":")" + depth + R"("})";
+
+  auto ok = parse(R"({"streamKey":"S","field":"px","pipeline":[)" + d +
+                  R"(,{"type":"Expr","expr":{"ref":"value"}}]})");
+  EXPECT_EQ(krn::tree::resolveOutputKeys(ok).size(), 2u);
+
+  const std::pair<const char*, std::string> refused[] = {
+    {"Worker", R"({"streamKey":"S","field":"px","pipeline":[)" + d +
+               R"(,{"type":"Worker","fn":"last"}]})"},
+    {"Pack", R"({"streamKey":"S","field":"px","node":{"type":"Pack","fields":{"a":)" + d +
+             R"(,"b":)" + d + "}}}"},
+    {"Aggregate", R"({"streamKey":"S","field":"px","node":{"type":"Aggregate","arity":2,"fn":"sum","inputs":[)" +
+                  d + "," + d + "]}}"},
+  };
+  for (const auto& [type, json] : refused) {
+    auto rq = parse(json);
+    try {
+      (void)krn::tree::resolveOutputKeys(rq);
+      ADD_FAILURE() << type << " accepted a non-event-time key it cannot carry";
+    } catch (const std::runtime_error& ex) {
+      const std::string m = ex.what();
+      EXPECT_NE(m.find(type), std::string::npos) << m;
+      EXPECT_NE(m.find("'price'"), std::string::npos) << m;
+      EXPECT_NE(m.find("ENC-1834"), std::string::npos) << m;
+    }
+  }
+}
+
 // Each declared key is held to treaty's per-key rules, so a bad declaration is
 // refused in krn rather than rejected downstream as a malformed schema.
 TEST(OutputKeysTest, InvalidDeclarationsAreRefused) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "krn/nodes/INode.hpp"
+#include "krn/OutputKey.hpp"
 #include "krn/server/RequestKey.hpp"
 #include "krn/StreamValue.hpp"
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace krn::nodes {
 
@@ -42,6 +44,28 @@ namespace krn::nodes {
 ///
 /// Computing it here, at the one point every output passes, means no node
 /// carries or merges it: a new node type needs no watermark code (P0).
+///
+/// KEY VALUES (ENC-1834, SPEC D-h, D-k, D-m, M8). `buildForRequest` hands the
+/// Responder the request's resolved output keys (`setOutputKeys`) — the list
+/// the `subscribed` ack reports — before any value can reach it. Every value
+/// the callback receives then carries in `keys` either
+///
+///   * the FULL key tuple: one entry per declared key, in the ack's order, each
+///     in the key's own units and dtype — the event-time key as INT64
+///     nanoseconds of event time, the others as their own nodes stamped them;
+///   * or nothing, when the tree declares no keys, or when a declared key has
+///     no valid value on this value. The second is a defect (a node that
+///     dropped a plugin's key, or a bucket at the 0 sentinel), never a
+///     silent wrong key: it is counted (`responder.key_missing`) and
+///     logged once per Responder naming the key, and the value still goes out
+///     with no `keyValues`, so a consumer that needs them refuses it loudly.
+///
+/// A key's value is found by name on `StreamValue::keys`. The event-time key
+/// falls back to `bucketStartMs * 1'000'000`, which is how the builtin windows
+/// stamp it (exact: their grids are whole milliseconds). A value whose arm does
+/// not match its key's dtype, or a non-finite FLOAT64, counts as missing. The
+/// values are always the FULL form: a COMPACT encoding is applied by the agent
+/// that packs records, from the declaration (SPEC D-m).
 class Responder : public INode {
 public:
     using SendFn = std::function<void(const krn::server::RequestKey&,
@@ -54,11 +78,18 @@ public:
     void onValue(const StreamValue& sv) override;
     void shutdown() noexcept override;
 
+    /// The request's resolved output keys, in the ack's order. Call before
+    /// any value reaches this Responder (`buildForRequest` does, before it
+    /// builds a node); it is not synchronised against `onValue`.
+    void setOutputKeys(std::vector<OutputKey> keys);
+
 private:
     std::atomic<bool> stopped_{false};
     std::mutex mx_;
     SendFn send_;
     krn::server::RequestKey key_;
+    std::vector<OutputKey> outKeys_;
+    std::atomic<bool> warnedMissing_{false};
 
     // Per-stream watermark state. `sendMx_` is held across the stamp AND the
     // send, so a stream's values reach the callback in watermark order even

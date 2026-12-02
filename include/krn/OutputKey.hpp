@@ -28,23 +28,9 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
+#include "krn/KeyValue.hpp"   // OutputKeyScalar
+
 namespace krn {
-
-// One value in a key's own units: the arm matching the key's dtype.
-struct OutputKeyScalar {
-  enum class Arm { Int64, Float64 };
-  Arm          arm { Arm::Int64 };
-  std::int64_t i64 { 0 };
-  double       f64 { 0.0 };
-
-  static OutputKeyScalar ofInt64(std::int64_t v) { return {Arm::Int64, v, 0.0}; }
-  static OutputKeyScalar ofFloat64(double v) { return {Arm::Float64, 0, v}; }
-
-  friend bool operator==(const OutputKeyScalar& a, const OutputKeyScalar& b) noexcept {
-    if (a.arm != b.arm) return false;
-    return a.arm == Arm::Int64 ? a.i64 == b.i64 : a.f64 == b.f64;
-  }
-};
 
 // treaty StreamKeyCompactForm: value = base + n * step, n carried as int32.
 struct OutputKeyCompact {
@@ -71,10 +57,11 @@ struct OutputKey {
 
   // The key a node that buckets on EVENT TIME declares (`BucketTime`,
   // `TumblingWindow`): `time`, ORDERED INT64 nanoseconds of event time, grid =
-  // the period, FULL encoding (the default, SPEC D-m). The bucket's value on an
-  // `update` frame is `bucketStartMs`; in this key's unit it is
-  // `bucketStartMs * 1'000'000`, which is exact because every such grid is a
-  // whole number of milliseconds.
+  // the period, FULL encoding (the default, SPEC D-m). These nodes stamp the
+  // bucket as `StreamValue::bucketStartMs`; the `Responder` puts it on the
+  // `update` frame's `keyValues` in this key's unit, `bucketStartMs *
+  // 1'000'000` ns, which is exact because every such grid is a whole number of
+  // milliseconds (ENC-1834).
   static OutputKey eventTimeBucket(std::int64_t periodMs);
 };
 

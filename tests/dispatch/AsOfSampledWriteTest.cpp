@@ -24,6 +24,7 @@
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/Responder.hpp"
+#include "krn/util/Metrics.hpp"
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <algorithm>
@@ -227,6 +228,70 @@ TEST(AsOfSampledWrite, AStragglerOnBothFieldsRefiresEachBarOnce) {
   const auto f = run(kVolBars, inEventTimeOrder(live));
   expectLiveEqualsFill(l, f);
   EXPECT_EQ(l.sends, 3u);
+}
+
+// ── ENC-1872: a sampled write older than every kept bar is counted ──────────
+//
+// The default lateness is one period. After px @150s the cutoff is 90s, so
+// minute 0 is no longer kept. A write @30s can never correct minute 0 live: it
+// is the same drop as a clock value past the bound, and is counted in
+// `window.late_dropped`, once per value. Before ENC-1872 the clock path
+// counted and the sampled-write path did not.
+
+namespace {
+double lateDroppedMetric() {
+  const auto c = util::MetricRegistry::instance().snapshotCounters();
+  auto it = c.find("window.late_dropped");
+  return it == c.end() ? 0.0 : it->second;
+}
+double lateDropsIn(const char* json, const std::vector<Tick>& ticks) {
+  const double before = lateDroppedMetric();
+  run(json, ticks);
+  return lateDroppedMetric() - before;
+}
+std::vector<Tick> pastMinuteZero(std::vector<Tick> stragglers) {
+  std::vector<Tick> t = {
+    bt(0,       {{"px", 10}, {"vol", 1}}),
+    bt(60'000,  {{"px", 11}, {"vol", 2}}),
+    bt(120'000, {{"px", 12}}),
+    bt(150'000, {{"px", 13}})};                 // cutoff 90s: minute 0 is gone
+  for (auto& s : stragglers) t.push_back(std::move(s));
+  t.push_back(bt(180'000, {{"px", 14}}));
+  return t;
+}
+} // namespace
+
+TEST(AsOfSampledWrite, AVolOnlyWriteOlderThanEveryKeptBarIsCounted) {
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"vol", 5}})})), 1.0)
+      << "a sampled write that cannot reach its own bar was dropped silently";
+}
+
+TEST(AsOfSampledWrite, ACrossSymbolWriteOlderThanEveryKeptBarIsCounted) {
+  std::vector<Tick> ticks = {eth(0, 1)};
+  for (auto& t : pastMinuteZero({eth(30'000, 5)})) ticks.push_back(std::move(t));
+  EXPECT_EQ(lateDropsIn(kEthVolBars, ticks), 1.0);
+}
+
+// Each path counts its own drop: a straggler that reaches the node both ways
+// (the store's watcher, then the late clock value) counts on each. A px-only
+// straggler reaches only the clock path, as before ENC-1872.
+TEST(AsOfSampledWrite, AStragglerOnBothFieldsIsCountedOnEachPath) {
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"px", 9}, {"vol", 5}})})),
+            2.0);
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"px", 9}})})), 1.0);
+}
+
+// The write path's rule is by bucket: a write into the oldest kept bar but
+// older than the clock path's cutoff (90s) still corrects that bar, so it is
+// no drop; the px at the same time is past the cutoff and is.
+TEST(AsOfSampledWrite, AWriteInTheOldestKeptBarBeforeTheCutoffIsNotCounted) {
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(70'000, {{"vol", 5}})})), 0.0);
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(70'000, {{"px", 9}})})), 1.0);
+}
+
+// A write in a bar still kept corrects that bar and is not a drop.
+TEST(AsOfSampledWrite, AWriteInAKeptBarIsNotCounted) {
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(100'000, {{"vol", 5}})})), 0.0);
 }
 
 // ── the store's watch contract ───────────────────────────────────────────────
