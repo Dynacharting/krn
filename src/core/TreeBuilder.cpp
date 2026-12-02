@@ -1818,24 +1818,6 @@ void registerBuiltinNodeTypes() {
             b.emplace_back(p, ctx.flow(arr[i], in, p));
           }
         }
-        if (keyedJoin) {
-          const std::string* keyed = nullptr;
-          const std::string* unkeyed = nullptr;
-          for (const auto& br : b) {
-            if (!keyed && !br.second.mayKeys.empty()) keyed = &br.first;
-            if (!unkeyed && br.second.keys.empty()) unkeyed = &br.first;
-          }
-          if (keyed && unkeyed)
-            throw std::runtime_error(
-              "buildForRequest: " + std::string(memberwiseType) + " at " + path +
-              " joins input " + *keyed + ", which carries a bucket key, with input " +
-              *unkeyed + ", which does not always carry one. It pairs keyed values "
-              "by bucket key, so that a re-sent bucket (chart-fill SPEC D-g) is "
-              "paired with the other inputs' values for the same bucket, and a "
-              "value with no key has no bucket to pair with. Refused rather than "
-              "approximated (ENC-1847): bucket every input on the same grid, or "
-              "use Pack, which carries an unkeyed field forward");
-        }
         if (std::strcmp(member, "cases") == 0) {   // Switch's fallback branch
           auto d = v.FindMember("default");
           if (d != v.MemberEnd())
