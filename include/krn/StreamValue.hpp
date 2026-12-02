@@ -186,8 +186,12 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 // clock's. A bucketing builtin (TumblingWindow, BucketTime) starts a fresh key
 // set, so it emits none here (SPEC M2: the last bucketing step decides the key).
 // The joins (Pack, Aggregate) and Worker key their state by `bucketStartMs`
-// alone and carry none: a plugin key that must survive one is refused at the
-// `Responder` as missing, loudly, rather than paired by the wrong key.
+// alone and carry none, so a tree that routes a non-event-time key into one is
+// refused at build (`KeyFlowContext::refuseNonTimeKeys`); a value that still
+// arrives without a declared key is refused at the `Responder`, loudly.
+// A plugin bucketing node that builds its output by copying its input
+// (`StreamValue out = sv;`) must reset `keys` too: a stale upstream entry
+// named like one of its own keys would be taken as that key's value.
 //
 // The event-time key needs no entry: the `Responder` derives its value from
 // `bucketStartMs`. At the `Responder` this member is REWRITTEN, like

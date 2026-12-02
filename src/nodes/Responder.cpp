@@ -78,8 +78,8 @@ void Responder::onValue(const StreamValue& sv) {
                 if (!warnedMissing_.exchange(true, std::memory_order_relaxed))
                     krn::util::logger().log(krn::util::LogLevel::Warn,
                         "Responder: a declared output key has no value on this "
-                        "output; it is sent with no keyValues (a join or Worker "
-                        "does not carry a non-event-time key)",
+                        "output; it is sent with no keyValues (a node on its "
+                        "path did not carry the key)",
                         { {"key", k.name}, {"streamKey", sv.symbol} });
                 break;
             }
