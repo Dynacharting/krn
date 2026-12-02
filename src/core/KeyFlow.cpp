@@ -8,6 +8,7 @@
 
 #include "krn/TreeBuilder.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
+#include "krn/nodes/EventTimeGrid.hpp"
 
 namespace krn {
 
@@ -374,8 +375,17 @@ KeyFlowState KeyFlowContext::ref(const std::string& name, const std::string& pat
 namespace tree {
 
 std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request) {
+  return resolveOutputKeys(request, nullptr);
+}
+
+std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request,
+                                         HistoryBounds* bounds) {
   if (!request.IsObject()) return {};
   KeyFlowContext ctx;
+  struct Out {   // hand the bounds over on every return path
+    KeyFlowContext& c; HistoryBounds* b;
+    ~Out() { if (b) *b = c.historyBounds(); }
+  } out{ctx, bounds};
   // The head Listener emits raw values: nothing is keyed yet. Then the `node`
   // subtree, then the pipeline stages in order — the composed chain of
   // ENC-1290 — reading the pipeline exactly as `buildForRequest` picks it: the

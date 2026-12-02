@@ -1373,7 +1373,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // ENC-1763 / chart-fill SPEC D-k — the output keys the tree's bucketing
   // nodes declare, resolved and validated. STRUCTURAL like the checks around
   // it: a tree with two event-time keys is refused before any node is built.
-  std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq);
+  // ENC-1851: the same walk bounds each history-keeping node by the declared
+  // lateness upstream of it, and refuses a tree that needs more than the cap.
+  auto bounds = std::make_shared<HistoryBounds>();
+  std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq, bounds.get());
+  depsWithStrand.historyBounds = std::move(bounds);
 
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
@@ -1751,6 +1755,8 @@ void registerBuiltinNodeTypes() {
         KeyFlowState out;
         out.memberwiseAt = in.memberwiseAt;
         out.mayKeys      = in.mayKeys;
+        out.reach        = in.reach;          // ENC-1851, with mayKeys
+        out.reachUnknown = in.reachUnknown;
         out.refTags      = in.refTags;
         return out;
       });
@@ -1843,7 +1849,16 @@ void registerBuiltinNodeTypes() {
     };
     NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs", "Tee"));
     NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases", nullptr));
-    NodeTypeRegistry::declareKeyFlow("Aggregate", arrayBranches("inputs", "Aggregate"));
+    // ENC-1851: an Aggregate keeps one tuple per bucket key for re-sends, so
+    // its kept keys are bounded by the lateness its inputs reach it with.
+    NodeTypeRegistry::declareKeyFlow("Aggregate",
+      [inner = arrayBranches("inputs", "Aggregate")](
+          const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+          const std::string& path) {
+        KeyFlowState out = inner(v, in, ctx, path);
+        ctx.boundHistory(v, out, /*keyedOnly=*/true, "Aggregate", path);
+        return out;
+      });
 
     // ENC-1840 — the nodes that keep ONE contribution per bucket key (chart-
     // fill D-g: a re-sent bucket replaces its earlier view) refuse member-wise
@@ -1858,9 +1873,10 @@ void registerBuiltinNodeTypes() {
         return ctx.declared(v, path);
       });
     NodeTypeRegistry::declareKeyFlow("Worker",
-      [](const rapidjson::Value&, const KeyFlowState& in, KeyFlowContext&,
+      [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
         KeyFlowContext::refuseMemberwise(in, "Worker", path);
+        ctx.boundHistory(v, in, /*keyedOnly=*/false, "Worker", path);   // ENC-1851
         return in;
       });
 
@@ -1878,7 +1894,9 @@ void registerBuiltinNodeTypes() {
         // reading one Let binding do not meet as separate values (refsMeet =
         // false). A field that is ITSELF member-wise still is: the Pack emits
         // one record per member, all under one key, so the mark is kept.
-        return ctx.merge(b, /*refsMeet=*/false);
+        KeyFlowState out = ctx.merge(b, /*refsMeet=*/false);
+        ctx.boundHistory(v, out, /*keyedOnly=*/true, "Pack", path);   // ENC-1851
+        return out;
       });
 
     // GroupSplit routes each value into a per-group child built from one

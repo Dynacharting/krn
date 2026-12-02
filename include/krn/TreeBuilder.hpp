@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "krn/OutputKey.hpp"
@@ -38,6 +39,12 @@ namespace tree {
     // Referenced binding name -> the consumer nodes that should receive it.
     std::map<std::string, std::vector<std::shared_ptr<INode>>> consumers;
   };
+
+  // ENC-1851 — the bucket keys each history-keeping node (`Pack`, `Aggregate`,
+  // `Worker`) must keep for re-sends, by the address of its JSON spec, as the
+  // key flow computed them from the declared lateness upstream of it
+  // (`KeyFlowContext::boundHistory`).
+  using HistoryBounds = std::unordered_map<const rapidjson::Value*, std::size_t>;
 
   // Dependencies needed to build a tree
   struct Deps {
@@ -90,7 +97,16 @@ namespace tree {
     // copy `Deps`, so every Pack in the DAG (Let bindings, fan-in inputs,
     // GroupSplit children) sees the same policy. See krn/nodes/EmitPolicy.hpp.
     EmitPolicy emit { EmitPolicy::OnUpdate };
+
+    // ENC-1851 — set by `buildForRequest` from the key flow; sub-builds copy
+    // it, and a GroupSplit re-addresses it onto its copied child JSON. A node
+    // whose spec is not in it (a direct `buildOne`, or a plugin combinator
+    // whose sub-nodes the key flow does not visit) keeps `kMaxHistoryKeys`.
+    std::shared_ptr<const HistoryBounds> historyBounds;
   };
+
+  // ENC-1851: the bound recorded for `spec`, or `kMaxHistoryKeys`.
+  std::size_t historyKeysFor(const Deps& deps, const rapidjson::Value& spec);
 
   // Result of buildForRequest – head plus the downstream chain.
   // `keepAlive` retains every pipeline node to prevent weak_ptr expiry.
@@ -110,6 +126,10 @@ namespace tree {
   // an invalid key, on two differing declarations of one key, and on two
   // event-time keys. Builds nothing; `buildForRequest` calls it first.
   std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request);
+  // ENC-1851: also hands back each history-keeping node's bound, and refuses a
+  // tree whose declared lateness needs more than `kMaxHistoryKeys` of it.
+  std::vector<OutputKey> resolveOutputKeys(const rapidjson::Value& request,
+                                           HistoryBounds* bounds);
 
   // Convenience alias for Worker functions
   using Fn = std::function<ArgType(Span<const ArgType>)>;
