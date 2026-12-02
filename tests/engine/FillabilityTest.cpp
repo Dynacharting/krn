@@ -583,10 +583,12 @@ TEST(FillabilityTest, UnplannableWarmupIsFlaggedNotSummed) {
   }
 }
 
-// ---- ENC-1764 interim refusals (Option 2), lifted by ENC-1839 ----
+// ---- ENC-1764 interim refusals (Option 2): the first is lifted by ENC-1839 ----
 
-// More than one history-holding node: each one is named.
-TEST(FillabilityTest, ChainedHistoryIsRefusedNamingEveryHistoryNode) {
+// More than one history-holding node used to be refused, each one named. Every
+// builtin history node now carries the warm/cold flag, so the same trees are
+// fillable (their exactness is tests/dispatch/WarmColdFlagTest.cpp).
+TEST(FillabilityTest, ChainedHistoryIsFillableOnceEveryHistoryNodeCarriesTheFlag) {
   ScopedComputers computers;
   struct Case { const char* json; std::vector<std::pair<std::string, std::string>> named; };
   const Case cases[] = {
@@ -612,12 +614,36 @@ TEST(FillabilityTest, ChainedHistoryIsRefusedNamingEveryHistoryNode) {
   for (const auto& c : cases) {
     auto rq = parse(c.json);
     const auto a = analyzeFill(rq, krn::util::Config{});
-    ASSERT_EQ(a.refusals.size(), c.named.size()) << c.json << describe(a);
-    for (std::size_t i = 0; i < c.named.size(); ++i) {
-      EXPECT_EQ(a.refusals[i].culprit, "node type '" + c.named[i].first + "'") << c.json;
-      EXPECT_EQ(a.refusals[i].path, c.named[i].second) << c.json;
-      EXPECT_NE(a.refusals[i].reason.find("ENC-1839"), std::string::npos);
-    }
+    EXPECT_TRUE(a.fillable()) << c.json << describe(a);
+  }
+}
+
+// ENC-1839: a history-holding node that does not carry the flag is refused,
+// alone or chained — a stateful node that copied its input's bit would pass a
+// result built from cold inputs as warm. Named, with the reason.
+TEST(FillabilityTest, HistoryNodeWithoutTheWarmColdFlagIsRefused) {
+  ScopedComputers computers;
+  for (const FillDeclaration& d :
+       {FillDeclaration::replayableWith(depth(60 * kSec, 0)),
+        FillDeclaration::replayableWith(depth(0, 5)),
+        FillDeclaration::replayableReportingWarmup()}) {
+    const auto plugin = registerPluginNode();
+    NodeTypeRegistry::declareFill(plugin, d);
+    auto rq = parse(R"({"streamKey":"S","field":"price","node":{"type":")" + plugin +
+                    R"("}})");
+    const auto a = analyzeFill(rq, krn::util::Config{});
+    ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+    EXPECT_EQ(a.refusals[0].culprit, "node type '" + plugin + "'");
+    EXPECT_EQ(a.refusals[0].path, "node");
+    EXPECT_NE(a.refusals[0].reason.find("warm/cold flag"), std::string::npos)
+        << a.refusals[0].reason;
+
+    // The same declaration with the flag is fillable.
+    const auto flagged = registerPluginNode();
+    NodeTypeRegistry::declareFill(flagged, FillDeclaration(d).trackingWarmth());
+    auto rq2 = parse(R"({"streamKey":"S","field":"price","node":{"type":")" + flagged +
+                     R"("}})");
+    EXPECT_TRUE(analyzeFill(rq2, krn::util::Config{}).fillable());
   }
 }
 
@@ -714,12 +740,32 @@ TEST(WarmupLedgerTest, AtomicAccessorIsWarmOnceItsKeyHasAValue) {
   EXPECT_TRUE(r.ledger->status().satisfied());
 }
 
-TEST(WarmupLedgerTest, WorkerIsWarmOnceItsAccumulatorIsFull) {
+// ENC-1839: warm once its NEXT output's window is full of warm values — the
+// newest kMaxAccumulated - 1 entries held, all warm, plus the next value.
+TEST(WarmupLedgerTest, WorkerIsWarmOnceItsNextWindowIsFull) {
   Replay r(R"({"streamKey":"S","field":"px",
                "pipeline":[{"type":"Worker","fn":"mean"}]})");
   ASSERT_EQ(r.ledger->tracked(), 1u);
-  for (std::size_t i = 0; i + 1 < krn::Worker::kMaxAccumulated; ++i)
+  for (std::size_t i = 0; i + 2 < krn::Worker::kMaxAccumulated; ++i)
     r.tick({{"px", static_cast<double>(i)}});
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#0"});
+  r.tick({{"px", 1.0}});
+  EXPECT_TRUE(r.ledger->status().satisfied());
+}
+
+// ENC-1839: a Worker fed by a cold Worker counts the cold values as cold, so it
+// is not warm when its own accumulator is merely full — only once the cold
+// values have aged out of it.
+TEST(WarmupLedgerTest, WorkerAfterAWorkerIsWarmOnlyOnWarmValues) {
+  Replay r(R"({"streamKey":"S","field":"px",
+               "pipeline":[{"type":"Worker","fn":"mean"},{"type":"Worker","fn":"mean"}]})");
+  ASSERT_EQ(r.ledger->tracked(), 2u);
+  const std::size_t n = krn::Worker::kMaxAccumulated;
+  for (std::size_t i = 0; i + 1 < n; ++i) r.tick({{"px", static_cast<double>(i)}});
+  // Both accumulators are full; the second holds the first's cold outputs.
+  // (The builder builds downstream first, so the second Worker is #0.)
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#0"});
+  for (std::size_t i = 0; i + 1 < n - 1; ++i) r.tick({{"px", 1.0}});
   EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#0"});
   r.tick({{"px", 1.0}});
   EXPECT_TRUE(r.ledger->status().satisfied());
@@ -790,7 +836,10 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
 // src/core/BuiltinFunctions.cpp). An entry can earn several kinds, so each
 // kind counts the entries that carry it:
 //   multi-stream (D-o) 23 · Dispatcher builtin 4 · Aggregate 52 ·
-//   chained history 63 · lazy builder over history 10 · fillable 167.
+//   lazy builder over history 10 · fillable 206.
+// ENC-1839 lifted the chained-history refusal (63 entries): the 39 of them
+// that carried no other refusal became fillable (167 + 39 = 206); the other
+// 24 keep their other refusals.
 TEST(FillabilityTest, CorpusVerdicts) {
   ScopedComputers computers;
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
@@ -810,17 +859,17 @@ TEST(FillabilityTest, CorpusVerdicts) {
       if (r.culprit == "request" && r.reason.find("multi-symbol") != std::string::npos) m = true;
       else if (r.culprit.rfind("Dispatcher builtin '", 0) == 0) b = true;
       else if (r.culprit == "node type 'Aggregate'") ag = true;
-      else if (r.reason.find("so does at least one other node") != std::string::npos) c = true;
+      else if (r.reason.find("so does at least one other node") != std::string::npos) c = true;   // gone
       else if (r.reason.find("builds its children lazily") != std::string::npos) l = true;
       else ADD_FAILURE() << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
     }
     multi += m; builtin += b; aggregate += ag; chained += c; lazy += l;
   }
-  EXPECT_EQ(fillable, 167);
+  EXPECT_EQ(fillable, 206);
   EXPECT_EQ(multi, 23);
   EXPECT_EQ(builtin, 4);
   EXPECT_EQ(aggregate, 52);
-  EXPECT_EQ(chained, 63);
+  EXPECT_EQ(chained, 0);
   EXPECT_EQ(lazy, 10);
 }
 

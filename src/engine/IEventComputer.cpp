@@ -1,6 +1,7 @@
 #include "krn/engine/IEventComputer.hpp"
 
 #include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
 #include "krn/Event.hpp"
 #include "krn/engine/JsonFieldSource.hpp"
 
@@ -11,12 +12,15 @@ void ComputeContext::setAt(const std::string& streamKey, const std::string& fiel
   if (!store) return;
   store->setBatchAt(streamKey, {{field, std::move(value)}}, eventTimeNs,
                     deferredWatchers);
+  // ENC-1839: the key is now a computer's, as warm as the computer writing it.
+  if (dispatcher) dispatcher->noteComputerWrite(streamKey, field, eventTimeNs);
 }
 
 void ComputeContext::setVersions(
     const std::string& streamKey, const std::string& field,
     const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions) const {
   if (!store || versions.empty()) return;
+  if (dispatcher) dispatcher->noteComputerWrite(streamKey, field, eventTimeNs);   // ENC-1839
   if (eventTimeNs == 0) {
     // Untimed, like an untimed raw field: the last value, in force at every
     // time. A last entry with no value writes nothing (nothing to remove

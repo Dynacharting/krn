@@ -45,7 +45,7 @@ void VectorReducer::onValue(const StreamValue& sv) {
     // for the canonical bar pipeline (SPEC D9). ENC-1834: the same for every
     // other key the value is for.
     ds->onValue(StreamValue{ sv.symbol, ArgType{out}, sv.bucketStartMs, sv.eventTimeNs,
-                             0, sv.keys });
+                             0, sv.keys, sv.warm });   // ENC-1839: carries the bit
   }
 }
 

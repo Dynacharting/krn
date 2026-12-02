@@ -187,9 +187,10 @@ public:
   //
   // MONOTONE: once true it stays true for the rest of the replay, so an
   // evaluator may also poll after x0 and start emitting where it turns true.
-  // Until ENC-1839, the walk refuses every tree in which a per-node answer
-  // could be wrong (two history nodes, Aggregate, GroupSplit over history),
-  // so a tree that reaches the ledger has at most one reporting node.
+  // ENC-1839: the answer is judged on the warm/cold bit, not on counts — a
+  // node is warm once the state its next output reads holds only warm values
+  // (a Worker fed by a cold Worker is not warm merely because it is full), so
+  // chained history answers correctly and the walk no longer refuses it.
   //
   // `nullopt` = this node does not report. For a node that declares
   // `reportsWarmup`, that is a defect the ledger surfaces, never "satisfied".

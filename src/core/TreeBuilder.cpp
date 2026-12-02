@@ -60,6 +60,16 @@ inline const char* expectType(const rapidjson::Value& v) {
   return v["type"].GetString();
 }
 
+// ENC-1839: an AtomicAccessor's sample is warm only when its key's value is
+// (Dispatcher::derivedWarmAt). No dispatcher: no gate, so every sample is cold.
+krn::AtomicAccessor::WarmGate warmGate(const krn::tree::Deps& deps) {
+  const krn::Dispatcher* d = deps.dispatcher;
+  if (!d) return {};
+  return [d](const std::string& sym, const std::string& field, std::int64_t t) {
+    return d->derivedWarmAt(sym, field, t);
+  };
+}
+
 inline std::string strOr(const rapidjson::Value& v,
                          const char*             k,
                          const std::string&      def = "") {
@@ -1418,7 +1428,8 @@ std::shared_ptr<krn::INode> buildSimple(const std::string&      streamKey,
     throw std::runtime_error("buildSimple: missing store");
 
   auto accessor =
-    std::make_shared<krn::AtomicAccessor>(streamKey, field, deps.store, terminal);
+    std::make_shared<krn::AtomicAccessor>(streamKey, field, deps.store, terminal,
+                                          warmGate(deps));
 
   // ENC-1761 (chart-fill D-f): the poll is every `pollMs` of EVENT time. The
   // returned head is the Interval, and the values the caller feeds it are what
@@ -2680,7 +2691,8 @@ void registerBuiltinNodeTypes() {
       if (field.empty())
         throw std::runtime_error("AtomicAccessor: missing 'field'");
 
-      return std::make_shared<AtomicAccessor>(streamKey, field, deps.store, downstream);
+      return std::make_shared<AtomicAccessor>(streamKey, field, deps.store, downstream,
+                                              warmGate(deps));
     });
 
   NodeTypeRegistry::registerNodeType("Worker",

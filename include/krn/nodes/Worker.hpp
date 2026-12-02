@@ -80,8 +80,11 @@ public:
   // depth for chart fill (ENC-1764, SPEC D-p).
   static constexpr std::size_t kMaxAccumulated = 1000;
 
-  // ENC-1764: warmed up once every symbol's accumulator is full — only then
-  // does `fn_` see the same window live would.
+  // ENC-1764, ENC-1839: warmed up once every symbol's newest MAX_ACC - 1
+  // entries are held AND warm — only then does `fn_`'s next window equal the
+  // one live would see. An output is warm by the same rule over its own
+  // window (MAX_ACC entries, all warm), so a Worker fed by a cold Worker or by
+  // a window's partial first bucket stays cold until those values age out.
   std::optional<bool> warmupSatisfied() const noexcept override;
   // ENC-1840: re-sent buckets dropped because their output window reached
   // back past the held history (see hold_).
@@ -115,8 +118,11 @@ private:
     std::vector<ArgType>      vals;
     std::vector<std::int64_t> keys;
     std::vector<std::int64_t> ets;
+    std::vector<char>         warm;   // ENC-1839: each entry's warm bit, parallel
     bool                      trimmed = false;   // anything ever dropped off the front
   };
+  // ENC-1839: true when [from, to) is a full MAX_ACC window of warm entries.
+  static bool windowWarm(const Acc& a, std::size_t from, std::size_t to);
   std::unordered_map<std::string, Acc> acc_;
 };
 

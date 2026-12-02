@@ -24,7 +24,8 @@ void Field::onValue(const StreamValue& sv) {
   // ENC-1280: carry the bar identity through unchanged — a projection does
   // not change which bucket the value belongs to (SPEC D9), nor any other key
   // it is for (ENC-1834).
-  ds->onValue(StreamValue{sv.symbol, *f, sv.bucketStartMs, sv.eventTimeNs, 0, sv.keys});
+  ds->onValue(StreamValue{sv.symbol, *f, sv.bucketStartMs, sv.eventTimeNs, 0, sv.keys,
+                          sv.warm});   // ENC-1839: carries the bit
 }
 
 void Field::shutdown() noexcept {

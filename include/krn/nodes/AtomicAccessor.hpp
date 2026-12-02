@@ -12,10 +12,19 @@ namespace krn {
 
 class AtomicAccessor final : public INode {
 public:
+  // ENC-1839 (chart-fill D-p, M4): whether the store value of a key at an
+  // event time is warm (Dispatcher::derivedWarmAt): a key an event computer
+  // writes holds a partial-history value until that computer's declared
+  // warm-up was ingested; a key no computer writes is a raw field, warm.
+  // Without a gate every sample is cold.
+  using WarmGate =
+      std::function<bool(const std::string&, const std::string&, std::int64_t)>;
+
   AtomicAccessor(std::string symbol,
                  std::string field,
                  AtomicStore* store,
-                 std::shared_ptr<INode> downstream);
+                 std::shared_ptr<INode> downstream,
+                 WarmGate derivedWarm = {});
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -49,6 +58,7 @@ private:
   std::string symbol_;
   std::string field_;
   AtomicStore* store_;
+  WarmGate derivedWarm_;   // ENC-1839
 
   std::atomic<bool> stopping_{false};
   std::atomic<bool> asOf_{false};   // ENC-1841

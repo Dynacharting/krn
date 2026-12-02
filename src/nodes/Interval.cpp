@@ -85,7 +85,8 @@ std::function<void()> Interval::bindAtClock(const StreamValue& clock) {
   // has no handler of its own: the sampler never lets a child's bind throw
   // into onTick.
   std::string err;
-  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, err);
+  auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs,
+                                 clock.warm, err);
   if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
       "Interval::bindAtClock: child exception", {{"err", err}});
