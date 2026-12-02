@@ -23,9 +23,9 @@ namespace krn::eventtime {
 
 // floor(eventTimeNs / period), with floor (not truncating) division so a
 // pre-epoch instant falls in the bucket that contains it. `periodMs` must be
-// positive: TreeBuilder refuses a non-positive period (and caps it at an
-// hour), and a directly-constructed node with one never fires. A period past
-// ~9.2e12 ms would overflow `periodNs`; nothing builds one.
+// positive: TreeBuilder refuses a non-positive period (and one past
+// `kMaxPeriodMs`, below), and a directly-constructed node with one never
+// fires. A period past ~9.2e12 ms would overflow `periodNs`; nothing builds one.
 inline std::int64_t bucketIndex(std::int64_t eventTimeNs,
                                 std::int64_t periodMs) noexcept {
   const std::int64_t periodNs = periodMs * 1'000'000;
@@ -110,5 +110,12 @@ struct Lateness {
 // nanoseconds once subtracted from an event time. A representation limit, not
 // a policy one (chart-fill D-r: no size limits in v1).
 inline constexpr std::int64_t kMaxLatenessMs = 4'000'000'000'000;   // ~126 years
+
+// ENC-1898: the largest window period (`ms` / `periodMs`) a node accepts, by
+// the same representation argument (`periodMs * 1'000'000` must not overflow,
+// nor a bucket start plus a period). Not a policy limit: a daily or weekly
+// candle is an ordinary period (chart-fill D-y, D-r). The one-hour cap this
+// replaces refused a 1d OHLC (ENC-1778).
+inline constexpr std::int64_t kMaxPeriodMs = kMaxLatenessMs;
 
 } // namespace krn::eventtime

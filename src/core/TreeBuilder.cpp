@@ -97,6 +97,27 @@ inline std::int64_t latenessMsOf(const rapidjson::Value& v, const char* who) {
   return l.GetInt64();
 }
 
+// ENC-1898 (chart-fill D-y, D-r): a window's PERIOD — `ms`, else `periodMs` —
+// read as an int64 for every window type and its key-flow / output-key
+// declarations alike, so they cannot disagree. Missing or not an integer => 0,
+// which the builders refuse as "positive ... required". There is no policy cap
+// (it was one hour, which refused a 1d candle); the only bound is the
+// representation limit `kMaxPeriodMs`, past which a period in ns would
+// overflow int64. The builders refuse a period past it by name.
+inline std::int64_t periodMsOf(const rapidjson::Value& v) {
+  for (const char* k : {"ms", "periodMs"}) {
+    auto it = v.FindMember(k);
+    if (it != v.MemberEnd() && it->value.IsInt64()) return it->value.GetInt64();
+  }
+  return 0;
+}
+
+inline void refusePeriodTooLarge(std::int64_t ms, const char* who, const char* key) {
+  if (ms > krn::eventtime::kMaxPeriodMs)
+    throw std::runtime_error(std::string(who) + ": '" + key + "' exceeds maximum (" +
+                             std::to_string(krn::eventtime::kMaxPeriodMs) + ")");
+}
+
 // ENC-1292 / SPEC specs/2026-09-20-krn-join-correctness D1 + section 5 Q3
 // (RULED) and Q6 — READ THE DECLARED JOIN KEY OF A FAN-IN NODE.
 //
@@ -2254,7 +2275,7 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+      const std::int64_t ms = periodMsOf(v);
       if (ms <= 0)
         throw std::runtime_error("Interval: positive 'ms' required");
       // ENC-1823: an Interval stamps no bucket, so it has no key to re-emit a
@@ -2262,9 +2283,7 @@ void registerBuiltinNodeTypes() {
       if (v.HasMember("latenessMs"))
         throw std::runtime_error("Interval: 'latenessMs' is not supported (an Interval "
           "stamps no bucket to re-emit under; use BucketTime)");
-      static constexpr int MAX_INTERVAL_MS = 3600000;
-      if (ms > MAX_INTERVAL_MS)
-        throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
+      refusePeriodTooLarge(ms, "Interval", "ms");   // ENC-1898
 
       auto child = downstream;
       if (v.HasMember("child")) {
@@ -2298,12 +2317,10 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+      const std::int64_t ms = periodMsOf(v);
       if (ms <= 0)
         throw std::runtime_error("BucketTime: positive 'ms' required");
-      static constexpr int MAX_BUCKET_MS = 3600000;
-      if (ms > MAX_BUCKET_MS)
-        throw std::runtime_error("BucketTime: 'ms' exceeds maximum (3600000)");
+      refusePeriodTooLarge(ms, "BucketTime", "ms");   // ENC-1898
 
       // Read before the child is built, so a bad bound leaks no Listener.
       const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
@@ -2342,12 +2359,10 @@ void registerBuiltinNodeTypes() {
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
-      int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+      const std::int64_t ms = periodMsOf(v);
       if (ms <= 0)
         throw std::runtime_error("TumblingWindow: positive 'periodMs' required");
-      static constexpr int MAX_TUMBLING_MS = 3600000;
-      if (ms > MAX_TUMBLING_MS)
-        throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
+      refusePeriodTooLarge(ms, "TumblingWindow", "periodMs");   // ENC-1898
       refuseReadAfterWindow(downstream, deps);   // ENC-1852
       tree::markWindowHandsOut(deps, "TumblingWindow", v);   // ENC-1854, ENC-1857
 
@@ -2365,8 +2380,8 @@ void registerBuiltinNodeTypes() {
   {
     const krn::engine::NodeOutputKeysFn eventTimeBucketKey =
       [](const rapidjson::Value& v) -> std::vector<OutputKey> {
-        const int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
-        if (ms <= 0 || ms > 3600000) return {};
+        const std::int64_t ms = periodMsOf(v);
+        if (ms <= 0 || ms > krn::eventtime::kMaxPeriodMs) return {};
         return {OutputKey::eventTimeBucket(ms)};
       };
     NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
@@ -2412,7 +2427,10 @@ void registerBuiltinNodeTypes() {
          const std::string& path) {
         // ENC-1853: its clock drops what is older than its own lateness, so a
         // re-send from a window upstream must reach no further back than that.
-        const std::int64_t ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        const std::int64_t ms = periodMsOf(v);
+        // ENC-1898: key flow runs before the builder, so refuse an over-limit
+        // period here, by name, before `ms * 1e6` can overflow.
+        refusePeriodTooLarge(ms, "BucketTime", "ms");
         KeyFlowContext::refuseShortLateness(in, v, ms * 1'000'000, "BucketTime", path);
         KeyFlowState pulse = ctx.declared(v, path);
         auto c = v.FindMember("child");
@@ -2542,9 +2560,10 @@ void registerBuiltinNodeTypes() {
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
         KeyFlowContext::refuseMemberwise(in, "TumblingWindow", path);
-        const std::int64_t ms = intOr(v, "ms", intOr(v, "periodMs", 0));
+        const std::int64_t ms = periodMsOf(v);
+        refusePeriodTooLarge(ms, "TumblingWindow", "periodMs");   // ENC-1898, as BucketTime
         KeyFlowContext::refuseMisalignedRollup(in, ms * 1'000'000, "TumblingWindow", path);
-        KeyFlowContext::refuseShortLateness(in, v, std::int64_t{ms} * 1'000'000,
+        KeyFlowContext::refuseShortLateness(in, v, ms * 1'000'000,
                                             "TumblingWindow", path);   // ENC-1853
         return ctx.declared(v, path);
       });

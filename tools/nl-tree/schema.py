@@ -97,7 +97,7 @@ Available atomic fields:
 ### Interval
 Periodic timer that triggers its child node every N milliseconds.
 ```json
-{"type": "Interval", "ms": <1..3600000>, "child": {...}}
+{"type": "Interval", "ms": <1..4000000000000>, "child": {...}}
 ```
 - Use for polling computed values at regular intervals
 - `child` is a node spec (typically AtomicAccessor)

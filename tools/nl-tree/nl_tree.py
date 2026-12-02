@@ -111,8 +111,8 @@ def validate_node(node: dict, depth: int = 0, path: str = "root") -> list[str]:
         ms = node.get("ms") or node.get("periodMs")
         if ms is None:
             errors.append(f"{path}: Interval requires 'ms'")
-        elif not isinstance(ms, (int, float)) or ms < 1 or ms > 3_600_000:
-            errors.append(f"{path}: Interval 'ms' must be 1..3600000")
+        elif not isinstance(ms, (int, float)) or ms < 1 or ms > 4_000_000_000_000:
+            errors.append(f"{path}: Interval 'ms' must be 1..4000000000000 (engine kMaxPeriodMs)")
         child = node.get("child")
         if child:
             errors.extend(validate_node(child, depth + 1, f"{path}.child"))
