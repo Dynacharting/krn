@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <set>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -2099,6 +2100,27 @@ private:
 // a placeholder in for a blank one (below) so a child that reads its key from
 // the split is not refused for having none. The sandbox (its own store, a
 // pool-less Dispatcher, no strand) is not an input any builder refuses on.
+//
+// ENC-1867 (chart-fill SPEC §2.7, D-o): ONE CHILD BUILDS IN THE PROBE AND
+// NEVER PER KEY — a pull read under store-write elision. The eliding
+// Dispatcher seals the store's read set on its first tick, and a per-key child
+// is built when its key's first value arrives, which is after that tick: its
+// `AtomicAccessor` asks to declare a read on a sealed set and throws, every
+// key, while the probe declares on its own sandbox store, which nothing seals.
+// So a child that declared ANY pull read in the probe refuses the split when
+// the request's Dispatcher elides (or the store is already sealed). The test is
+// the probe store's read set, not a list of node types: whatever declares a
+// read — `AtomicAccessor`, a plugin node — declares it there. A split nested
+// in the child is caught by its own probe, because the sandbox Dispatcher
+// carries the request's elision setting (it never ticks, so the setting
+// changes nothing else). Refused even when the read would happen to work: a
+// reader with a fixed `streamKey` that another branch already declared builds
+// per key and emits. That is a deliberate over-refusal: whether the child
+// works would depend on the rest of the tree, and for a reader keyed by the
+// split on which keys the data brings, so the split's own build could not
+// promise it (D-o: refuse, never approximate). Workaround: a `Listener`.
+// Not covered: a build with no Dispatcher in `deps` on a store an eliding
+// Dispatcher shares and has not yet sealed; no shipped builder does that.
 krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpec,
                                             const std::string&          defaultStreamKey,
                                             const krn::tree::Deps&      deps,
@@ -2109,8 +2131,16 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
   // `streamKey` would refuse here and build fine for every real key.
   const std::string probeKey =
     blank(defaultStreamKey) ? std::string("<GroupSplit probe>") : defaultStreamKey;
+  // ENC-1867: the request's split children are built after its store's read
+  // set can be sealed. Mirrored into the sandbox so a split nested in this
+  // child sees the same answer.
+  const bool elides =
+    (deps.dispatcher && deps.dispatcher->storeWriteElision()) ||
+    (deps.store && deps.store->readsSealed());
+  krn::util::Config probeCfg;
+  probeCfg.storeWriteElision = elides;
   krn::AtomicStore probeStore;
-  krn::Dispatcher  probeDisp(/*threadPool=*/nullptr, &probeStore);
+  krn::Dispatcher  probeDisp(/*threadPool=*/nullptr, &probeStore, probeCfg);
   krn::tree::Deps probeDeps = deps;
   probeDeps.store        = &probeStore;
   probeDeps.dispatcher   = &probeDisp;
@@ -2140,6 +2170,26 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.readsBehindClock  = probe->readsBehindClock();
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
+    if (elides) {
+      const auto reads = probeStore.readKeys();
+      if (!reads.empty()) {
+        std::set<std::string> names;
+        for (const auto& r : reads) names.insert(r.second);
+        std::string fields;
+        for (const auto& n : names) {
+          if (!fields.empty()) fields += ", ";
+          fields += "'" + n + "'";
+        }
+        throw std::runtime_error(
+          "GroupSplit: 'child' pull-reads the store (field " + fields + ") and "
+          "storeWriteElision is on. The child is built per key when that key's "
+          "first value arrives, after the first tick has sealed the store's read "
+          "set, so the read is not declared at build and a key whose read was "
+          "never declared emits nothing. Read the field with a 'Listener' inside "
+          "the child, or outside the split, or turn storeWriteElision off "
+          "(ENC-1867).");
+      }
+    }
     if (deps.handOut) {
       for (const auto& f : probeMark->lateFrom) deps.handOut->markLate(f);   // ENC-1857
       if (probeMark->current) deps.handOut->markCurrent();
