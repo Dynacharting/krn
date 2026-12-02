@@ -315,6 +315,11 @@ private:
     // later one too, so `asOfChangedUntil` answers "forever" for it.
     bool         derived{false};
     std::deque<std::pair<std::int64_t, ArgType>> versions;
+    // ENC-1882: derived only — sorted times a recompute left with NO value
+    // (every write there threw; the version before it is in force). Read by
+    // `asOfChangedUntil` alone, so a change that emptied a time still
+    // re-samples the bars after it. Trimmed with `versions`.
+    std::vector<std::int64_t> noValueAt;
   };
   using FieldMap = std::unordered_map<std::string, Slot>;
 
