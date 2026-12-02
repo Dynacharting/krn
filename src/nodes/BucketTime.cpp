@@ -77,12 +77,17 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
   // that much history to answer as of it.
   // ENC-1869: and watch what it reads, so a late write the clock never sees
   // (a quote-only straggler, another symbol's key) still re-samples bars.
+  // ENC-1871: the history is kept back from THIS clock (its floor: the start
+  // of the oldest bar it may still re-send), not from the read key's own
+  // newest version, which may run ahead of the clock by any amount.
   if (childSamplesAtClock_) {
     watcher_ = std::make_shared<Watcher>(this);
+    auto floor = std::make_shared<AsOfFloor>();
+    sampler_.setFloor(floor);
     try {
       child_->declareAsOfLookback(AsOfDemand{
           (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000,
-          watcher_});
+          watcher_, std::move(floor)});
     } catch (...) {
       // A partial declaration may have handed the watcher to someone who keeps
       // it strongly (GroupSplit, for children built later). This object never

@@ -496,6 +496,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/AsOfComputerTest.cpp
     tests/dispatch/AsOfSampledWriteTest.cpp
     tests/dispatch/AsOfLookbackWithdrawTest.cpp
+    tests/dispatch/AsOfClockAnchoredTest.cpp
     tests/dispatch/ReSentBucketReplayTest.cpp
     tests/dispatch/BucketTimeReFireSampleTest.cpp
     tests/dispatch/JoinReSentBucketTest.cpp

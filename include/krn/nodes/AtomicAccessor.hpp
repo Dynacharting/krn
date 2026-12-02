@@ -54,7 +54,8 @@ private:
   std::atomic<bool> asOf_{false};   // ENC-1841
   mutable std::mutex mx_;
   std::shared_ptr<INode> downstream_;
-  std::vector<std::int64_t> lookbacks_;   // ENC-1870: under mx_; withdrawn at shutdown
+  // ENC-1870: under mx_; withdrawn at shutdown. ENC-1871: with each floor.
+  std::vector<std::pair<std::int64_t, std::shared_ptr<const AsOfFloor>>> lookbacks_;
 };
 
 } // namespace krn
