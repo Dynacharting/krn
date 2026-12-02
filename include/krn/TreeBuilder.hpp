@@ -11,6 +11,7 @@
 #include "krn/Span.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/nodes/EmitPolicy.hpp"
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/rt/Strand.hpp"
 #include "krn/rt/ThreadPool.hpp"
@@ -44,7 +45,7 @@ namespace tree {
   // `Worker`) must keep for re-sends, by the address of its JSON spec, as the
   // key flow computed them from the declared lateness upstream of it
   // (`KeyFlowContext::boundHistory`).
-  using HistoryBounds = std::unordered_map<const rapidjson::Value*, std::size_t>;
+  using HistoryBounds = std::unordered_map<const rapidjson::Value*, HistoryBound>;
 
   // Dependencies needed to build a tree
   struct Deps {
@@ -101,12 +102,12 @@ namespace tree {
     // ENC-1851 — set by `buildForRequest` from the key flow; sub-builds copy
     // it, and a GroupSplit re-addresses it onto its copied child JSON. A node
     // whose spec is not in it (a direct `buildOne`, or a plugin combinator
-    // whose sub-nodes the key flow does not visit) keeps `kMaxHistoryKeys`.
+    // whose sub-nodes the key flow does not visit) keeps only the safety cap.
     std::shared_ptr<const HistoryBounds> historyBounds;
   };
 
-  // ENC-1851: the bound recorded for `spec`, or `kMaxHistoryKeys`.
-  std::size_t historyKeysFor(const Deps& deps, const rapidjson::Value& spec);
+  // ENC-1851: the bound recorded for `spec`, or the default (cap only).
+  HistoryBound historyBoundFor(const Deps& deps, const rapidjson::Value& spec);
   // ENC-1851: records in `to` each bound `from` holds for a node of `orig`,
   // against the matching node of `copy` (a deep copy of `orig`).
   void readdressHistoryBounds(const HistoryBounds& from, const rapidjson::Value& orig,

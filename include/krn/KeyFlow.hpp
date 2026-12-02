@@ -44,6 +44,7 @@
 #include <rapidjson/document.h>
 
 #include "krn/OutputKey.hpp"
+#include "krn/nodes/HistoryBound.hpp"
 
 namespace krn {
 
@@ -96,12 +97,15 @@ struct KeyFlowState {
   // in buckets cannot be computed. Every engine window has a grid; only a
   // plugin's declaration can set this.
   bool reachUnknown { false };
+  // ENC-1851 — the bucketing nodes (by path) whose buckets reach here, and
+  // whether values here may come from inputs that advance SEPARATELY in event
+  // time: two different bucketing nodes merged (a join's inputs, or branches
+  // with windows of their own). Below such a merge a re-send is bounded by the
+  // lateness PLUS the gap between the inputs, which nothing declares; a
+  // bucketing node bounds it again (it drops what is past its own lateness).
+  std::vector<std::string> reachFrom;
+  bool skewed { false };
 };
-
-// ENC-1851 — the hard cap on the bucket keys a node keeps per stream for
-// re-sends. A tree whose declared lateness needs more is refused at build
-// (chart-fill: refuse, never approximate), never dropped live.
-inline constexpr std::size_t kMaxHistoryKeys = 1000;
 
 class KeyFlowContext {
 public:
@@ -148,20 +152,21 @@ public:
   static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
                                      const std::string& type, const std::string& path);
 
-  // ENC-1851. The bucket keys a node keeping per-bucket history must hold so
-  // that every re-send `in` may carry still finds its bucket: per grid, the
-  // grid slots a window's lateness span reaches — ceil(lateness / period) + 1
-  // — summed over the grids. Throws when that exceeds `kMaxHistoryKeys`.
-  // `keyedOnly`: the node's history holds only keyed values (Pack, Aggregate);
-  // a Worker's also holds unkeyed ones, so a sometimes-keyed input (keyed
-  // beside keyless) has no bound in keys and keeps the cap. Recorded against
-  // `spec`'s address for the builder (`historyBounds()`); a node flowed twice
-  // (a Let binding read by two Refs) keeps the larger bound.
-  std::size_t boundHistory(const rapidjson::Value& spec, const KeyFlowState& in,
-                           bool keyedOnly, const std::string& type,
-                           const std::string& path);
+  // ENC-1851 (krn/nodes/HistoryBound.hpp). The history a node keeping
+  // per-bucket values needs for every re-send `in` may carry: per grid, the
+  // slots a window's lateness reaches — ceil(lateness / period) + 1 — summed
+  // over the grids. Throws when that exceeds `kMaxHistoryKeys`: refused, never
+  // approximated. `inputs`: a join's inputs in declared order (their reach,
+  // for its per-input frontiers); empty for a Worker. A Worker's bound is the
+  // cap when its input is skewed, or only sometimes keyed (its unkeyed entries
+  // sit between the keyed ones), or of unknown reach — as before ENC-1851.
+  // Recorded against `spec`'s address for the builder (`historyBounds()`); a
+  // node flowed twice (a Let binding read by two Refs) keeps the wider bound.
+  void boundHistory(const rapidjson::Value& spec, const KeyFlowState& in,
+                    const std::vector<KeyFlowState>& inputs,
+                    const std::string& type, const std::string& path);
 
-  using HistoryBounds = std::unordered_map<const rapidjson::Value*, std::size_t>;
+  using HistoryBounds = std::unordered_map<const rapidjson::Value*, HistoryBound>;
   const HistoryBounds& historyBounds() const noexcept { return bounds_; }
 
 private:
