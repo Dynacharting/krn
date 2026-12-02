@@ -271,16 +271,13 @@ private:
   Slot* slotForWrite(const std::string& streamKey, const std::string& field);
   Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
   static void write(Slot& s, ArgType value, std::int64_t eventTimeNs);
-<<<<<<< HEAD
   static void prune(Slot& s);
-=======
   // ENC-1869: under `_mutex`; appends the live watchers of `(streamKey,
   // field)` to `out`, skipping ones already in it.
   void collectWatchers(const std::string& streamKey, const std::string& field,
                        std::vector<std::shared_ptr<AsOfWatcher>>& out);
   static void notify(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
                      std::int64_t eventTimeNs);
->>>>>>> origin/master
 
   mutable std::shared_mutex _mutex;
   // ENC-1340: writer-starvation guard. `std::shared_mutex` on libstdc++ is a
@@ -299,14 +296,11 @@ private:
   // ENC-1841: declared lookbacks, including for keys not written yet. Under
   // `_mutex`.
   std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> _lookbacks;
-<<<<<<< HEAD
   std::atomic<std::uint64_t> _lookbackGen{0};   // ENC-1842
-=======
   // ENC-1869: watchers per key. Under `_mutex`. Empty in a tree with no
   // bucketing clock, so the write path pays one `empty()` check.
   std::unordered_map<std::string,
       std::unordered_map<std::string, std::vector<std::weak_ptr<AsOfWatcher>>>> _watchers;
->>>>>>> origin/master
 
   // ENC-1627. Guarded by `_readsMutex` until `_readsSealed`; immutable after.
   mutable std::mutex _readsMutex;
