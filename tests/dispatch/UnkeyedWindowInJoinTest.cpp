@@ -374,3 +374,9 @@ TEST(ReviewProbe, More) {
   // Two Refs to one Interval binding where the Interval is on qty clock and request on px clock
   dump("2ref-qtyclock", request(R"({"type":"Let","bindings":{"q":)" + intervalOnQtyClock(60000) + R"(},"body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"q"},"b":{"type":"Ref","name":"q"}}}})"));
 }
+TEST(ReviewProbe, NoChild) {
+  dump("int-nochild", R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Interval","ms":60000}})");
+  dump("bt-nochild", R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"BucketTime","ms":60000}})");
+  // Interval (one origin) feeding a Pack beside a Ref to the same Interval through Worker
+  dump("2int-sameclock-swapped", request(packAB(R"({"type":"Interval","ms":60000,"child":)" + AApx + "}", R"({"type":"Interval","ms":60000,"child":)" + AAqty + "}")));
+}
