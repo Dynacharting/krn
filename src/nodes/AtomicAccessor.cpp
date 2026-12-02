@@ -49,11 +49,20 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   if (stopping_.load(std::memory_order_acquire)) return {};
   if (!store_) return {};
 
-  // First check AtomicStore for the field
-  auto opt = store_->get(symbol_, field_);
+  // First check AtomicStore for the field, AS OF THE CLOCK'S EVENT TIME
+  // (ENC-1841, chart-fill D-g): a bar reads each field as of its own last
+  // event, so a straggler's field never leaks into a later bar and a re-fired
+  // bar never reads a newer one. Only when a bucketing clock declared a
+  // lookback to this node; otherwise, or for an untimed clock, exactly `get`.
+  bool known = false;
+  auto opt = asOf_.load(std::memory_order_acquire)
+                 ? store_->getAsOf(symbol_, field_, clock.eventTimeNs, &known)
+                 : store_->get(symbol_, field_);
 
-  // If not found in the store, try connector-registered namespace providers
-  if (!opt.has_value()) {
+  // If not found in the store, try connector-registered namespace providers.
+  // A key the store HAS but that had no value yet at this time is an answer
+  // ("nothing then"), not a miss: no provider may fill it in.
+  if (!opt.has_value() && !known) {
     auto resolved = AtomicProviderRegistry::tryResolve(symbol_, field_);
     if (resolved.has_value()) {
       opt = resolved.value();
@@ -96,6 +105,17 @@ void AtomicAccessor::shutdown() noexcept {
   stopping_.store(true, std::memory_order_release);
   std::lock_guard<std::mutex> lk(mx_);
   downstream_.reset();
+}
+
+// ENC-1764: see AtomicAccessor.hpp. Store first, then provider — the order
+// bindAtClock reads in.
+std::optional<bool> AtomicAccessor::warmupSatisfied() const noexcept {
+  try {
+    if (store_ && store_->get(symbol_, field_).has_value()) return true;
+    return AtomicProviderRegistry::tryResolve(symbol_, field_).has_value();
+  } catch (...) {
+    return false;
+  }
 }
 
 } // namespace krn

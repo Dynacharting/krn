@@ -1,0 +1,147 @@
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace krn::util { class Config; }
+
+namespace krn::engine {
+
+// ENC-1764 — chart-fill SPEC specs/2026-12-01-chart-fill/SPEC.md §2.4 item 1,
+// D-o, D-p.
+//
+// Every node type, event computer and atomic provider DECLARES whether it is
+// replayable and how much history it needs before its first correct output.
+// `krn_fill` replays a tree's raw inputs over a region's event-time range plus
+// the warm-up this declaration sums to, so the declaration is what decides both
+// whether a tree may be filled at all and how far back the replay starts.
+//
+// UNDECLARED MEANS UNFILLABLE. Nothing defaults to "replayable": a plugin that
+// registers a node type, a computer or a provider and says nothing about it
+// makes every tree that can reach it unfillable, and the walk
+// (`krn/engine/Fillability.hpp`) names it. The plugin owner declares it
+// (SPEC D-e). A new type therefore needs no change anywhere in the fill path —
+// only its own declaration, written beside its registration.
+
+// How much history a component needs, as D-p states it: a span of EVENT time,
+// or a count.
+//
+//   * `spanNs` — event-time nanoseconds before the first output that must be
+//     correct (a window of period P needs P, to complete the bucket that
+//     straddles the region's lower edge). PLANNED: the replay starts at least
+//     the summed span before the region's lower edge.
+//   * `count`  — how many values the component must have seen.
+//       - For an event computer or a provider: raw records of the stream before
+//         the region's lower edge. PLANNED, and checked by the evaluator.
+//       - For a NODE: values arriving at that node's input. A filter, a sparse
+//         field or a window with empty buckets upstream re-rates those, so a
+//         node count cannot be planned; such a node sets `reportsWarmup` and
+//         the count is descriptive only.
+//
+// Both saturate rather than overflow, so "all of it" may be declared as the
+// maximum value.
+struct HistoryDepth {
+  std::int64_t  spanNs { 0 };
+  std::uint64_t count  { 0 };
+
+  HistoryDepth& operator+=(const HistoryDepth& o) noexcept {
+    constexpr auto kMaxSpan  = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMaxCount = std::numeric_limits<std::uint64_t>::max();
+    const std::int64_t a = spanNs < 0 ? 0 : spanNs;
+    const std::int64_t b = o.spanNs < 0 ? 0 : o.spanNs;
+    spanNs = (a > kMaxSpan - b) ? kMaxSpan : a + b;
+    count  = (count > kMaxCount - o.count) ? kMaxCount : count + o.count;
+    return *this;
+  }
+  friend bool operator==(const HistoryDepth&, const HistoryDepth&) = default;
+};
+
+// One component's declaration.
+struct FillDeclaration {
+  // True iff the component's output is a pure function of the data replayed
+  // into it — it reads no wall clock, starts no timer, and does not depend on
+  // how records of DIFFERENT streams interleave (D-o). A component that cannot
+  // say so declares false and gives `reason`, which the walk reports.
+  bool         replayable { false };
+  HistoryDepth depth      {};
+  std::string  reason     {};   // why not replayable; reported verbatim
+
+  // NODES ONLY — decision A for D-p (2026-12-01): warm-up that cannot be
+  // planned is CHECKED DURING REPLAY. A node that holds state of unbounded age
+  // (a last value, a join barrier) or counts values at its own input sets
+  // this and overrides `INode::warmupSatisfied()`; the region evaluator
+  // widens the replay backward by whole ingested windows until every such node
+  // reports true, and answers the buckets it cannot warm as no data. A node
+  // that sets this and does not override that method never reports satisfied.
+  bool reportsWarmup { false };
+
+  // NODES ONLY — the node builds its sub-nodes when their first value
+  // arrives (GroupSplit), so they may not exist when warm-up is judged. Until
+  // ENC-1839, a tree with such a node and any history-holding node is refused.
+  bool buildsLazily { false };
+
+  // NODES ONLY — what the node reads at execution time, so the walk can follow
+  // it to the components that produce it without knowing the node's shape.
+  //   * `reads`   — atomic keys of the stream the node reads (pushed or
+  //     pulled). The walk refuses a Dispatcher builtin key and checks the
+  //     declaration of any atomic provider whose namespace the key names.
+  //   * `streams` — stream keys the node reads explicitly. A tree that reads
+  //     more than one stream depends on multi-symbol interleaving and is
+  //     refused (D-o).
+  std::vector<std::string> reads   {};
+  std::vector<std::string> streams {};
+
+  // ENC-1865 — the L1 sources the component reads, by name. Chart-fill SPEC
+  // D-i: the krn-data planner replays a tree from the UNION of these over
+  // every component the walk accepts (`FillAnalysis::l1Sources`), and it, not
+  // the engine, rules on a union it cannot serve (D-i: no tree reads both
+  // `trades` and the book for one symbol and window).
+  //
+  // The names are OPAQUE to the engine, which names no record type
+  // (ENC-1557): the planner knows them. Today it knows "trades" (the trades
+  // table) and "mbo" (the order book's raw MBO). A new L1 source is a new name
+  // here and in the planner, and no change in the engine.
+  //
+  // DEFAULT: EMPTY — "this component reads no L1 source itself". That is what
+  // every declaration the engine itself makes is: a node reads atomic keys and
+  // stream values, never an L1 table, and the sources behind those keys are
+  // declared by the computers and providers that write them. Defaulting to a
+  // source instead would assert a dependency nobody declared and steer the
+  // planner silently. A computer or provider that consumes L1 records must
+  // name its source; an empty name is refused by the walk.
+  std::vector<std::string> l1Sources {};
+
+  static FillDeclaration replayableWith(HistoryDepth d = {}) {
+    FillDeclaration f;
+    f.replayable = true;
+    f.depth      = d;
+    return f;
+  }
+  static FillDeclaration replayableReportingWarmup(HistoryDepth d = {}) {
+    auto f = replayableWith(d);
+    f.reportsWarmup = true;
+    return f;
+  }
+  static FillDeclaration notReplayable(std::string why) {
+    FillDeclaration f;
+    f.replayable = false;
+    f.reason     = std::move(why);
+    return f;
+  }
+
+  // A copy that also reads L1 source `source` (ENC-1865).
+  FillDeclaration readingL1(std::string source) const {
+    FillDeclaration f = *this;
+    f.l1Sources.push_back(std::move(source));
+    return f;
+  }
+};
+
+// The declaration of an event computer or an atomic provider. A function of
+// the engine config, because a depth commonly is (`taHistoryMax`, TA periods).
+using ComponentFillFn = std::function<FillDeclaration(const util::Config&)>;
+
+} // namespace krn::engine

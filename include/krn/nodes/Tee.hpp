@@ -18,17 +18,28 @@ namespace krn {
 // lifecycle-only wrapper for independent source subtrees whose onValue() is a
 // no-op. Tee is a true data fan-out — onValue() pushes the value to N outputs.
 //
-// Ownership: a Tee exclusively owns its output subtrees and propagates
-// shutdown() to each (like CompositeRoot; unlike mid-pipeline Worker/Aggregate,
-// which only reset their single downstream). Every node's shutdown() is
-// idempotent, so double-shutdown via an external keepAlive list is safe.
+// Ownership: by default (`Outputs::Owned`) a Tee exclusively owns its output
+// subtrees and propagates shutdown() to each (like CompositeRoot; unlike
+// mid-pipeline Worker/Aggregate, which only reset their single downstream).
+// Every node's shutdown() is idempotent, so double-shutdown via an external
+// keepAlive list is safe.
+//
+// `Outputs::Borrowed` (ENC-1837) is for outputs the Tee's builder did not
+// build — a Let's fan-out over its Refs' downstreams, which are often the
+// caller's own node. shutdown() then stops forwarding and DROPS the references
+// without shutting any output down; their owners do that. Shutting them down
+// let one failed GroupSplit key silence every healthy sibling sharing the
+// downstream. The data plane, including every clock-hop query, is identical.
 //
 // Thread-safety: mirrors Aggregate/Worker — a stopping_ flag plus a mutex
 // guarding the outputs vector; values are always forwarded outside the lock so
 // the mutex is never held during a downstream onValue().
 class Tee final : public INode {
 public:
-  explicit Tee(std::vector<std::shared_ptr<INode>> outputs);
+  enum class Outputs { Owned, Borrowed };
+
+  explicit Tee(std::vector<std::shared_ptr<INode>> outputs,
+               Outputs ownership = Outputs::Owned);
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -49,6 +60,9 @@ public:
   // True when a bound output is itself a timer (or binds one): an enclosing
   // timer must refuse it (ENC-1761).
   bool bindAdvancesClock() const noexcept override { return anyBoundOutputAdvancesClock_; }
+  // ENC-1841: the clock's lookback reaches every output it binds.
+  void declareAsOfLookback(std::int64_t lookbackNs) override;
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // ENC-1850: every output is handed the value, so any output's answer.
   bool readsBehindClock() const noexcept override { return anyOutputReadsBehindClock_; }
   // ENC-1854: every output is handed the value, so only when all withhold it.
@@ -58,6 +72,7 @@ public:
   std::size_t size() const noexcept;
 
 private:
+  const bool ownsOutputs_;
   bool anyOutputSamplesAtClock_{false};
   bool anyBoundOutputAdvancesClock_{false};
   bool anyOutputReadsBehindClock_{false};

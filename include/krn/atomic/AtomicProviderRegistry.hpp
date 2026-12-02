@@ -6,6 +6,8 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "krn/engine/FillDeclaration.hpp"
+
 namespace krn {
 
 // Minimal, thread-safe registry that lets AtomicAccessor resolve keys by namespace (prefix before first '.')
@@ -21,21 +23,68 @@ public:
   }
 
   // Register (or replace) a provider function for a namespace prefix.
+  //
+  // ENC-1764: a REPLACED provider is a different provider, so its fill
+  // declaration is dropped with the old function and the namespace is
+  // undeclared until `declareFill` is called again. Register, then declare.
   static void registerNamespace(const std::string& ns, ProviderFn fn) {
     std::lock_guard<std::mutex> lk(mx());
     map()[ns] = std::move(fn);
+    fills().erase(ns);
   }
 
-  // Remove a namespace; returns true if something was erased
+  // ENC-1764 — register a provider together with its fill declaration
+  // (`krn/engine/FillDeclaration.hpp`), in one step. An empty `fill` leaves
+  // the namespace undeclared.
+  static void registerNamespace(const std::string& ns, ProviderFn fn,
+                                engine::ComponentFillFn fill) {
+    std::lock_guard<std::mutex> lk(mx());
+    map()[ns] = std::move(fn);
+    if (fill) fills()[ns] = std::move(fill);
+    else      fills().erase(ns);
+  }
+
+  // Remove a namespace and its fill declaration; returns true if a provider
+  // was erased.
   static bool unregisterNamespace(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
+    fills().erase(ns);
     return map().erase(ns) > 0;
   }
 
-  // Clear all providers (primarily for tests or full reinit)
+  // Clear all providers and their fill declarations (tests or full reinit)
   static void clear() {
     std::lock_guard<std::mutex> lk(mx());
     map().clear();
+    fills().clear();
+  }
+
+  // ENC-1764 — declare whether namespace `ns`'s provider is replayable and its
+  // history depth. A provider is read when a value is read, with no event time
+  // of its own (SPEC §2.4 item 1), so it is replayable only when data triggers
+  // the read and its value is a function of the data replayed (D-o). A
+  // provider with no declaration makes every tree that reads it unfillable.
+  static void declareFill(const std::string& ns, engine::ComponentFillFn fill) {
+    if (!fill) return;
+    std::lock_guard<std::mutex> lk(mx());
+    fills()[ns] = std::move(fill);
+  }
+  static void declareFill(const std::string& ns, engine::FillDeclaration decl) {
+    declareFill(ns, engine::ComponentFillFn{
+                      [d = std::move(decl)](const util::Config&) { return d; }});
+  }
+
+  // True iff a provider is registered for namespace `ns` (no '.').
+  static bool hasNamespace(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    return map().count(ns) > 0;
+  }
+
+  // A copy of `ns`'s declaration, or an empty function when there is none.
+  static engine::ComponentFillFn fillDeclaration(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    auto it = fills().find(ns);
+    return it == fills().end() ? engine::ComponentFillFn{} : it->second;
   }
 
   // Try to resolve and evaluate a key of the form "<ns>.<rest>"
@@ -91,7 +140,52 @@ public:
     return pipelineOnly().count(key.substr(0, dot)) > 0;
   }
 
+  // ENC-1865 — a namespace a plugin declares NOT REPLAYABLE without
+  // registering a provider for it: values it writes straight into the engine
+  // (the AtomicStore, `Dispatcher::notifyListeners`) from state that a replay
+  // would rebuild from empty. The fill walk refuses any tree that reads a key
+  // under it, naming the namespace and `reason` (chart-fill SPEC §2.4 item 1:
+  // refuse, never approximate). It wins over a provider's declaration for the
+  // same namespace. Independent of registerNamespace() and not cleared by
+  // clear(), like `markPipelineOnly`: a plugin's `stop()` clearing its
+  // providers does not make its state replayable.
+  //
+  // `ns` is a whole namespace (no '.'); returns false, and marks nothing, for
+  // an empty or dotted one. Marking again replaces the reason. Unlike
+  // `isPipelineOnlyKey`, the walk also counts the bare key `ns` (no '.') as
+  // under the namespace: that can only over-refuse, never miss a read.
+  //
+  // The mark must be made in `registerWith`, not `start()`, and whatever the
+  // plugin's runtime switches say: the fill process calls only `registerWith`.
+  static bool markNotReplayable(const std::string& ns, std::string reason) {
+    if (ns.empty() || ns.find('.') != std::string::npos) return false;
+    std::lock_guard<std::mutex> lk(mx());
+    notReplayable()[ns] = std::move(reason);
+    return true;
+  }
+
+  static bool unmarkNotReplayable(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    return notReplayable().erase(ns) > 0;
+  }
+
+  // The reason `ns` (a whole namespace) was marked not replayable, or nullopt.
+  static std::optional<std::string> notReplayableReason(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    auto it = notReplayable().find(ns);
+    if (it == notReplayable().end()) return std::nullopt;
+    return it->second;
+  }
+
 private:
+  static std::unordered_map<std::string, std::string>& notReplayable() {
+    static std::unordered_map<std::string, std::string> instance;
+    return instance;
+  }
+  static std::unordered_map<std::string, engine::ComponentFillFn>& fills() {
+    static std::unordered_map<std::string, engine::ComponentFillFn> instance;
+    return instance;
+  }
   static std::unordered_set<std::string>& pipelineOnly() {
     static std::unordered_set<std::string> instance;
     return instance;
