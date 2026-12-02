@@ -125,6 +125,9 @@ private:
     // at or before it is too late).
     std::set<std::int64_t> keys;
     std::optional<std::int64_t> horizon;
+    // Per kept key, the newest event time any field brought for it: the
+    // event time of a record re-emitted for that key.
+    std::map<std::int64_t, std::int64_t> keyEventNs;
   };
 
   // The field's value for the join's record under key `k` (OnUpdate's as-of
