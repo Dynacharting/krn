@@ -3,9 +3,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +63,30 @@ public:
   // strictly higher watermark. A complete set whose bucket stamp is 0 (no
   // bucket basis, e.g. raw Listener inputs) emits nothing under OnBucketClose
   // and is logged once per Pack.
+  //
+  // KEYED INPUT IS JOINED BY BUCKET KEY (ENC-1847, chart-fill SPEC D-g/D-h).
+  // A value carrying a bucket key (`bucketStartMs != 0`) is kept under that
+  // key, per field, and the record for key K is assembled from each field's
+  // value FOR K — never from whatever the field holds now. So when one input
+  // re-sends a closed bucket, its new value is joined with the other inputs'
+  // values for that same bucket, and a live run with a straggler merges to
+  // what a fill computes.
+  //   * OnBucketClose: key K is emitted when every field holds a value for K
+  //     exactly; a later value for K emits K again.
+  //   * OnUpdate: the record for K takes each field's value AS OF K — its value
+  //     for the greatest key <= K it holds (a field that never emits K is
+  //     carried forward, as combineLatest did). A value for K emits K, and
+  //     also every later key whose record read this field's value for K (the
+  //     keys up to this field's next one), since their record changed with
+  //     it. Arriving in key order this is exactly combineLatest.
+  //   * A field with no bucket key (a raw source) is carried as its latest
+  //     value; an arriving value with no bucket key emits the latest record
+  //     under no key, exactly as before.
+  //   * Bounded: per join key, the newest MAX_KEYS bucket keys are kept (the
+  //     same reach as `Worker`'s MAX_ACC). Upstream windows only re-send
+  //     within their declared `latenessMs`; a value for a key older than the
+  //     kept ones is dropped and counted in `pack.late_dropped`, never joined
+  //     with the wrong bucket.
   Pack(std::vector<std::string> names,
        std::shared_ptr<INode> downstream,
        JoinBy by = JoinBy::StreamKey,
@@ -84,14 +110,32 @@ public:
 
 private:
   struct SymState {
-    std::vector<std::optional<ArgValue>> latest;
+    // Per field: whether it has produced any value yet, and the bucket key of
+    // its most recent value (0 = none). There is deliberately no "last
+    // emitted bucket" (ENC-1762, D-g).
     std::size_t filled = 0;
-    // OnBucketClose only (ENC-1720): each field's latest `bucketStartMs`.
-    // There is deliberately no "last emitted bucket" (ENC-1762, D-g).
     std::vector<std::int64_t> stamp;
+    // Per field (ENC-1847): its latest value with no bucket key, its values by
+    // bucket key, and its value for the greatest key already evicted (the
+    // as-of value of a later key that it holds nothing for).
+    std::vector<std::optional<ArgValue>> unkeyed;
+    std::vector<std::map<std::int64_t, ArgValue>> byKey;
+    std::vector<std::optional<ArgValue>> floor;
+    // Every bucket key any field holds, and the newest key evicted (a value
+    // at or before it is too late).
+    std::set<std::int64_t> keys;
+    std::optional<std::int64_t> horizon;
   };
 
+  // The field's value for the join's record under key `k` (OnUpdate's as-of
+  // rule); `k` = nullopt is the latest record (an unkeyed arrival).
+  static const ArgValue* asOf(const SymState& st, std::size_t f,
+                              std::optional<std::int64_t> k);
+
   static constexpr std::size_t MAX_SYMBOLS = 10000;
+  // ENC-1847: bucket keys kept per join key — the reach of a re-send.
+  static constexpr std::size_t MAX_KEYS = 1000;
+  std::atomic<bool> warnedLate_{false};
 
   const std::vector<std::string> names_;
   const JoinBy                   by_;

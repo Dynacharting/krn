@@ -188,10 +188,17 @@ TEST(ResponderTest, StragglerReEmitsItsBucketWithAHigherWatermark) {
     EXPECT_EQ(first.bucketStartMs, b1Ms);
 
     // A straggler for bucket 1: both fields, each stamped inside bucket 1.
+    // ENC-1847: a Pack joins by bucket key, so the first straggler field
+    // already updates bucket 1 (joined with c's bucket-1 value), and the
+    // second updates it again. The newest view is the full straggler set.
     p0->onValue(timed("S", 5.0, b1Ms, b1Ns + 10));
-    p1->onValue(timed("S", 6.0, b1Ms, b1Ns + 11));
     ASSERT_EQ(c.out.size(), 3u) << "the straggler's bucket was not re-emitted";
-    const StreamValue again = c.out[2];
+    EXPECT_EQ(c.out[2].bucketStartMs, b1Ms);
+    EXPECT_DOUBLE_EQ(recField(c.out[2], "o"), 5.0);
+    EXPECT_DOUBLE_EQ(recField(c.out[2], "c"), 2.0);
+    p1->onValue(timed("S", 6.0, b1Ms, b1Ns + 11));
+    ASSERT_EQ(c.out.size(), 4u) << "the straggler's bucket was not re-emitted";
+    const StreamValue again = c.out[3];
     EXPECT_EQ(again.bucketStartMs, b1Ms) << "re-emitted under the wrong key";
     EXPECT_GT(again.watermarkNs, first.watermarkNs);
     EXPECT_DOUBLE_EQ(recField(again, "o"), 5.0);
@@ -209,10 +216,13 @@ TEST(ResponderTest, StragglerReEmitsItsBucketWithAHigherWatermark) {
 
     // A straggler with NO later data in between (it re-emits bucket 2, the
     // newest, at an event time the stream has already passed) still rises.
+    // (ENC-1847: each of the two values updates bucket 2 in turn.)
     p0->onValue(timed("S", 7.0, b2Ms, b2Ns));
     p1->onValue(timed("S", 8.0, b2Ms, b2Ns));
-    ASSERT_EQ(c.out.size(), 4u);
-    EXPECT_EQ(c.out[3].bucketStartMs, b2Ms);
-    EXPECT_GT(c.out[3].watermarkNs, c.out[1].watermarkNs);
-    EXPECT_GT(c.out[3].watermarkNs, c.out[2].watermarkNs);
+    ASSERT_EQ(c.out.size(), 6u);
+    EXPECT_EQ(c.out[5].bucketStartMs, b2Ms);
+    EXPECT_DOUBLE_EQ(recField(c.out[5], "o"), 7.0);
+    EXPECT_DOUBLE_EQ(recField(c.out[5], "c"), 8.0);
+    EXPECT_GT(c.out[5].watermarkNs, c.out[1].watermarkNs);
+    EXPECT_GT(c.out[5].watermarkNs, c.out[4].watermarkNs);
 }
