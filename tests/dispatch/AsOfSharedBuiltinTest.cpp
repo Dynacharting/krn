@@ -219,6 +219,8 @@ TEST(AsOfSharedBuiltin, EveryRegisteredFunctionEqualsTheFillAfterALateTick) {
   util::Config flat;
   util::Config byField;
   byField.atomicKeyNamespaceByField = true;
+  util::Config flatShort;          // windows shorter than the history
+  flatShort.taHistoryMax = 3;
   std::vector<Tick> pxOnly;
   for (const auto& [ms, f] : sharedTicks()) {
     auto it = f.find("px");
@@ -231,6 +233,7 @@ TEST(AsOfSharedBuiltin, EveryRegisteredFunctionEqualsTheFillAfterALateTick) {
                   const std::vector<Tick>* ticks; const util::Config* cfg; };
     const Case cases[] = {
       {"flat key, two fields", fn, {"qty", fn}, &sharedTicks(), &flat},
+      {"flat key, two fields, taHistoryMax 3", fn, {"qty", fn}, &sharedTicks(), &flatShort},
       {"namespaced, qty's key", "qty." + fn, {"qty", fn}, &sharedTicks(), &byField},
       {"namespaced, px's key", "px." + fn, {"qty", fn}, &sharedTicks(), &byField},
       {"flat key, one field", fn, {fn}, &pxOnly, &flat},
@@ -243,5 +246,5 @@ TEST(AsOfSharedBuiltin, EveryRegisteredFunctionEqualsTheFillAfterALateTick) {
       ++checked;
     }
   }
-  EXPECT_EQ(checked, names.size() * 4);
+  EXPECT_EQ(checked, names.size() * 5);
 }
