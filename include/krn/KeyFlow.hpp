@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -78,7 +79,29 @@ struct KeyFlowState {
   // no keys, yet the keyed values still pass through with their bucket. The
   // member-wise and rollup checks read this, so they cannot be hidden that way.
   std::vector<OutputKey> mayKeys;
+  // ENC-1851 — how far back a value here may RE-SEND a bucket key: for each
+  // event-time grid a value may be keyed on, the largest lateness span
+  // (`latenessMs`, chart-fill D-g / ENC-1823) any window on that grid declares.
+  // Set by a bucketing node (its own grid and lateness), unioned at every
+  // merge, passed on by everything else — exactly where `mayKeys` goes. A node
+  // that keeps per-bucket history (`Pack`, `Aggregate`, `Worker`) is bounded
+  // by it (`KeyFlowContext::boundHistory`).
+  struct Reach {
+    std::int64_t gridNs;
+    std::int64_t latenessNs;
+    bool operator==(const Reach&) const = default;
+  };
+  std::vector<Reach> reach;
+  // ENC-1851 — an event-time key here has no int64 grid, so its re-send reach
+  // in buckets cannot be computed. Every engine window has a grid; only a
+  // plugin's declaration can set this.
+  bool reachUnknown { false };
 };
+
+// ENC-1851 — the hard cap on the bucket keys a node keeps per stream for
+// re-sends. A tree whose declared lateness needs more is refused at build
+// (chart-fill: refuse, never approximate), never dropped live.
+inline constexpr std::size_t kMaxHistoryKeys = 1000;
 
 class KeyFlowContext {
 public:
@@ -125,7 +148,24 @@ public:
   static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
                                      const std::string& type, const std::string& path);
 
+  // ENC-1851. The bucket keys a node keeping per-bucket history must hold so
+  // that every re-send `in` may carry still finds its bucket: per grid, the
+  // grid slots a window's lateness span reaches — ceil(lateness / period) + 1
+  // — summed over the grids. Throws when that exceeds `kMaxHistoryKeys`.
+  // `keyedOnly`: the node's history holds only keyed values (Pack, Aggregate);
+  // a Worker's also holds unkeyed ones, so a sometimes-keyed input (keyed
+  // beside keyless) has no bound in keys and keeps the cap. Recorded against
+  // `spec`'s address for the builder (`historyBounds()`); a node flowed twice
+  // (a Let binding read by two Refs) keeps the larger bound.
+  std::size_t boundHistory(const rapidjson::Value& spec, const KeyFlowState& in,
+                           bool keyedOnly, const std::string& type,
+                           const std::string& path);
+
+  using HistoryBounds = std::unordered_map<const rapidjson::Value*, std::size_t>;
+  const HistoryBounds& historyBounds() const noexcept { return bounds_; }
+
 private:
+  HistoryBounds bounds_;
   struct Scope {
     const rapidjson::Value* bindings;
     KeyFlowState            in;
