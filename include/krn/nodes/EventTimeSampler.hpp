@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "krn/StreamValue.hpp"
 #include "krn/nodes/EventTimeGrid.hpp"
@@ -41,16 +42,16 @@ namespace krn::eventtime {
 // A VALUE OLDER THAN THE CLOCK. With a lateness bound (`BucketTime`, ENC-1823,
 // chart-fill D-g; the rule is `eventtime::Lateness`): a value in the open
 // bucket re-samples it as before, and a value in a CLOSED bucket updates THAT
-// bucket — if it is the bucket's latest event, the bucket's sample is now this
-// value's, so the bucket fires again at once with its own `bucketStartMs` and
-// the child sampled now (an AtomicAccessor reads the store the Dispatcher just
-// wrote this value into); if an event later than it already sampled the
-// bucket, the bucket's output is unchanged and nothing fires. The open
-// bucket's pending pulse is never re-bound by a late value. Each pulse carries
-// its bucket's last event time, and a pull child samples AS OF it (ENC-1841):
-// the store keeps a declared key's versions by event time, so neither the open
-// bucket's next sample nor a re-fired bucket reads a field from the wrong time
-// (raw fields; builtin, computer and provider keys follow in ENC-1842..1844).
+// bucket. For a PUSH child: if it is the bucket's latest event, the bucket
+// fires again at once with its own `bucketStartMs`; otherwise nothing fires.
+// For a PULL child every pulse is sampled AS OF its bucket's last event time
+// (ENC-1841, Nick's option B: live equals the fill): the store keeps a
+// declared key's versions by event time, and the straggler changes that answer
+// for every bar whose last event is at or after it. So its own bucket and
+// every later kept closed bucket fire again, oldest first, each sampled as of
+// its own last event, and the open bucket's pending sample is re-taken as of
+// its own (see `onLate`). Raw fields only so far; builtin, computer and
+// provider keys follow in ENC-1842..1844.
 // A value older than the bound is
 // dropped and counted. Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as
@@ -150,19 +151,53 @@ private:
     // An accepted value's bucket is >= oldestKept, so a missing entry is a
     // closed bucket that had no data: this value is its first and its last.
     std::int64_t& last = closedLastNs_[idx];
-    if (last != 0 && eventTimeNs < last) return {};   // its sample is unchanged
-    last = eventTimeNs;
-    StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(idx, periodMs_) : 0,
-                      eventTimeNs};
-    try {
-      if (childSamplesAtClock) return child->bindAtClock(pulse);
+    const bool newestOfItsBucket = last == 0 || eventTimeNs >= last;
+    if (newestOfItsBucket) last = eventTimeNs;
+
+    if (!childSamplesAtClock) {
+      // A push child's pulse carries no sampled data: only the bucket whose
+      // last event this value now is has anything new to say (ENC-1823).
+      if (!newestOfItsBucket) return {};
+      StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(idx, periodMs_) : 0,
+                        eventTimeNs};
       return [c = child, p = std::move(pulse)]() { c->onValue(p); };
+    }
+
+    // ENC-1841 (chart-fill D-g, Nick's option B): a pull child samples each
+    // bar AS OF the bar's last event time. A value at `eventTimeNs` changes
+    // that answer for EVERY bar whose last event is at or after it — its own
+    // bucket (even when an even later event sampled it), every later kept
+    // closed bucket, and the open one — exactly as a fill replaying in
+    // event-time order would have seen it before sampling them. So each of
+    // those closed buckets fires again, oldest first, sampled now as of its
+    // own last event; the open bucket's pending sample is re-taken as of its
+    // own. A bar whose fields the value did not touch re-fires unchanged,
+    // which the consumer's per-key merge absorbs (D-g: identical overlap is
+    // harmless). The work is bounded by the closed buckets kept, i.e. by the
+    // lateness span.
+    std::vector<std::function<void()>> steps;
+    try {
+      for (auto it = closedLastNs_.find(idx); it != closedLastNs_.end(); ++it) {
+        if (it->second == 0 || it->second < eventTimeNs) continue;
+        StreamValue pulse{"", 0.0,
+                          stampBucket_ ? bucketStartMs(it->first, periodMs_) : 0,
+                          it->second};
+        if (auto d = child->bindAtClock(pulse)) steps.push_back(std::move(d));
+      }
+      if (clock_.started && bucketEventNs_ != 0) {
+        StreamValue open{"", 0.0,
+                         stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
+                         bucketEventNs_};
+        pending_ = child->bindAtClock(open);
+      }
     } catch (const std::exception& ex) {
       bindError = ex.what();
     } catch (...) {
       bindError = "unknown exception";
     }
-    return {};
+    if (steps.empty()) return {};
+    if (steps.size() == 1) return std::move(steps.front());
+    return [steps = std::move(steps)]() { for (auto& s : steps) s(); };
   }
 
   const std::int64_t periodMs_;
