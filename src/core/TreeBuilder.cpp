@@ -1327,6 +1327,26 @@ bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
 }
 } // namespace
 
+// ENC-1852 (chart-fill D-f) — the builder's view of what reads the store
+// AFTER a node. See `Deps::downstreamReads`.
+
+// A node that, handed a value, reads the store when it gets it: a reader
+// (`samplesAtClock`, which also covers a hop or a timer that binds one) or a
+// node holding a reader behind a stage (`readsBehindClock`).
+bool readsWhenHanded(const std::shared_ptr<krn::INode>& n) {
+  return n && (n->samplesAtClock() || n->readsBehindClock());
+}
+
+// The `Deps` to build the stage BEFORE `next` with, where `d` is what `next`
+// was built with: `next`'s downstream is now strictly after the new
+// downstream, and `next` itself is the new downstream.
+Deps feeding(const Deps& d, const std::shared_ptr<krn::INode>& next) {
+  Deps out = d;
+  out.afterDownstreamReads = d.downstreamReads;
+  out.downstreamReads      = d.downstreamReads || readsWhenHanded(next);
+  return out;
+}
+
 // High-level entry: request JSON -> Listener head wired into optional pipeline -> terminal
 BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
                            const Deps&                  depsIn,
