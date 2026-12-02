@@ -169,7 +169,10 @@ struct Walk {
     }
 
     const auto dot = key.find('.');
-    if (dot == std::string::npos || dot == 0) return;
+    // ENC-1892: a leading '.' is the EMPTY namespace, which a provider can be
+    // registered under and `resolve` reads (`.x` → ns ""). It goes through the
+    // same checks; with no provider ever and no declaration it is raw, below.
+    if (dot == std::string::npos) return;
     const std::string ns = key.substr(0, dot);
 
     // ENC-1874: the provider's registration, not its presence right now,
@@ -207,6 +210,19 @@ struct Walk {
           "it is read as '" + key + "' and its provider is not registered "
           "(its plugin withdrew it, e.g. in stop()), so a replayed read "
           "resolves nothing");
+      return;
+    }
+    // ENC-1892: declared replayable, but registered with no as-of resolve
+    // (`AtomicProviderRegistry::AsOfProviderFn`). A bar would read its newest
+    // state, not its state as of the bar's event time: look-ahead. The
+    // declaration alone is a convention; the as-of lookup is what makes it
+    // exact. Refused, never approximated (chart-fill SPEC D-p, M6).
+    if (!view.hasAsOf) {
+      refuseComponentOnce(culprit, path,
+          "it is read as '" + key + "' and declares itself replayable but "
+          "implements no as-of lookup (AsOfProviderFn), so a replayed bar "
+          "would read its newest value, not its value as of the bar's event "
+          "time (look-ahead)");
       return;
     }
     if (!addL1Sources(d, culprit, path)) return;
