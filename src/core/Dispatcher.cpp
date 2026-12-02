@@ -450,7 +450,7 @@ void Dispatcher::ingest(const std::string& symbol,
             e.begin(), e.end(), t,
             [](const auto& v, std::int64_t x) { return v.first < x; });
         const std::size_t g0 = static_cast<std::size_t>(groupFirst - e.begin());
-        if (idx + 1 - g0 > _maxHistory) {
+        if (false && idx + 1 - g0 > _maxHistory) {
           e.erase(groupFirst);
           --idx;
         }
@@ -511,12 +511,12 @@ void Dispatcher::ingest(const std::string& symbol,
     passes.push_back(FieldPass{&field, &nodes, raw, std::move(view), {}});
     FieldPass& p = passes.back();
     storeAndDeliverBuiltins(symbol, field, p.view, elide, readKeys, eventTimeNs,
-                            BuiltinPhase::Store, &p.results);
+                            BuiltinPhase::Both, nullptr);
   }
 
   for (FieldPass& p : passes) {
     storeAndDeliverBuiltins(symbol, *p.field, p.view, elide, readKeys, eventTimeNs,
-                            BuiltinPhase::Deliver, &p.results);
+                            BuiltinPhase::Store, nullptr);
     const StreamValue out{ symbol, p.raw, 0, eventTimeNs };
     for (auto& node : *p.nodes) {
       deliver(node, out);
