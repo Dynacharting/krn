@@ -128,6 +128,12 @@ public:
       }
     }
     bucketEventNs_ = std::max(bucketEventNs_, eventTimeNs);
+    // ENC-1883: with no lateness (`Interval`) every sample from here on is as
+    // of the open bar's last event or a later bar's: a value older than the
+    // clock joins the open bar without moving its last event, and a new bar's
+    // last event is past the old one's. So that last event is the floor, and
+    // it only grows. Published before the bind, which reads as of it exactly.
+    if (floor_ && !keepsLate_) floor_->advanceTo(bucketEventNs_);
     StreamValue pulse{"", 0.0,
                       stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
                       bucketEventNs_};
@@ -197,7 +203,9 @@ public:
 
   // ENC-1871: the floor this sampler publishes to the store (see `AsOfFloor`):
   // the start of the oldest bucket it may still re-send. Set once, before the
-  // first clock value; only a sampler with a lateness bound moves it.
+  // first clock value. With a lateness bound it is that cutoff (lowered to the
+  // oldest kept bar's last event); without one (`Interval`, ENC-1883) it is
+  // the open bar's last event.
   void setFloor(std::shared_ptr<AsOfFloor> floor) noexcept {
     std::lock_guard<std::mutex> lk(mx_);
     floor_ = std::move(floor);
