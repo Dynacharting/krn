@@ -718,6 +718,9 @@ public:
     // answer cannot go stale.
     for (const auto& w : clockTargets_) {
       if (auto t = w.lock()) {
+        // ENC-1850: only the clock targets are handed the clock value, so
+        // only they can read behind it.
+        if (t->readsBehindClock()) anyTargetReadsBehindClock_ = true;
         if (t->samplesAtClock()) {
           anyTargetSamplesAtClock_ = true;
           // ENC-1761: a bound target that is itself a timer makes this hop
@@ -730,6 +733,9 @@ public:
 
   bool bindAdvancesClock() const noexcept override {
     return anyBoundTargetAdvancesClock_;
+  }
+  bool readsBehindClock() const noexcept override {
+    return anyTargetReadsBehindClock_;
   }
 
   void onValue(const krn::StreamValue& sv) override {
@@ -804,6 +810,7 @@ private:
   const std::vector<std::weak_ptr<krn::INode>>   clockTargets_;  // the clock's fan-out
   bool                                           anyTargetSamplesAtClock_{false};
   bool                                           anyBoundTargetAdvancesClock_{false};
+  bool                                           anyTargetReadsBehindClock_{false};
   std::atomic<bool>                              stopping_{false};
 };
 
@@ -1083,7 +1090,14 @@ class ChainRoot final : public krn::INode {
 public:
   explicit ChainRoot(std::vector<std::shared_ptr<krn::INode>> stagesUpstreamFirst)
     : head_(stagesUpstreamFirst.front()),
-      stages_(std::move(stagesUpstreamFirst)) {}
+      stages_(std::move(stagesUpstreamFirst)) {
+    for (std::size_t i = 0; i < stages_.size(); ++i) {
+      const auto& s = stages_[i];
+      if (!s) continue;
+      if (s->readsBehindClock() || (i > 0 && s->samplesAtClock()))
+        readsBehindClock_ = true;
+    }
+  }
 
   void onValue(const krn::StreamValue& sv) override { head_->onValue(sv); }
 
@@ -1097,6 +1111,11 @@ public:
   bool bindAdvancesClock() const noexcept override {
     return head_->bindAdvancesClock();
   }
+  // ENC-1850: a value handed to the head reaches every later stage through
+  // the stage before it, never through a clock. So a later stage that reads
+  // the store reads when its predecessor delivers, not at the clock — and so
+  // does anything a later stage hands it on to. Decided at construction.
+  bool readsBehindClock() const noexcept override { return readsBehindClock_; }
 
   void shutdown() noexcept override {
     std::vector<std::shared_ptr<krn::INode>> stages;
@@ -1110,6 +1129,7 @@ public:
 
 private:
   const std::shared_ptr<krn::INode>        head_;
+  bool                                     readsBehindClock_{false};
   std::mutex                               mx_;
   std::vector<std::shared_ptr<krn::INode>> stages_;   // upstream first
 };
@@ -1237,16 +1257,7 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
       "specs/2026-09-20-krn-join-correctness section 5 Q3).");
 
   if (const auto* builder = krn::engine::NodeTypeRegistry::find(type)) {
-    auto built = (*builder)(v, defaultStreamKey, deps, downstream);
-    // ENC-1850 (chart-fill D-f): inside a timer's child, a node that hands
-    // values to a pull downstream without binding it (`Expr` before an
-    // `AtomicAccessor`) makes that downstream read at the bucket's hand-out —
-    // look-ahead. Record it; the timer refuses. See `Deps::offClockFeeder`.
-    if (deps.offClockFeeder && deps.offClockFeeder->empty() && built &&
-        downstream && built != downstream && downstream->samplesAtClock() &&
-        !built->samplesAtClock())
-      *deps.offClockFeeder = type;
-    return built;
+    return (*builder)(v, defaultStreamKey, deps, downstream);
   }
   throw std::runtime_error("TreeBuilder: unknown node type '" + type + "'");
 }
