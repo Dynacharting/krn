@@ -199,6 +199,28 @@ inline void recordSet(Record& r, const std::string& key, ArgType val) {
 // order the `subscribed` ack declared it, or empty (the rule is on
 // `nodes::Responder`). An empty vector costs no allocation, so an unkeyed
 // value pays nothing for it.
+//
+// `warm` (ENC-1839, SPEC specs/2026-12-01-chart-fill D-p, M4) says whether
+// this value is the one a run started infinitely early (live) would produce.
+// It is propagated exactly as event time is:
+//
+//   * a raw value from ingress is warm (the Dispatcher sets it);
+//   * a pass-through or one-input node (Expr, Field, VectorReducer, Filter,
+//     the clock hops) carries its input's bit;
+//   * a window marks its first bucket cold (it may have started part-way
+//     through, before the replay's first record), and a bucket holding any
+//     cold value cold;
+//   * a history node (Worker) emits cold until its whole declared history was
+//     built from warm inputs;
+//   * a join (Pack) is warm only when every value it joined is;
+//   * a pulled sample (AtomicAccessor) carries its clock's bit.
+//
+// **The default is COLD, on purpose.** A node that builds a fresh value and
+// forgets the bit emits cold, so a fill answers its buckets as no data rather
+// than as a guess (D-o: never approximately). Live ignores the bit: it changes
+// no value, no cadence and nothing on the wire. The region evaluator keeps
+// only warm outputs and widens its replay backward while a region bucket is
+// cold (krn-data, ENC-1901).
 struct StreamValue {
   std::string symbol;
   ArgType value;
@@ -206,6 +228,7 @@ struct StreamValue {
   std::int64_t eventTimeNs{0};
   std::int64_t watermarkNs{0};
   std::vector<KeyValue> keys;
+  bool warm{false};
 };
 
 } // namespace krn

@@ -236,6 +236,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   order** and store contents across the two paths, carries its own negative controls, and
   separately pins the record→field mapping absolutely — the parity half cannot see a bug
   *inside* the mapping, because it derives the equivalent JSON tick through it.
+- **Every value carries a warm/cold bit, `StreamValue::warm` (ENC-1839, chart-fill D-p, M4).**
+  It defaults to **cold**: the Dispatcher marks ingress values warm, a pass-through keeps its
+  input's bit by copying the value, and a node that builds a fresh value must set it — a
+  window's first bucket is cold, a `Worker` is cold until a full window of warm entries, a
+  `Pack` record is warm iff every joined value is, a pulled sample carries its clock's. A
+  forgotten bit therefore fills as no data, never as a guess. Live ignores it. A node type
+  that holds history must declare `FillDeclaration::tracksWarmth` or the fill walk refuses
+  it; GroupSplit over history and `Aggregate` are still refused. Pinned by
+  `tests/dispatch/WarmColdFlagTest.cpp`.
 - **Derived-builtin key shape — `atomicKeyNamespaceByField` (ENC-1008).** `Dispatcher::computeAndStoreAtomics` stores FunctionMap builtins (`mean`, `sum`, `stddev`, … — 56 names) under the **bare** function name by default. That is a single per-symbol slot shared by every field, so two fields of one symbol both driving `mean` overwrite each other and one value is silently lost. Setting `atomicKeyNamespaceByField = true` stores them as `<field>.<fn>` (`lastPrice.mean`) so each source field keeps its own. **Default off**, because the key is a client-supplied wire string — `field` in a WS subscribe is read verbatim by `TreeBuilder` for both `Listener` and `AtomicAccessor` — with no version negotiation. Flipping it breaks an `AtomicAccessor` bound to a bare builtin name — loudly for the 53 names nothing else writes, and **silently for `mean`/`median`/`spread`**, which `MarketTickComputer` also writes over price history and which therefore keep resolving to a *different* value. Listener **push is unchanged** in both states, and outbound WS frames carry no key string at all. Both states are pinned by `tests/dispatch/AtomicKeyNamespaceTest.cpp`; the migration checklist is in krn-common's [`docs/atomic-keys.md`](https://github.com/Dynacharting/krn-common/blob/main/docs/atomic-keys.md#derived-atomic-key-shape--atomickeynamespacebyfield-enc-1008).
 
 ## Configuration

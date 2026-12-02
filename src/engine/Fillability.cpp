@@ -93,9 +93,10 @@ struct Walk {
   std::set<std::string> streams;
   std::set<std::string> refusedComponents;   // one refusal per component
 
-  // ENC-1764 interim (Option 2, until ENC-1839's warm/cold flag): the shapes
-  // whose warm-up a per-node check cannot judge. A node "holds history" when
-  // it declares a span or reports its warm-up.
+  // A node "holds history" when it declares a span or a count, or reports its
+  // warm-up. ENC-1839: such a node must carry the warm/cold flag
+  // (`tracksWarmth`); the ones that do may chain freely, because the bit on
+  // each value says whether it was built from warm inputs.
   struct Placed { std::string type, path; };
   std::vector<Placed> historyNodes;
   std::vector<Placed> lazyNodes;
@@ -259,7 +260,17 @@ struct Walk {
     span.spanNs = d.depth.spanNs;
     planned += span;
     if (d.reportsWarmup) out.nodesReportWarmup = true;
-    if (d.reportsWarmup || d.depth.spanNs > 0) historyNodes.push_back({type, path});
+    const bool holdsHistory = d.reportsWarmup || d.depth.spanNs > 0 || d.depth.count > 0;
+    if (holdsHistory) historyNodes.push_back({type, path});
+    // ENC-1839 (D-p, M4): a history node that does not carry the warm/cold
+    // flag could pass a result built from cold inputs as warm, and the region
+    // evaluator keeps every warm output. Refused, never approximated.
+    if (holdsHistory && !d.tracksWarmth)
+      refuse(culprit, path,
+             "it holds history and does not carry the warm/cold flag "
+             "(FillDeclaration::tracksWarmth, StreamValue::warm), so a value it "
+             "built from cold inputs could be filled as warm (chart-fill SPEC D-p, "
+             "M4, ENC-1839)");
     if (d.buildsLazily) lazyNodes.push_back({type, path});
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) readKey(k, path);
@@ -336,37 +347,25 @@ struct Walk {
              "multi-symbol interleaving is refused (chart-fill SPEC D-o)");
     }
 
-    // INTERIM REFUSALS (ENC-1764 Option 2; lifted by ENC-1839). Refuse,
-    // never approximate.
+    // ENC-1764's first interim refusal (more than one history-holding node) is
+    // gone: ENC-1839 puts a warm/cold bit on every value, and every history
+    // node the walk accepts carries it (`tracksWarmth`, checked in `node`).
+    // A Worker after a Worker, a Worker after a window's partial first bucket,
+    // a window after a cold Worker: each emits cold until the values it holds
+    // are all warm, and the region evaluator keeps only warm outputs.
     //
-    // 1. More than one history-holding node. A history node counts the values
-    //    it has seen, not whether they were correct, so one fed by another
-    //    (Worker after Worker, Worker after a window whose first replayed
-    //    bucket is partial, a window after a Worker that must be warm a
-    //    period before the region) can report warm while holding cold values.
-    //    The walk does not know which is upstream of which, so any two are
-    //    refused. Each is named.
-    if (historyNodes.size() > 1) {
-      std::string all;
-      for (const auto& h : historyNodes)
-        all += (all.empty() ? "" : ", ") + h.type + " at " + h.path;
-      for (const auto& h : historyNodes)
-        refuse("node type '" + h.type + "'", h.path,
-               "it holds history, and so does at least one other node in this "
-               "tree (" + all + "); a history node fed by another can count "
-               "cold values as warm, so chained history is refused until "
-               "values carry a warm/cold flag (ENC-1839)");
-    }
-    // 2. A lazy builder over history. Its children are built when their first
-    //    value arrives, so a history node inside one may not exist when the
-    //    warm-up is judged, and is then built cold inside the region.
+    // STILL REFUSED (the second slice of ENC-1839): a lazy builder over
+    // history. Its children are built when their first value arrives, so a
+    // history node inside one may not exist when the warm-up is judged, and is
+    // then built cold inside the region.
     if (!historyNodes.empty())
       for (const auto& l : lazyNodes)
         refuse("node type '" + l.type + "'", l.path,
                "it builds its children lazily and this tree holds history (" +
                historyNodes.front().type + " at " + historyNodes.front().path +
-               "); a child built after the warm-up is judged starts cold, so "
-               "this is refused until values carry a warm/cold flag (ENC-1839)");
+               "); a child built after the warm-up is judged starts cold, and "
+               "the warm/cold flag does not yet cover a lazily built child "
+               "(ENC-1839, second slice)");
 
     out.warmup = planned;
   }
@@ -428,10 +427,16 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 //                              of a field may be any age.
 //   Interval, BucketTime,      one period of event time: the bucket straddling
 //   TumblingWindow             the region's lower edge needs data from its own
-//                              start (D-p, I2).
+//                              start (D-p, I2). TRACKS WARMTH: the first bucket
+//                              and a bucket holding a cold value are cold.
 //   Worker                     REPORTS, count `Worker::kMaxAccumulated`: its
 //                              function runs over every value it retained.
+//                              TRACKS WARMTH: cold until a full window of warm
+//                              entries.
 //   Pack                       REPORTS: a field's latest value may be any age.
+//                              TRACKS WARMTH: a record is warm iff every joined
+//                              value is.
+//   AtomicAccessor             (above) TRACKS WARMTH: its clock's bit.
 //   Aggregate                  NOT REPLAYABLE (interim, ENC-1839): its tuple
 //                              barrier resets on every completion, so a replay
 //                              can stay out of phase with live for good, and
@@ -445,6 +450,7 @@ void registerBuiltinFillDeclarations() {
       [](const rapidjson::Value& v, const util::Config&) {
         auto d = readsFieldOfStream(v);
         d.reportsWarmup = true;
+        d.tracksWarmth  = true;   // its sample carries its clock's bit
         return d;
       });
 
@@ -453,19 +459,23 @@ void registerBuiltinFillDeclarations() {
         [](const rapidjson::Value& v, const util::Config&) {
           HistoryDepth h;
           h.spanNs = periodNs(v);
-          return FillDeclaration::replayableWith(h);
+          // ENC-1839: the first bucket, and a bucket with a cold value, is cold.
+          return FillDeclaration::replayableWith(h).trackingWarmth();
         });
 
   {
     HistoryDepth h;
     h.count = Worker::kMaxAccumulated;
-    NodeTypeRegistry::declareFill("Worker", FillDeclaration::replayableReportingWarmup(h));
+    NodeTypeRegistry::declareFill("Worker",
+        FillDeclaration::replayableReportingWarmup(h).trackingWarmth());
   }
-  NodeTypeRegistry::declareFill("Pack", FillDeclaration::replayableReportingWarmup());
+  NodeTypeRegistry::declareFill("Pack",
+      FillDeclaration::replayableReportingWarmup().trackingWarmth());
   NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::notReplayable(
       "its tuple barrier resets on every completion, so a replay can stay out "
       "of phase with live indefinitely and nothing shows when they agree; "
-      "refused until values carry a warm/cold flag (ENC-1839)"));
+      "refused until the warm/cold flag covers its barrier (ENC-1839, second "
+      "slice)"));
 
   for (const char* t : {"GroupSplit", "SymbolSplit"}) {
     auto d = FillDeclaration::replayableWith();

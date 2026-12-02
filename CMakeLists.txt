@@ -512,6 +512,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/UnkeyedWindowInJoinTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp
     tests/dispatch/WatermarkReplayTest.cpp
+    tests/dispatch/WarmColdFlagTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp
     tests/dispatch/InlineDagDriveTest.cpp
     tests/dispatch/StoreWriteElisionTest.cpp
