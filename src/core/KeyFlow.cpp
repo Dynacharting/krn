@@ -398,15 +398,18 @@ void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
   // The bound above assumes every value reaching this window came through the
   // re-sending window's own clock. A window keeps ONE event-time clock for all
   // symbols, so values that advanced separately — a GroupSplit's per-symbol
-  // windows, two bucketing nodes merged (a join), or a raw source merged beside
-  // the re-sends (a mid-chain Listener, a keyless branch) — can carry it ahead
-  // of the re-sending window by a gap nothing declares. Then no lateness here
-  // provably accepts the re-send (ENC-1853 review): refuse.
+  // windows, or a raw source merged beside the re-sends (a mid-chain Listener,
+  // a keyless branch) — can carry it ahead of the re-sending window by a gap
+  // nothing declares. Then no lateness here provably accepts the re-send
+  // (ENC-1853 review): refuse.
+  //
+  // KNOWN LIMIT, not refused here: a rollup below a JOIN of windows (`skewed`,
+  // e.g. Pack -> Field -> TumblingWindow, a shape ENC-1847 builds on purpose).
+  // Its inputs advance separately by the same undeclared gap ENC-1851 names;
+  // whether to refuse it or declare a maximum gap is a follow-up decision.
   if (!in.reach.empty()) {
     const char* why = in.perSymbolClocks
         ? "a GroupSplit whose child buckets, one window and one event-time clock per symbol"
-        : in.skewed
-        ? "two or more bucketing nodes that advance separately in event time (a join)"
         : in.keys.empty()
         ? "a raw source merged beside it (a mid-chain Listener or a keyless branch)"
         : nullptr;
@@ -419,7 +422,8 @@ void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
         "accept the re-send. Live would drop it (window.late_dropped) while a history "
         "fill, which has no stragglers, keeps it (chart-fill SPEC: history = live). "
         "Refused rather than approximated (ENC-1853): roll up inside each branch "
-        "(e.g. inside the GroupSplit's child), before the merge");
+        "(e.g. inside the GroupSplit's child), before the merge, or merge the "
+        "source upstream of the first window");
   }
   for (const auto& r : in.reach) {
     if (r.latenessNs <= ownNs) continue;
