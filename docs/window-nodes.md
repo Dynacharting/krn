@@ -153,7 +153,7 @@ takes no `child` / `input` key.
 ```
 
 Keys:
-- **`periodMs`** (required, integer, > 0, ≤ 3,600,000) — boundary period
+- **`periodMs`** (required, integer, > 0, ≤ `kMaxPeriodMs` = 4e12; a day or a week is fine, ENC-1898) — boundary period
   in milliseconds. `ms` is accepted as an alias.
 - **`latenessMs`** (optional, integer, ≥ 0; default = the period) — how far
   behind the newest event time a value may be and still update its own closed

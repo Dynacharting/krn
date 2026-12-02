@@ -2,8 +2,13 @@
 // DAILY AND WEEKLY CANDLES BUILD AND FILL.
 //
 // `TumblingWindow`, `BucketTime` and `Interval` used to refuse any period past
-// one hour (TreeBuilder's `MAX_*_MS = 3600000`), so the 1d OHLC tree that B3
-// measures was refused UNFILLABLE (ENC-1778). The cap was a policy limit, not
+// one hour (TreeBuilder's `MAX_*_MS = 3600000`), so B3's 1d OHLC — four
+// single `TumblingWindow -> VectorReducer` trees — was refused UNFILLABLE
+// (ENC-1778; its window declared no event-time key past an hour). The
+// Let + Pack bar below is the live OHLC shape (OutputKeysTest's `kOhlc`); the
+// fill walk refuses it at any period (ENC-1839's chained-history interim), so
+// B3's own shape is the one `TheFillWalkPlans...` checks for fillability. The
+// cap was a policy limit, not
 // a representation one; it is now `eventtime::kMaxPeriodMs`, the same int64
 // bound `latenessMs` already had.
 //
@@ -234,6 +239,8 @@ TEST(DailyCandleReplay, ALaterStartReproducesTheFullRunsDailyBars) {
   ASSERT_EQ(part.error, "");
   ASSERT_EQ(full.bars.size(), 10u);
   ASSERT_EQ(part.bars.size(), 8u);   // days 2 (partial) .. 9
+  EXPECT_NE(part.bars[0], full.bars[2]) << "the partial first day is not the full day";
+  EXPECT_EQ(part.bars[0].bucketStartMs, full.bars[2].bucketStartMs);
   for (std::size_t i = 1; i < part.bars.size(); ++i)
     EXPECT_EQ(part.bars[i], full.bars[2 + i]) << "day " << 2 + i;
 }
@@ -351,4 +358,25 @@ TEST(DailyCandleReplay, APeriodPastTheRepresentationBoundIsStillRefused) {
         << type << ": " << bad.error;
     EXPECT_EQ(replay(tree(max), {}).error, "") << type << " at exactly the bound";
   }
+}
+
+// The key-flow pass runs before the builders and multiplies the period into
+// nanoseconds. An over-limit period below another window (a rollup) must be
+// refused by name there, not wrap around int64 into a nonsense "misaligned
+// rollup" (review finding on ENC-1898).
+TEST(DailyCandleReplay, AnOverLimitRollupIsRefusedByNameNotByAWrappedPeriod) {
+  for (const char* period : {"5000000000000", "20000000000000"}) {
+    const std::string json = std::string(R"({"key":1,"streamKey":"BTC","field":"px",
+      "pipeline":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+                  {"type":"TumblingWindow","periodMs":)") + period +
+      R"(},{"type":"VectorReducer","fn":"last"}]})";
+    const Eval r = replay(json, {});
+    EXPECT_NE(r.error.find("TumblingWindow: 'periodMs' exceeds maximum"), std::string::npos)
+        << period << ": " << r.error;
+  }
+  // BucketTime below a window, the same.
+  const Eval bt = replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+                {"type":"BucketTime","ms":20000000000000,"child":{"type":"Worker","fn":"last"}}]})", {});
+  EXPECT_NE(bt.error.find("BucketTime: 'ms' exceeds maximum"), std::string::npos) << bt.error;
 }
