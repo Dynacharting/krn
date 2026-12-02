@@ -249,11 +249,18 @@ TEST(OutputKeysTest, RollupIsAcceptedAndReportsTheOuterKey) {
 // A window followed by a SAMPLER reports the sampler's key: BucketTime's own
 // grid, and for Interval — which stamps no bucket — no key, because its
 // outputs carry none.
+//
+// The samplers' children push the value they are handed (an Expr). They used
+// to read the store (an AtomicAccessor), which a window ahead of the sampler
+// makes look-ahead: the window hands each minute on when the next minute's
+// first tick is already in the store. ENC-1852 refuses that tree
+// (`TimerReaderLaterStage.ASamplerReadingAfterAWindowIsRefused`); the keys
+// this test is about do not depend on the child.
 TEST(OutputKeysTest, WindowThenSamplerReportsTheSamplersKey) {
   PoolLess p;
   auto bt = p.build(R"({"key":1,"streamKey":"WS","field":"px","pipeline":[
       {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
-      {"type":"BucketTime","ms":300000,"child":{"type":"AtomicAccessor","field":"px"}}]})");
+      {"type":"BucketTime","ms":300000,"child":{"type":"Expr","expr":{"ref":"value"}}}]})");
   ASSERT_EQ(bt.keys.size(), 1u);
   EXPECT_EQ(bt.keys[0], OutputKey::eventTimeBucket(300000));
   shutdownAll(bt);
@@ -261,7 +268,7 @@ TEST(OutputKeysTest, WindowThenSamplerReportsTheSamplersKey) {
   PoolLess q;
   auto iv = q.build(R"({"key":2,"streamKey":"WI","field":"px","pipeline":[
       {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
-      {"type":"Interval","ms":60000,"child":{"type":"AtomicAccessor","field":"px"}}]})");
+      {"type":"Interval","ms":60000,"child":{"type":"Expr","expr":{"ref":"value"}}}]})");
   EXPECT_TRUE(iv.keys.empty()) << keysJson(iv.keys);
   const std::int64_t t0 = 1'764'460'800'000'000'000LL;
   for (int s = 0; s < 20 * 60; s += 10) q.tick("WI", 2.0, t0 + s * 1'000'000'000LL);

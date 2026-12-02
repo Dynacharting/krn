@@ -3,12 +3,15 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "krn/nodes/HistoryBound.hpp"
 #include "krn/nodes/EmitPolicy.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/InputPort.hpp"
@@ -61,11 +64,45 @@ public:
   // strictly higher watermark. A complete set whose bucket stamp is 0 (no
   // bucket basis, e.g. raw Listener inputs) emits nothing under OnBucketClose
   // and is logged once per Pack.
+  //
+  // KEYED INPUT IS JOINED BY BUCKET KEY (ENC-1847, chart-fill SPEC D-g/D-h).
+  // A value carrying a bucket key (`bucketStartMs != 0`) is kept under that
+  // key, per field, and the record for key K is assembled from each field's
+  // value FOR K — never from whatever the field holds now. So when one input
+  // re-sends a closed bucket, its new value is joined with the other inputs'
+  // values for that same bucket, and a live run with a straggler merges to
+  // what a fill computes.
+  //   * OnBucketClose: key K is emitted when every field holds a value for K
+  //     exactly; a later value for K emits K again.
+  //   * OnUpdate: the record for K takes each field's value AS OF K — its value
+  //     for the greatest key <= K it holds (a field that never emits K is
+  //     carried forward, as combineLatest did). A value for K emits K, and
+  //     also every later key whose record read this field's value for K (the
+  //     keys up to this field's next one), since their record changed with
+  //     it; each such record keeps an event time inside its own key (the
+  //     newest any field brought for it). When values arrive in key order
+  //     across ALL fields this is exactly combineLatest.
+  //   * A field with no bucket key (a raw source) is carried as its latest
+  //     value; an arriving value with no bucket key emits the latest record
+  //     under no key, exactly as before.
+  //   * Bounded (ENC-1851, krn/nodes/HistoryBound.hpp): a key is kept until
+  //     every field has moved past it by that field's declared reach
+  //     (`inputReachMs`, lateness + period, from its newest key), so no key a
+  //     field can still send — first time or re-sent — is evicted. A safety
+  //     cap of `kMaxHistoryKeys` keys remains for a slow or silent field; a
+  //     value for a key evicted either way is dropped and counted in
+  //     `pack.late_dropped`, never joined with the wrong bucket.
   Pack(std::vector<std::string> names,
        std::shared_ptr<INode> downstream,
        JoinBy by = JoinBy::StreamKey,
        std::string outStreamKey = {},
-       EmitPolicy emit = EmitPolicy::OnUpdate);
+       EmitPolicy emit = EmitPolicy::OnUpdate,
+       std::vector<std::int64_t> inputReachMs = {});
+
+  // ENC-1851: each field's reach (krn/nodes/HistoryBound.hpp).
+  const std::vector<std::int64_t>& inputReachMs() const noexcept { return reachMs_; }
+  // The bucket keys `joinKey` holds now.
+  std::size_t keptKeys(const std::string& joinKey) const;
 
   // Fan-in: fed via onPortValue() from the ports, never as a pipeline sink.
   void onValue(const StreamValue&) override {}
@@ -82,16 +119,47 @@ public:
   // upstream Listener's weak_ptr to it.
   void addPort(std::shared_ptr<INode> port);
 
+  // ENC-1764: warmed up once every field has a latest value for every key it
+  // holds. A field's latest value may be arbitrarily old, so no span or count
+  // can plan it.
+  std::optional<bool> warmupSatisfied() const noexcept override;
+
 private:
   struct SymState {
-    std::vector<std::optional<ArgValue>> latest;
+    // Per field: whether it has produced any value yet, and the bucket key of
+    // its most recent value (0 = none). There is deliberately no "last
+    // emitted bucket" (ENC-1762, D-g).
     std::size_t filled = 0;
-    // OnBucketClose only (ENC-1720): each field's latest `bucketStartMs`.
-    // There is deliberately no "last emitted bucket" (ENC-1762, D-g).
     std::vector<std::int64_t> stamp;
+    // Per field (ENC-1847): its latest value with no bucket key, its values by
+    // bucket key, and its value for the greatest key already evicted (the
+    // as-of value of a later key that it holds nothing for).
+    std::vector<std::optional<ArgValue>> unkeyed;
+    std::vector<std::map<std::int64_t, ArgValue>> byKey;
+    std::vector<std::optional<ArgValue>> floor;
+    // Every bucket key any field holds, and the newest key evicted (a value
+    // at or before it is too late).
+    std::set<std::int64_t> keys;
+    std::optional<std::int64_t> horizon;
+    // ENC-1851: per field, the newest bucket key it has delivered.
+    std::vector<std::optional<std::int64_t>> frontier;
+    // Per kept key, the newest event time any field brought for it: the
+    // event time of a record re-emitted for that key.
+    std::map<std::int64_t, std::int64_t> keyEventNs;
   };
 
+  // The field's value for the join's record under key `k` (OnUpdate's as-of
+  // rule); `k` = nullopt is the latest record (an unkeyed arrival).
+  static const ArgValue* asOf(const SymState& st, std::size_t f,
+                              std::optional<std::int64_t> k);
+  // ENC-1851: no field can still send key `k` (see HistoryBound.hpp).
+  bool everyFieldIsPast(const SymState& st, std::int64_t k) const;
+
   static constexpr std::size_t MAX_SYMBOLS = 10000;
+  // ENC-1851: per field, its reach in ms (or kNeverKeyed / kReachUnknown).
+  // Empty: unknown for every field (only the safety cap evicts).
+  const std::vector<std::int64_t> reachMs_;
+  std::atomic<bool> warnedLate_{false};
 
   const std::vector<std::string> names_;
   const JoinBy                   by_;

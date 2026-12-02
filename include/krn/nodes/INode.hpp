@@ -1,6 +1,7 @@
 // include/krn/nodes/INode.hpp
 #pragma once
 #include <functional>
+#include <optional>
 
 #include "krn/StreamValue.hpp"
 #include "krn/AtomicStore.hpp"
@@ -85,6 +86,13 @@ public:
   // struck for. Deeper placements keep execution-time sampling, which is their
   // own semantics, not a coherent reading of the clock.
   //
+  // The hops have grown since: `Tee` (ENC-1848, a pure fan-out), `Switch`
+  // (ENC-1850, its selector reads only the clock value, so routing at the bind
+  // picks the branch delivery would), `GroupSplit` (ENC-1850, routing reads
+  // only the key) and a `Chain`'s head. Under an event-time timer a deeper
+  // placement is not "its own semantics" but look-ahead (chart-fill D-f), so
+  // the timer's builder refuses one (`readsBehindClock` below).
+  //
   // Measured reach in `tests/treebuilder/corpus_requests.json`: all 95
   // `AtomicAccessor` occurrences across the 272 entries sit at a bind point —
   // 81 as the head of `node` (directly downstream of the head `Listener`) and
@@ -130,6 +138,50 @@ public:
   // forwards it to the targets it binds. Called once, at build, by the clock's
   // constructor. Default: nothing to keep.
   virtual void declareAsOfLookback(std::int64_t lookbackNs) { (void)lookbackNs; }
+  // ENC-1764 (chart-fill SPEC D-p, decision A): THE WARM-UP-SATISFIED CONTRACT.
+  // A node whose fill declaration sets `reportsWarmup` cannot have its warm-up
+  // planned from a span or a count — it holds state of unbounded age (a last
+  // value, a join barrier) or counts values that a filter or a window upstream
+  // re-rates. So it answers here, during replay: true once it has seen the
+  // history its declaration names, false until then. The region evaluator
+  // asks (through `engine::WarmupLedger`) when the replay reaches the region's
+  // lower edge, and widens the replay backward by whole ingested windows until
+  // every such node says true; if the data runs out first, the affected
+  // buckets are answered as no data.
+  //
+  // MONOTONE: once true it stays true for the rest of the replay, so an
+  // evaluator may also poll after x0 and start emitting where it turns true.
+  // Until ENC-1839, the walk refuses every tree in which a per-node answer
+  // could be wrong (two history nodes, Aggregate, GroupSplit over history),
+  // so a tree that reaches the ledger has at most one reporting node.
+  //
+  // `nullopt` = this node does not report. For a node that declares
+  // `reportsWarmup`, that is a defect the ledger surfaces, never "satisfied".
+  // Called on the replay thread between values, never concurrently with them.
+  virtual std::optional<bool> warmupSatisfied() const noexcept { return std::nullopt; }
+  // ENC-1850 (chart-fill D-f): true when a value handed to this node reaches a
+  // store reader (a node that `samplesAtClock`) that is NOT bound at the
+  // clock — it is fed by a stage before it (`Chain[Expr, AtomicAccessor]`,
+  // `Chain[AtomicAccessor, AtomicAccessor]`), so it reads when that stage
+  // delivers. Under an event-time timer that is the bucket's hand-out, after
+  // the next bucket's first value was written: look-ahead. A timer refuses a
+  // child that answers true. `ChainRoot` answers it from its stages; a clock
+  // hop forwards it from exactly the targets it hands the clock value to, so
+  // a subtree the value never reaches (a self-clocked fan-in input, a
+  // materialize-only GroupSplit child, a Let binding) is never asked.
+  virtual bool readsBehindClock() const noexcept { return false; }
+
+  // ENC-1854 (chart-fill D-f): true when a value handed to this node never
+  // reaches its downstream AT THE MOMENT IT IS HANDED — a window keeps it for
+  // a later bucket's clock (`BucketTime`, `Interval`, `TumblingWindow`), a
+  // fan-in's clock fan-out hands it only to inputs its own builder judged, a
+  // `Ref`'s stub drops it. The builder uses it to tell whether a clock (or an
+  // upstream stage) handed to a node makes a CURRENT value arrive downstream.
+  // The default, false, is the conservative answer: a node that does not say
+  // is treated as passing the value on now, which can only refuse a join
+  // (`tree::HandOut`), never let a look-ahead through. Wrappers answer from
+  // what they hand the value to.
+  virtual bool withholdsValue() const noexcept { return false; }
 };
 
 } // namespace krn
