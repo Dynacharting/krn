@@ -410,6 +410,8 @@ private:
                     bool* lateWritePruned);
   // Trim `s.versions` to its retention and the cap; returns the cap's drops.
   std::size_t prune(Slot& s);
+  void pruneRetention(Slot& s);
+  std::size_t pruneCap(Slot& s);
   // Outside `_mutex`: count and warn once.
   void countCapDrops(std::size_t n, const std::string& streamKey, const std::string& field);
   void countLateWritePruned(const std::string& streamKey, const std::string& field);

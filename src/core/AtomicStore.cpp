@@ -152,14 +152,37 @@ AtomicStore::Slot* AtomicStore::slotForWrite(FieldMap& fm, const std::string& st
   if (_maxFieldsPerStreamKey > 0 && fm.size() >= _maxFieldsPerStreamKey) return nullptr;
   Slot s;
   if (auto lk = _lookbacks.find(streamKey); lk != _lookbacks.end())
-    if (auto f = lk->second.find(field); f != lk->second.end() && !f->second.empty())
-      s.lookbackNs = *f->second.rbegin();
+    if (auto f = lk->second.find(field); f != lk->second.end() && !f->second.empty()) {
+      s.lookbackNs = widestOf(f->second);
+      s.retention  = retentionOf(f->second);
+    }
   return &fm.emplace(field, std::move(s)).first->second;
+}
+
+// ENC-1871. Under `_mutex`.
+AsOfRetention AtomicStore::retentionOf(const std::vector<Decl>& decls) {
+  AsOfRetention r;
+  for (const auto& d : decls) {
+    if (d.floor) {
+      if (std::find(r.floors.begin(), r.floors.end(), d.floor) == r.floors.end())
+        r.floors.push_back(d.floor);
+    } else {
+      r.spanNs = std::max(r.spanNs, d.lookbackNs);
+    }
+  }
+  return r;
+}
+
+std::int64_t AtomicStore::widestOf(const std::vector<Decl>& decls) {
+  std::int64_t w = -1;
+  for (const auto& d : decls) w = std::max(w, d.lookbackNs);
+  return w;
 }
 
 // A NEW slot's `value` is default-constructed and `versions` empty; both are
 // overwritten here, so neither is ever read before its first write.
-std::size_t AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs) {
+std::size_t AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs,
+                               bool* lateWritePruned) {
   s.valueEventNs = eventTimeNs;
   if (s.lookbackNs < 0) {          // undeclared: the latest arrival, as always
     s.value = std::move(value);
@@ -181,27 +204,43 @@ std::size_t AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs)
       s.versions.begin(), s.versions.end(), eventTimeNs,
       [](std::int64_t t, const auto& v) { return t < v.first; });
   s.versions.emplace(pos, eventTimeNs, std::move(value));
-  return prune(s);
+  pruneRetention(s);
+  // ENC-1871 (ENC-1875's repro): a write older than everything the key keeps
+  // is erased as it lands. Retention pops a prefix and the write sorts after
+  // every version at its own time, so it survived iff its time is not older
+  // than the oldest kept. Counted (outside the lock) — never silent.
+  if (lateWritePruned && (s.versions.empty() || eventTimeNs < s.versions.front().first))
+    *lateWritePruned = true;
+  return pruneCap(s);
 }
 
 std::size_t AtomicStore::prune(Slot& s) {
-  if (s.lookbackNs < 0 || s.versions.empty()) return 0;
-  // Keep [newest - lookback, newest] and the newest version older than that
-  // (the value in force at the cutoff). Pops from the front: O(removed).
-  const std::int64_t newest = s.versions.back().first;
-  std::int64_t cutoff = 0;
-  if (!__builtin_sub_overflow(newest, s.lookbackNs, &cutoff)) {   // overflow keeps all
-    auto firstKept = std::lower_bound(
-        s.versions.begin(), s.versions.end(), cutoff,
-        [](const auto& v, std::int64_t t) { return v.first < t; });
-    if (firstKept != s.versions.begin()) --firstKept;   // the base in force at the cutoff
-    if (firstKept != s.versions.begin()) {
-      s.versions.erase(s.versions.begin(), firstKept);
-      s.pruned = true;
-    }
+  pruneRetention(s);
+  return pruneCap(s);
+}
+
+void AtomicStore::pruneRetention(Slot& s) {
+  if (s.lookbackNs < 0 || s.versions.empty()) return;
+  // ENC-1871: keep everything at or after the cutoff — the oldest time any
+  // live reader can still ask, i.e. its clock's floor — and the newest
+  // version older than that (the value in force at the cutoff). Pops from
+  // the front: O(removed).
+  const std::int64_t cutoff = s.retention.cutoffNs(s.versions.back().first);
+  if (cutoff == std::numeric_limits<std::int64_t>::min()) return;   // keep all
+  auto firstKept = std::lower_bound(
+      s.versions.begin(), s.versions.end(), cutoff,
+      [](const auto& v, std::int64_t t) { return v.first < t; });
+  if (firstKept != s.versions.begin()) --firstKept;   // the base in force at the cutoff
+  if (firstKept != s.versions.begin()) {
+    s.versions.erase(s.versions.begin(), firstKept);
+    s.pruned = true;
   }
-  // ENC-1870: the safety cap, whatever the lookback. The oldest go first, so
-  // a reader older than what is kept gets the oldest kept (as after pruning).
+}
+
+std::size_t AtomicStore::pruneCap(Slot& s) {
+  if (s.lookbackNs < 0) return 0;
+  // ENC-1870: the safety cap, whatever the retention. The oldest go first;
+  // a reader older than what is kept is answered unknown (ENC-1871).
   if (s.versions.size() <= _maxAsOfVersions) return 0;
   const std::size_t over = s.versions.size() - _maxAsOfVersions;
   s.versions.erase(s.versions.begin(),
@@ -221,6 +260,32 @@ void AtomicStore::countCapDrops(std::size_t n, const std::string& streamKey,
       "AtomicStore: a declared key reached the as-of version cap; its oldest "
       "versions are dropped and counted in store.asof_versions_dropped (ENC-1870)",
       {{"streamKey", streamKey}, {"field", field}});
+}
+
+// ENC-1871. Outside `_mutex`.
+void AtomicStore::countLateWritePruned(const std::string& streamKey,
+                                       const std::string& field) {
+  _asOfLateWritesPruned.fetch_add(1, std::memory_order_relaxed);
+  util::MetricRegistry::instance().increment("store.asof_late_writes_pruned");
+  if (!_warnedLateWritePruned.exchange(true, std::memory_order_relaxed))
+    util::logger().log(util::LogLevel::Warn,
+      "AtomicStore: a timed write older than every version its key keeps was "
+      "erased on insert; counted in store.asof_late_writes_pruned (ENC-1871)",
+      {{"streamKey", streamKey}, {"field", field}});
+}
+
+void AtomicStore::countUnknownRead(const std::string& streamKey, const std::string& field,
+                                   std::int64_t eventTimeNs) const {
+  _asOfUnknownReads.fetch_add(1, std::memory_order_relaxed);
+  util::MetricRegistry::instance().increment("store.asof_unknown_reads");
+  if (!_warnedUnknownRead.exchange(true, std::memory_order_relaxed))
+    util::logger().log(util::LogLevel::Warn,
+      "AtomicStore: an as-of read needs a version that was not kept (pruned by "
+      "retention or the version cap, or older than the key's declaration); "
+      "answered unknown, never a newer value; counted in "
+      "store.asof_unknown_reads (ENC-1871)",
+      {{"streamKey", streamKey}, {"field", field},
+       {"eventTimeNs", std::to_string(eventTimeNs)}});
 }
 
 void AtomicStore::setMaxAsOfVersions(std::size_t maxVersions) {
@@ -244,16 +309,18 @@ void AtomicStore::setAt(const std::string& streamKey, const std::string& field,
                         ArgType value, std::int64_t eventTimeNs) {
   std::vector<std::shared_ptr<AsOfWatcher>> watchers;
   std::size_t capDrops = 0;
+  bool latePruned = false;
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
     ticket.release();
     Slot* s = slotForWrite(streamKey, field);
     if (!s) return;
-    capDrops = write(*s, std::move(value), eventTimeNs);
+    capDrops = write(*s, std::move(value), eventTimeNs, &latePruned);
     if (eventTimeNs != 0 && !_watchers.empty()) collectWatchers(streamKey, field, watchers);
   }
   countCapDrops(capDrops, streamKey, field);   // ENC-1870: outside the lock
+  if (latePruned) countLateWritePruned(streamKey, field);   // ENC-1871
   notify(watchers, eventTimeNs);   // ENC-1869: outside the lock
 }
 
@@ -270,6 +337,7 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
   std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
   std::size_t capDrops = 0;
   const std::string* capField = nullptr;
+  std::vector<const std::string*> latePruned;   // ENC-1871
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
