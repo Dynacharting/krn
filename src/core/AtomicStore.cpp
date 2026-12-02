@@ -374,7 +374,23 @@ void AtomicStore::setDerivedAt(
         auto hi = std::upper_bound(lo, s->versions.end(), t,
                                    [](std::int64_t tt, const auto& x) { return tt < x.first; });
         if (!v) {
-          s->versions.erase(lo, hi);
+          // No value at `t` (every write there threw, so the fill wrote
+          // none): the answer as of `t` is the version in force before it.
+          // ENC-1882: keep that as an explicit version AT `t` rather than
+          // leave none, so `asOfChangedUntil(t)` still sees that this key
+          // changed at `t` and the bars after it re-sample. Every as-of answer
+          // is the same either way. With nothing before it, `t` has no value.
+          if (lo != s->versions.begin()) {
+            ArgType carry = std::prev(lo)->second;
+            if (lo != hi) {
+              lo->second = std::move(carry);
+              s->versions.erase(std::next(lo), hi);
+            } else {
+              s->versions.emplace(lo, t, std::move(carry));
+            }
+          } else {
+            s->versions.erase(lo, hi);
+          }
         } else if (lo != hi) {
           lo->second = *v;
           s->versions.erase(std::next(lo), hi);
