@@ -57,6 +57,13 @@ struct HistoryDepth {
     return *this;
   }
   friend bool operator==(const HistoryDepth&, const HistoryDepth&) = default;
+
+  // ENC-1904: the component-wise maximum — what two needs over ONE stream of
+  // records amount to together (both are met once the larger is).
+  static HistoryDepth larger(const HistoryDepth& a, const HistoryDepth& b) noexcept {
+    return HistoryDepth{a.spanNs > b.spanNs ? a.spanNs : b.spanNs,
+                        a.count > b.count ? a.count : b.count};
+  }
 };
 
 // One component's declaration.
@@ -152,6 +159,43 @@ struct FillDeclaration {
   // at build (`Dispatcher`'s as-of gate). Undeclared counts as false.
   bool asOfWrites { false };
 
+  // ENC-1904 — EVENT COMPUTERS ONLY (chart-fill SPEC D-p). The warm-up of each
+  // OUTPUT FIELD the computer writes or notifies, when they differ (a market
+  // computer's raw-price pass-through needs none, its SMA-200 needs 200
+  // trades). Declared by the plugin, beside its registration; the engine
+  // names no field.
+  //
+  //   * NOT DECLARED (`outputsDeclared` false, the default): the single
+  //     per-computer `depth` applies to every tree and every value the
+  //     computer produces — the fallback, unchanged from ENC-1764 / ENC-1839.
+  //   * DECLARED (`withOutput`, which sets `outputsDeclared`): the list is the
+  //     computer's COMPLETE set of output keys. The fill walk adds, for this
+  //     computer, only the warm-up of the listed fields the tree reads (their
+  //     maximum: one computer, one stream of records), and nothing for a tree
+  //     that reads none of them — a raw-only tree fills from the first record.
+  //     The warm/cold bit (`StreamValue::warm`) of a value the computer
+  //     notifies or writes under a listed field is judged by that field's
+  //     depth. A value under a field it did NOT list is a declaration defect
+  //     and is NEVER warm (undeclared means cold): the walk plans nothing for
+  //     it, the region evaluator widens on the cold bit until the data runs
+  //     out, and answers no data. A missing entry never makes a value warm.
+  //     `depth` is then unused.
+  //
+  // A listed field's depth is ALL the history its value needs, including the
+  // warm-up of any store key the computer reads to make it (an output built
+  // from another computer's SMA-200 needs that SMA's 200 records too). The
+  // engine cannot see that dependency, so the walk plans exactly what is
+  // declared here: a depth that omits an input's warm-up under-plans.
+  //
+  // A field listed twice takes the larger of its depths. An empty field name
+  // is a declaration defect, refused by the walk.
+  struct OutputDepth {
+    std::string  field;
+    HistoryDepth depth;
+  };
+  bool                     outputsDeclared { false };
+  std::vector<OutputDepth> outputDepths    {};
+
   static FillDeclaration replayableWith(HistoryDepth d = {}) {
     FillDeclaration f;
     f.replayable = true;
@@ -181,6 +225,15 @@ struct FillDeclaration {
   FillDeclaration writingAsOf() const {
     FillDeclaration f = *this;
     f.asOfWrites = true;
+    return f;
+  }
+
+  // A copy that declares output field `field` with its own warm-up `d`
+  // (ENC-1904); it makes the output list declared, and so complete.
+  FillDeclaration withOutput(std::string field, HistoryDepth d = {}) const {
+    FillDeclaration f = *this;
+    f.outputsDeclared = true;
+    f.outputDepths.push_back(OutputDepth{std::move(field), d});
     return f;
   }
 
