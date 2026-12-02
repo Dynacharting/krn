@@ -758,7 +758,23 @@ bool AtomicStore::declareRead(const std::string& streamKey, const std::string& f
   if (it != _reads.end() && it->second.contains(field)) return true;
   if (_readsSealed.load(std::memory_order_relaxed)) return false;  // refused
   _reads[streamKey].insert(field);
+  _readGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1900: after the insert
   return true;
+}
+
+// ENC-1900. See the header.
+bool AtomicStore::isKeyRead(const std::string& streamKey, const std::string& field) const {
+  if (readsSealed()) {
+    const auto* fields = sealedReadFieldsFor(streamKey);
+    if (fields && fields->contains(field)) return true;
+  } else {
+    std::lock_guard<std::mutex> lk(_readsMutex);
+    auto it = _reads.find(streamKey);
+    if (it != _reads.end() && it->second.contains(field)) return true;
+  }
+  std::shared_lock lock(_mutex);
+  auto lk = _lookbacks.find(streamKey);
+  return lk != _lookbacks.end() && lk->second.contains(field);   // empty lists are erased
 }
 
 void AtomicStore::sealReads() {

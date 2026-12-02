@@ -111,6 +111,22 @@ public:
   std::vector<std::shared_ptr<INode>> listenersFor(const std::string& symbol,
                                                    const std::string& field) const;
 
+  // ENC-1900 (chart-fill SPEC D-y): the Listener half of "is this key read?".
+  // `engine::ComputeContext::isRead` / `readInterestGeneration` combine it
+  // with the store's half and are what a computer calls.
+  //
+  // `hasListener`: a Listener is registered on (symbol, field). One shared
+  // lock and two lookups in the published snapshot; nothing is copied.
+  bool hasListener(const std::string& symbol, const std::string& field) const;
+
+  // Moves on every registerListener and on every unregisterListener that
+  // removed one (one that finds nothing changes nothing and does not move
+  // it). Never moves on a tick. Lock-free; bumped after the change is
+  // published, under the same lock `hasListener` takes.
+  std::uint64_t listenerGeneration() const noexcept {
+    return _listenerGen.load(std::memory_order_acquire);
+  }
+
   // ENC-1291. How many subscriptions are live RIGHT NOW, across every
   // (symbol, field).
   //
@@ -624,6 +640,7 @@ private:
   mutable std::shared_mutex _histMutex;
   std::uint64_t _histArrivals{0};   // ENC-1882: HistEntry::seq; under _histMutex
   mutable std::shared_mutex _listenerMutex;
+  std::atomic<std::uint64_t> _listenerGen{0};   // ENC-1900, see listenerGeneration
   krn::rt::ThreadPool* _threadPool;
   AtomicStore*         _store;
   util::Config         _cfg;

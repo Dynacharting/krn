@@ -182,6 +182,7 @@ void Dispatcher::registerListener(const std::string& symbol,
   } else {
     _listeners.emplace(symbol, std::move(next));
   }
+  _listenerGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1900
 }
 
 std::size_t Dispatcher::subscriptionCount() const {
@@ -226,6 +227,16 @@ void Dispatcher::unregisterListener(const std::string& symbol,
   } else {
     symIt->second = std::move(next);
   }
+  _listenerGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1900
+}
+
+// ENC-1900. See the header.
+bool Dispatcher::hasListener(const std::string& symbol, const std::string& field) const {
+  std::shared_lock<std::shared_mutex> lock(_listenerMutex);
+  auto sit = _listeners.find(symbol);
+  if (sit == _listeners.end()) return false;
+  auto fit = sit->second->find(field);
+  return fit != sit->second->end() && !fit->second.empty();
 }
 
 std::shared_ptr<const Dispatcher::FieldListeners>

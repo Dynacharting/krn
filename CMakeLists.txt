@@ -517,6 +517,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/InjectedAtomicTest.cpp
     tests/dispatch/InlineDagDriveTest.cpp
     tests/dispatch/StoreWriteElisionTest.cpp
+    tests/dispatch/ReadInterestTest.cpp
     tests/dispatch/ListenerMultiplicityTest.cpp
     tests/dispatch/ListenerSnapshotTest.cpp
     tests/dispatch/RecordIngressEngineTest.cpp
