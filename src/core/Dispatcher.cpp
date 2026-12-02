@@ -617,7 +617,7 @@ void Dispatcher::ingest(const std::string& symbol,
   for (FieldPass& p : passes) {
     storeAndDeliverBuiltins(symbol, *p.field, p.view, elide, readKeys, eventTimeNs,
                             BuiltinPhase::Deliver, &p.results);
-    const StreamValue out{ symbol, p.raw, 0, eventTimeNs };
+    const StreamValue out{ symbol, p.raw, 0, eventTimeNs, 0, {}, /*warm=*/true };   // ENC-1839: raw is warm
     for (auto& node : *p.nodes) {
       deliver(node, out);
     }
@@ -685,7 +685,7 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   const auto& targets = fit->second;
   if (targets.empty()) return;
 
-  StreamValue out{ symbol, value, 0, eventTimeNs };
+  StreamValue out{ symbol, value, 0, eventTimeNs, 0, {}, /*warm=*/true };   // ENC-1839
   for (auto& node : targets) {
     deliver(node, out);
   }
@@ -913,7 +913,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       auto it = results->find(fnName);
       if (it != results->end()) {
         if (!it->second) return;   // it threw in the Store phase
-        const StreamValue derived{ symbol, *it->second, 0, eventTimeNs };
+        const StreamValue derived{ symbol, *it->second, 0, eventTimeNs, 0, {}, /*warm=*/true };
         if (bareIt != symListeners.end())
           for (auto& l : bareIt->second) deliver(l, derived);
         if (nsIt != symListeners.end())
@@ -967,7 +967,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
 
     if (!deliverNow) return;
     // Same routing rule as the raw-field path — see Dispatcher::deliver.
-    const StreamValue derived{ symbol, result, 0, eventTimeNs };
+    const StreamValue derived{ symbol, result, 0, eventTimeNs, 0, {}, /*warm=*/true };
     const auto notify = [&](const std::vector<std::shared_ptr<INode>>& targets) {
       for (auto& listener : targets) {
         deliver(listener, derived);
