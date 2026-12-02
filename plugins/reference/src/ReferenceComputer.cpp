@@ -46,9 +46,10 @@ void ReferenceComputer::compute(const std::string& symbol,
   double x = 0.0;
   if (!fields.tryGetNumber(kIn, x)) return;
 
-  // How far back a reader re-reads either key (-1: nobody declared one).
-  const std::int64_t lookback =
-      std::max(ctx.lookbackNs(symbol, kSum), ctx.lookbackNs(symbol, kSumSq));
+  // How far back the store keeps either key (ENC-1871: back to the reading
+  // clock's floor); not declared when nobody re-reads them by event time.
+  AsOfRetention retention = ctx.retention(symbol, kSum);
+  retention.merge(ctx.retention(symbol, kSumSq));
 
   std::lock_guard<std::mutex> lk(mx_);
   History& h = byStream_[symbol];
@@ -92,20 +93,21 @@ void ReferenceComputer::compute(const std::string& symbol,
     h.written = true;
   }
 
-  // Keep what a reader can still ask about: the events inside the lookback
-  // and the newest one before it. Fold the rest into the base.
+  // Keep what a reader can still ask about: the events at or after the
+  // retention's cutoff and the newest one before it. Fold the rest.
   auto fold = [&h, &kept] {
     h.base = kept.front().after;
     h.foldedMaxNs = std::max(h.foldedMaxNs, kept.front().timeNs);
     kept.pop_front();
   };
-  std::int64_t cutoff = std::numeric_limits<std::int64_t>::min();
-  const bool keepSpan = lookback >= 0 &&
-      !__builtin_sub_overflow(kept.back().timeNs, lookback, &cutoff);
-  if (lookback < 0) {
+  if (!retention.declared()) {
     while (kept.size() > 1) fold();
-  } else if (keepSpan) {
-    while (kept.size() > 1 && kept[1].timeNs < cutoff) fold();
+  } else {
+    const std::int64_t cutoff = retention.cutoffNs(kept.back().timeNs);
+    // INT64_MIN (a clock that has seen no data yet) keeps everything, up to
+    // the cap below.
+    if (cutoff != std::numeric_limits<std::int64_t>::min())
+      while (kept.size() > 1 && kept[1].timeNs < cutoff) fold();
   }
   while (kept.size() > kMaxKeptEvents) fold();
 }

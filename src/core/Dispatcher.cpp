@@ -511,7 +511,7 @@ void Dispatcher::ingest(const std::string& symbol,
       }
       auto& fh = symFields[field];
       if (fh.lookbackGen != gen) {
-        fh.lookbackNs  = builtinLookbackNs(symbol, field);
+        fh.retention   = builtinRetention(symbol, field);
         fh.lookbackGen = gen;
       }
       auto& e = fh.entries;
@@ -545,14 +545,21 @@ void Dispatcher::ingest(const std::string& symbol,
         }
       }
 
-      // Trim: the last `_maxHistory` entries, and with a lookback the
-      // `_maxHistory` entries before the first one inside it.
-      std::int64_t cutoff = 0;
-      const bool keepSpan = fh.lookbackNs >= 0 &&
-          !__builtin_sub_overflow(e.back().first, fh.lookbackNs, &cutoff);
-      const bool keepAll  = fh.lookbackNs >= 0 && !keepSpan;   // overflow: keep
-      while (e.size() > _maxHistory && !keepAll) {
-        if (keepSpan) {
+      // Trim: the last `_maxHistory` entries, and with a declared key the
+      // `_maxHistory` entries before the first one inside its retention —
+      // ENC-1871: measured from the READING CLOCK's floor (`AsOfRetention`),
+      // not from this field's newest entry, which may run ahead of it.
+      // `keepAll` (a clock that has seen no data yet) is still bounded: past
+      // the store's version cap plus one window, the oldest goes, as the
+      // store's own cap drops (and counts) the versions it would have fed.
+      const bool declared = fh.retention.declared();
+      const std::int64_t cutoff = declared ? fh.retention.cutoffNs(e.back().first) : 0;
+      const bool keepAll  = declared && cutoff == std::numeric_limits<std::int64_t>::min();
+      const bool keepSpan = declared && !keepAll;
+      const std::size_t hardCap = !declared ? 0
+          : (_store ? _store->maxAsOfVersions() : kMaxAsOfVersions) + _maxHistory;
+      while (e.size() > _maxHistory && (!keepAll || e.size() > hardCap)) {
+        if (keepSpan && e.size() <= hardCap) {
           const auto firstIn = std::lower_bound(
               e.begin(), e.end(), cutoff,
               [](const auto& v, std::int64_t x) { return v.first < x; });
@@ -703,14 +710,14 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
 
 // ENC-1842. The widest lookback a clock reader declared on a store key this
 // field's builtins write: `<fn>` (flat) or `<field>.<fn>` (namespaced).
-std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
-                                           const std::string& field) const {
-  if (!_store) return -1;
+AsOfRetention Dispatcher::builtinRetention(const std::string& symbol,
+                                          const std::string& field) const {
+  if (!_store) return {};
   const bool nsByField = _cfg.atomicKeyNamespaceByField;
   const std::string prefix = field + ".";
   auto& fmap = FunctionMap::instance();
-  std::int64_t widest = -1;
-  for (const auto& [key, lb] : _store->declaredLookbacks(symbol)) {
+  AsOfRetention widest;
+  for (const auto& [key, kept] : _store->declaredLookbacks(symbol)) {
     std::string fn;
     if (nsByField) {
       if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0)
@@ -724,7 +731,7 @@ std::int64_t Dispatcher::builtinLookbackNs(const std::string& symbol,
       isBuiltin = static_cast<bool>(fmap.getFunction(fn));
     } catch (const std::exception&) {   // not a builtin: a raw or computer key
     }
-    if (isBuiltin) widest = std::max(widest, lb);
+    if (isBuiltin) widest.merge(kept);
   }
   return widest;
 }
@@ -746,9 +753,9 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
   const auto& e = view.entries;
   const std::int64_t newest = e.back().first;
   constexpr std::size_t kNone = static_cast<std::size_t>(-1);
-  const std::int64_t lb =
-      view.fromIdx == kNone ? -1 : _store->lookbackNs(symbol, storedKey);
-  if (lb < 0) {
+  const AsOfRetention kept =
+      view.fromIdx == kNone ? AsOfRetention{} : _store->retention(symbol, storedKey);
+  if (!kept.declared()) {
     // A current value that threw writes nothing, as before.
     if (current)
       _store->setDerivedAt(symbol, storedKey, {{newest, value(current)}},
@@ -758,8 +765,10 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
   // Start at the change, or at the base the store keeps below its cutoff if
   // that is later (anything older is pruned on write).
   std::size_t start = view.fromIdx;
-  std::int64_t cutoff = 0;
-  if (!__builtin_sub_overflow(newest, lb, &cutoff)) {
+  // ENC-1871: the cutoff the store prunes this key to (its reading clock's
+  // floor); INT64_MIN keeps everything.
+  const std::int64_t cutoff = kept.cutoffNs(newest);
+  if (cutoff != std::numeric_limits<std::int64_t>::min()) {
     auto firstIn = std::lower_bound(
         e.begin(), e.end(), cutoff,
         [](const auto& v, std::int64_t x) { return v.first < x; });

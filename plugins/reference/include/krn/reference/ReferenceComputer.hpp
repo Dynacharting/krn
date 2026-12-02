@@ -44,18 +44,19 @@ namespace krn::synthetic {
 // event — older than one already seen — is inserted at its own time and every
 // later version is recomputed and rewritten: a running sum changes as of the
 // late event's time and every time after it. The events kept are those inside
-// the widest lookback a reader declared on either key, plus the newest one
-// before it (the version in force at the cutoff); older ones are folded into a
-// base. Every version AFTER the folded events stays exact, because a sum does
+// the store's retention of either key (ENC-1871: back to the reading clock's
+// floor), plus the newest one before it (the version in force at the cutoff);
+// older ones are folded into a base. Every version AFTER the folded events stays exact, because a sum does
 // not care where in the folded part a late event falls; the late event's own
 // value is not known when it falls below the newest folded event (the base
 // holds events from after it), so no version is written at its time rather
-// than an invented one. That happens only when a reader's lookback reaches
+// than an invented one. That happens only when a reader's retention reaches
 // further back than what was kept before it was declared (a reader declared
 // mid-stream, or a wider second reader); the store then answers that time as
-// it answers any time older than its kept versions. With no lookback declared
-// only the newest event is kept (a latest read needs no versions). This is the shape a history-dependent
-// computer follows; it is declared `FillDeclaration::asOfWrites`.
+// it answers any time older than its kept versions (unknown, ENC-1871). With
+// no retention declared only the newest event is kept (a latest read needs no
+// versions). This is the shape a history-dependent computer follows; it is
+// declared `FillDeclaration::asOfWrites`.
 class ReferenceComputer final : public engine::IEventComputer {
 public:
   static constexpr std::string_view kEventType   = "reference.tick";
@@ -64,7 +65,7 @@ public:
   static constexpr std::string_view kSumSqKey    = "reference.sumsq";
   static constexpr std::size_t      kWarmupTicks = 3;
   // A safety cap on kept events per stream (an untimed stream or one repeating
-  // one event time never ages out of a lookback). Past it the oldest event is
+  // one event time never ages out of a retention). Past it the oldest event is
   // folded into the base: later values stay exact, and the store's own version
   // cap (`kMaxAsOfVersions`, the same size) has already dropped its version.
   static constexpr std::size_t      kMaxKeptEvents = 100'000;

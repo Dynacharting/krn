@@ -29,9 +29,9 @@ void ComputeContext::setVersions(
   store->setDerivedAt(streamKey, field, versions, eventTimeNs, deferredWatchers);
 }
 
-std::int64_t ComputeContext::lookbackNs(const std::string& streamKey,
+AsOfRetention ComputeContext::retention(const std::string& streamKey,
                                         const std::string& field) const {
-  return store ? store->lookbackNs(streamKey, field) : -1;
+  return store ? store->retention(streamKey, field) : AsOfRetention{};
 }
 
 // The JSON DOM adapter. Lives in a .cpp so `IEventComputer.hpp` — which every
