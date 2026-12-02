@@ -96,25 +96,40 @@ TEST(AsOfLookbackWithdraw, TheReproEndsWithOneVersionAfterTeardown) {
       << "an undeclared key answers every time with its latest arrival";
 }
 
-// Without the teardown, the same repro is bounded by the cap and counted.
+// Without the teardown, the same repro is bounded by the cap and counted. Run
+// end to end under a small cap (a Debug build pays ~0.1 ms per live tick).
 TEST(AsOfLookbackWithdraw, TheReproWithoutTeardownStopsAtTheCapAndCounts) {
   Rig rig;
+  rig.store.setMaxAsOfVersions(1'000);
   auto chain = rig.build(kHugeLateness);
   const auto before = util::MetricRegistry::instance().snapshotCounters();
   const double metric0 = before.contains("store.asof_versions_dropped")
                              ? before.at("store.asof_versions_dropped") : 0.0;
-  for (int i = 0; i < 200'000; ++i) rig.tick(i);
-  EXPECT_EQ(rig.store.versionCount("BTC", "vol"), kMaxAsOfVersions);
-  EXPECT_EQ(rig.store.asOfVersionsDropped(), 200'000u - kMaxAsOfVersions);
+  for (int i = 0; i < 5'000; ++i) rig.tick(i);
+  EXPECT_EQ(rig.store.versionCount("BTC", "vol"), 1'000u);
+  EXPECT_EQ(rig.store.asOfVersionsDropped(), 4'000u);
   const auto after = util::MetricRegistry::instance().snapshotCounters();
-  EXPECT_GE(after.at("store.asof_versions_dropped") - metric0,
-            double(200'000u - kMaxAsOfVersions));
+  ASSERT_TRUE(after.contains("store.asof_versions_dropped"));
+  EXPECT_GE(after.at("store.asof_versions_dropped") - metric0, 4'000.0);
   // A time older than what the cap kept reads the oldest kept, never nothing.
   auto old = rig.store.getAsOf("BTC", "vol", (kT0Ms + 10) * kMsNs);
   ASSERT_TRUE(old.has_value());
-  EXPECT_EQ(std::get<double>(*old), double(200'000 - kMaxAsOfVersions));
+  EXPECT_EQ(std::get<double>(*old), 4'000.0);
   teardown(chain);
   EXPECT_EQ(rig.store.versionCount("BTC", "vol"), 1u);
+}
+
+// The default cap: 200,000 in-order versions on a key declared ~126 years
+// back keep exactly `kMaxAsOfVersions`, the rest counted.
+TEST(AsOfLookbackWithdraw, TheDefaultCapHoldsUnderTheLargestLateness) {
+  AtomicStore store;
+  EXPECT_EQ(store.maxAsOfVersions(), kMaxAsOfVersions);
+  store.declareLookback("BTC", "vol", 4'000'000'000'000LL * kMsNs);
+  for (int i = 1; i <= 200'000; ++i) store.setAt("BTC", "vol", double(i), i * kMsNs);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), kMaxAsOfVersions);
+  EXPECT_EQ(store.asOfVersionsDropped(), 200'000u - kMaxAsOfVersions);
+  store.withdrawLookback("BTC", "vol", 4'000'000'000'000LL * kMsNs);
+  EXPECT_EQ(store.versionCount("BTC", "vol"), 1u);
 }
 
 // Declarations are reference-counted: the widest LIVE one governs, a narrower
