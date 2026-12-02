@@ -394,6 +394,8 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
 void AtomicStore::withdrawLookback(const std::string& streamKey, const std::string& field,
                                    std::int64_t lookbackNs) {
   if (lookbackNs < 0) return;
+  std::size_t capDrops = 0;
+  {
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
@@ -424,7 +426,11 @@ void AtomicStore::withdrawLookback(const std::string& streamKey, const std::stri
     s.pruned = false;
     return;
   }
-  prune(s);   // narrower now: drop what only the withdrawn declaration kept
+  // Narrower now: drop what only the withdrawn declaration kept. The cap's
+  // share is counted (non-zero only if the cap was lowered since the write).
+  capDrops = prune(s);
+  }
+  countCapDrops(capDrops, streamKey, field);
 }
 
 std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
