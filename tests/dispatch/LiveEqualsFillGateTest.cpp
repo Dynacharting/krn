@@ -232,7 +232,8 @@ std::string show(double v) {
 enum class Clock { BucketTime, Interval };
 
 struct Reader {
-  std::string                    key;
+  std::string                    key;     // the label results are compared under
+  std::string                    field;   // the key the AtomicAccessor reads
   std::map<std::int64_t, Read>   bars;    // BucketTime: per bucket, the newest view
   std::vector<Read>              pulses;  // every value sent, in delivery order
 };
@@ -247,9 +248,13 @@ struct Result {
   }
 };
 
-std::vector<std::string> readKeys(const BookProvider& book) {
-  return {"px", "bid", "px.mean", "bid.mean",
-          std::string(ReferenceComputer::kSumKey), book.key()};
+// The book's namespace is unique per run (ENC-1102), so it is compared under
+// the label `book.depth`.
+constexpr const char* kBookLabel = "book.depth";
+std::vector<std::pair<std::string, std::string>> readKeys(const BookProvider& book) {
+  const std::string sum(ReferenceComputer::kSumKey);
+  return {{"px", "px"}, {"bid", "bid"}, {"px.mean", "px.mean"},
+          {"bid.mean", "bid.mean"}, {sum, sum}, {kBookLabel, book.key()}};
 }
 
 Result runGate(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenessMs = 180'000) {
@@ -272,7 +277,8 @@ Result runGate(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenes
   deps.dispatcher = &disp;
 
   Result out;
-  for (const std::string& k : readKeys(book)) out.readers.push_back(Reader{k, {}, {}});
+  for (const auto& [label, field] : readKeys(book))
+    out.readers.push_back(Reader{label, field, {}, {}});
 
   std::vector<tree::BuiltChain> chains;
   auto build = [&](const std::string& json, std::shared_ptr<nodes::Responder> r) {
@@ -303,16 +309,15 @@ Result runGate(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenes
     build(R"({"key":)" + std::to_string(key) + R"(,"streamKey":")" + kSym +
               R"(","field":"px","node":{)" + clockNode +
               R"(,"child":{"type":"AtomicAccessor","streamKey":")" + kSym +
-              R"(","field":")" + rd->key + R"("}}})",
+              R"(","field":")" + rd->field + R"("}}})",
           responder);
   }
-  // A builtin is computed only while something subscribes to it (ENC-792): a
-  // chart showing the builtin's own series, as in AsOfBuiltinTest.
+  // A field's builtins are computed only while a Listener subscribes to the
+  // field (ENC-792): the clocks subscribe to `px`; a chart showing the raw bid
+  // series subscribes to `bid`.
   auto sink = std::make_shared<nodes::Responder>(
       [](const server::RequestKey&, const StreamValue&) {}, server::RequestKey{99});
-  for (const char* b : {"px.mean", "bid.mean"})
-    build(std::string(R"({"key":99,"streamKey":")") + kSym + R"(","field":")" + b + R"("})",
-          sink);
+  build(std::string(R"({"key":99,"streamKey":")") + kSym + R"(","field":"bid"})", sink);
 
   for (const Tick& t : ticks) {
     const std::int64_t ns = (kT0Ms + t.ms) * kMsNs;
@@ -587,6 +592,9 @@ TEST(LiveEqualsFillGate, BucketTimeTwoFeedConnectionsWithTradeStragglers) {
     while (q < quotes.size() && quotes[q].ms + 40'000 <= newestTrade) live.push_back(quotes[q++]);
   }
   ASSERT_EQ(q, quotes.size());
+  // A last trade after the last quote, so every re-sampled bar is delivered.
+  trades.push_back(trade(480'000, 21, 13));
+  live.push_back(trades.back());
   ASSERT_TRUE(live.back().isTrade());
   std::vector<Tick> all = trades;
   all.insert(all.end(), quotes.begin(), quotes.end());
