@@ -159,26 +159,21 @@ TEST(BucketTimeTest, ALateArrivalReFiresItsOwnBucketNotTheOpenOne) {
   EXPECT_EQ(rec->got[1].bucketStartMs, kT0Ms);
   EXPECT_EQ(rec->got[1].eventTimeNs, ns(kT0Ms + 900));
 
-  // Older than the bucket's sampled tick: as of the bucket's last event (900)
-  // the store's answer is unchanged, so the re-fire repeats it (ENC-1841: a
-  // straggler can change the as-of answer of any field it carries, and the
-  // node cannot see which fields its child reads).
+  // Older than the bucket's sampled tick, and the key's next version (900)
+  // already sampled it: as of 900 nothing changed, so nothing fires (ENC-1841,
+  // `asOfChangedUntil`).
   store.setAt("AAPL", "close", 0.5, ns(kT0Ms + 600));
-  auto again = bt.bindAtClock(at(kT0Ms + 600));
-  ASSERT_TRUE(again);
-  again();
-  ASSERT_EQ(rec->got.size(), 3u);
-  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[2].value), 2.0);
-  EXPECT_EQ(rec->got[2].eventTimeNs, ns(kT0Ms + 900));
+  EXPECT_FALSE(bt.bindAtClock(at(kT0Ms + 600)))
+      << "the bucket's as-of answer is unchanged";
 
   auto d1 = bt.bindAtClock(at(kT0Ms + 2100));      // closes bucket T0+1s
   ASSERT_TRUE(d1);
   d1();
-  ASSERT_EQ(rec->got.size(), 4u);
-  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[3].value), 3.0)
+  ASSERT_EQ(rec->got.size(), 3u);
+  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[2].value), 3.0)
       << "the open bucket kept its own sample; no straggler leaked into it";
-  EXPECT_EQ(rec->got[3].bucketStartMs, kT0Ms + 1000);
-  EXPECT_EQ(rec->got[3].eventTimeNs, ns(kT0Ms + 1500));
+  EXPECT_EQ(rec->got[2].bucketStartMs, kT0Ms + 1000);
+  EXPECT_EQ(rec->got[2].eventTimeNs, ns(kT0Ms + 1500));
   EXPECT_EQ(bt.lateDropped(), 0u);
 }
 
