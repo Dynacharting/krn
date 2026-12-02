@@ -97,6 +97,24 @@ engine::EngineRegistries buildRegs(util::Config& cfg, AtomicStore& store,
   };
 }
 
+// `ReferenceConnector::registerWith` marks the `reference` namespace
+// pipeline-only in a process-global registry; put it back as found so a later
+// test (ListenerTest.ReferencePluginDeclaresItsNamespacePipelineOnly) sees the
+// state it expects.
+class RestorePipelineOnly {
+public:
+  RestorePipelineOnly()
+    : wasMarked_(AtomicProviderRegistry::isPipelineOnlyKey(ns() + ".x")) {}
+  ~RestorePipelineOnly() {
+    if (!wasMarked_) AtomicProviderRegistry::unmarkPipelineOnly(ns());
+  }
+private:
+  static std::string ns() {
+    return std::string(synthetic::ReferenceConnector::kPipelineOnlyNamespace);
+  }
+  bool wasMarked_;
+};
+
 std::string barsRequest(const std::string& clockField, const std::string& readKey,
                         std::int64_t latenessMs) {
   return R"({"key":1,"streamKey":"REF","field":")" + clockField +
@@ -114,6 +132,7 @@ Bars run(const char* eventType, const std::string& inputField,
          const std::string& readKey, const std::vector<Tick>& ticks,
          std::int64_t latenessMs = 60'000) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
   boost::asio::io_context ioc;
@@ -304,6 +323,7 @@ BuildResult buildBars(Dispatcher& disp, AtomicStore& store, const std::string& j
 // as-of read, naming the computer; the same tree builds once it declares.
 TEST(AsOfComputerGate, AnUndeclaredRegistryComputerRefusesAnAsOfRead) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   engine::EventComputerRegistry::registerFactory(
       "asof.gate.test", "gate.untimed",
       [] { return std::make_unique<UntimedComputer>(); },
@@ -320,6 +340,7 @@ TEST(AsOfComputerGate, AnUndeclaredRegistryComputerRefusesAnAsOfRead) {
 
 TEST(AsOfComputerGate, ADeclaredRegistryComputerBuilds) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   engine::EventComputerRegistry::registerFactory(
       "asof.gate.test", "gate.timed",
       [] { return std::make_unique<UntimedComputer>(); },
@@ -333,6 +354,7 @@ TEST(AsOfComputerGate, ADeclaredRegistryComputerBuilds) {
 // Undeclared counts as not declared.
 TEST(AsOfComputerGate, AnUnnamedUndeclaredComputerRefuses) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   engine::EventComputerRegistry::registerFactory(
       "asof.gate.test", [] { return std::make_unique<UntimedComputer>(); });
   AtomicStore store;
@@ -345,6 +367,7 @@ TEST(AsOfComputerGate, AnUnnamedUndeclaredComputerRefuses) {
 // the gate, whatever is registered.
 TEST(AsOfComputerGate, ATreeWithNoAsOfClockStillBuilds) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   engine::EventComputerRegistry::registerFactory(
       "asof.gate.test", [] { return std::make_unique<UntimedComputer>(); });
   AtomicStore store;
@@ -356,6 +379,7 @@ TEST(AsOfComputerGate, ATreeWithNoAsOfClockStillBuilds) {
 // `addComputer` computers count too, by their own flag.
 TEST(AsOfComputerGate, AnAddComputerComputerCountsByItsFlag) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   {
     AtomicStore store;
     Dispatcher disp(nullptr, &store);
@@ -377,6 +401,7 @@ TEST(AsOfComputerGate, AnAddComputerComputerCountsByItsFlag) {
 // declares) once the Dispatcher that installed it is gone.
 TEST(AsOfComputerGate, AGateOutlivingItsDispatcherDoesNothing) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   engine::EventComputerRegistry::registerFactory(
       "asof.gate.test", [] { return std::make_unique<UntimedComputer>(); });
   AtomicStore store;
@@ -393,6 +418,7 @@ TEST(AsOfComputerGate, AGateOutlivingItsDispatcherDoesNothing) {
 // an as-of tree (the acceptance runs above depend on this too).
 TEST(AsOfComputerGate, TheReferencePluginComputersAreDeclared) {
   testsupport::ScopedComputerRegistrations scope;
+  RestorePipelineOnly restorePipelineOnly;
   AtomicStore store;
   Dispatcher disp(nullptr, &store);
   boost::asio::io_context ioc;
