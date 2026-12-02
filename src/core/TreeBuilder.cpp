@@ -1146,7 +1146,7 @@ private:
 
 // RefStub: the no-op head a `Ref` returns (ENC-647). A Ref has no local
 // upstream — its binding's producer feeds the Ref's downstream directly (via a
-// RefFanOut) — so this stub never receives values. It exists only to satisfy the
+// Tee) — so this stub never receives values. It exists only to satisfy the
 // builder contract (every buildOne returns an INode) and is kept alive by
 // whatever consumes the Ref position (e.g. an Aggregate's roots).
 class RefStub final : public krn::INode {
@@ -1156,50 +1156,6 @@ public:
   // ENC-1854: a value handed to the stub is dropped; the producer marks what
   // the binding hands on.
   bool withholdsValue() const noexcept override { return true; }
-};
-
-// RefFanOut: the fan-out a `Let` puts in front of a binding's 2+ Ref consumers
-// (ENC-1837). Each consumer is a Ref's DOWNSTREAM — a node the Let did not
-// build and does not own (often the caller's own `downstream`, owned by a
-// ChainRoot, an Aggregate's port or the session). It used to be a `Tee`, which
-// exclusively owns its outputs and shuts each down, so tearing the Let down —
-// a normal teardown, or a SubBuildUnwind after a later sibling threw — shut
-// down the caller's node. Inside a GroupSplit that silenced every healthy
-// sibling key sharing the downstream, with no error.
-//
-// Same data plane as a Tee (the value, unchanged, into every consumer). On
-// shutdown it stops forwarding and DROPS its references; it never calls
-// `shutdown()` on a consumer. The consumers' owners tear them down.
-class RefFanOut final : public krn::INode {
-public:
-  explicit RefFanOut(std::vector<std::shared_ptr<krn::INode>> borrowed)
-    : outputs_(std::move(borrowed)) {}
-
-  void onValue(const krn::StreamValue& sv) override {
-    if (stopping_.load(std::memory_order_acquire)) return;
-    std::vector<std::shared_ptr<krn::INode>> outs;
-    {
-      std::lock_guard<std::mutex> lk(mx_);
-      outs = outputs_;
-    }
-    for (const auto& o : outs)
-      if (o) o->onValue(sv);
-  }
-
-  void shutdown() noexcept override {
-    stopping_.store(true, std::memory_order_release);
-    std::vector<std::shared_ptr<krn::INode>> outs;
-    {
-      std::lock_guard<std::mutex> lk(mx_);
-      outs.swap(outputs_);
-    }
-    // Released, not shut down: these nodes are borrowed.
-  }
-
-private:
-  std::atomic<bool>                        stopping_{false};
-  std::mutex                               mx_;
-  std::vector<std::shared_ptr<krn::INode>> outputs_;
 };
 
 } // namespace
@@ -2814,8 +2770,8 @@ void registerBuiltinNodeTypes() {
   // Tee fans each incoming value out to every output subtree, unchanged. Each
   // entry of "outputs" is built as an independent subtree terminating in the
   // shared `downstream`, so a Tee taps one upstream value into N parallel
-  // branches. It owns (and shuts down) every branch it built. A Let's Ref
-  // fan-out is NOT a Tee: it is RefFanOut, which borrows its outputs (ENC-1837).
+  // branches. It owns (and shuts down) every branch it built; a Let's Ref
+  // fan-out is a Tee over BORROWED outputs, which it never shuts (ENC-1837).
   NodeTypeRegistry::registerNodeType("Tee",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
@@ -2986,7 +2942,7 @@ void registerBuiltinNodeTypes() {
   // Ref taps a named let-binding (ENC-647). It registers its downstream as a
   // consumer of the binding in the active scope and returns a no-op stub — the
   // binding's producer (built by the enclosing Let) fans its values into this
-  // downstream via a RefFanOut (ENC-1837). Errors if used outside a Let or naming an unknown
+  // downstream via a borrowing Tee (ENC-1837). Errors if used outside a Let or naming an unknown
   // binding.
   NodeTypeRegistry::registerNodeType("Ref",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
@@ -3019,7 +2975,7 @@ void registerBuiltinNodeTypes() {
   // tree into a reuse DAG. Shape: {"type":"Let","bindings":{name:<producer>},
   // "body":<subtree-with-Refs>}. Two passes: (1) build the body under a fresh
   // scope so Refs register their consumers; (2) for each referenced binding,
-  // build its producer ONCE feeding a RefFanOut over its consumers (or the
+  // build its producer ONCE feeding a Tee over its consumers (or the
   // lone consumer directly). The consumers are borrowed, so the fan-out never
   // shuts them down (ENC-1837). Unreferenced bindings are not built. Producers see the
   // OUTER scope only, so sibling bindings can't reference each other — no
@@ -3055,7 +3011,7 @@ void registerBuiltinNodeTypes() {
       auto bodyHead = tree::buildOne(v["body"], defaultStreamKey, bodyDeps, downstream);
       unwind.keep(bodyHead);
 
-      // Pass 2: build each referenced binding's producer once -> RefFanOut/consumer.
+      // Pass 2: build each referenced binding's producer once -> Tee/consumer.
       std::vector<std::shared_ptr<INode>> roots;
       std::vector<std::weak_ptr<INode>>   clockTargets;   // ENC-1290 (D5/Q1)
       for (auto& [name, consumers] : scope.consumers) {
@@ -3065,9 +3021,9 @@ void registerBuiltinNodeTypes() {
         if (consumers.size() == 1) {
           sink = consumers.front();
         } else {
-          // Borrowed consumers: a RefFanOut, never a Tee, so tearing the Let
+          // Borrowed consumers: a Tee over Outputs::Borrowed, so tearing the Let
           // down never shuts a node the Let did not build (ENC-1837).
-          auto fan = std::make_shared<RefFanOut>(consumers);
+          auto fan = std::make_shared<Tee>(consumers, Tee::Outputs::Borrowed);
           roots.push_back(fan);  // own the fan-out (a Listener producer holds it weakly)
           sink = fan;            // lifecycle, NOT a clock target (ENC-1290)
         }

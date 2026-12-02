@@ -14,12 +14,14 @@
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/nodes/Tee.hpp"
 #include "krn/util/Config.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -64,6 +66,46 @@ void tick(Dispatcher& disp, const std::string& sym, int i) {
   ev.payload     = payload;
   ev.eventTimeNs = kT0Ns + i * kStepNs;
   disp.onTick(ev);
+}
+
+// --- The Tee mode itself --------------------------------------------------
+
+// A probe that samples at the clock, so the clock-hop answers are not all false.
+class ClockProbe final : public INode {
+public:
+  void onValue(const StreamValue&) override { values.fetch_add(1); }
+  void shutdown() noexcept override { shutdowns.fetch_add(1); }
+  bool samplesAtClock() const noexcept override { return true; }
+  std::function<void()> bindAtClock(const StreamValue& sv) override {
+    return [this, sv] { onValue(sv); };
+  }
+  std::atomic<int> values{0};
+  std::atomic<int> shutdowns{0};
+};
+
+TEST(LetBorrowedConsumer, ABorrowingTeeForwardsLikeAnOwningOneAndShutsNothing) {
+  for (const auto mode : {Tee::Outputs::Owned, Tee::Outputs::Borrowed}) {
+    auto a = std::make_shared<ClockProbe>();
+    auto b = std::make_shared<Probe>();
+    Tee tee({a, b}, mode);
+    // The data plane and the clock-hop answers do not depend on ownership.
+    EXPECT_TRUE(tee.samplesAtClock());
+    EXPECT_FALSE(tee.withholdsValue());
+    StreamValue sv;
+    sv.symbol = "BTC";
+    tee.onValue(sv);
+    if (auto deliver = tee.bindAtClock(sv)) deliver();
+    EXPECT_EQ(a->values.load(), 2);
+    EXPECT_EQ(b->count("BTC"), 2u);
+
+    tee.shutdown();
+    const int expected = mode == Tee::Outputs::Owned ? 1 : 0;
+    EXPECT_EQ(a->shutdowns.load(), expected);
+    EXPECT_EQ(b->shutdowns.load(), expected);
+    EXPECT_EQ(tee.size(), 0u) << "a shut Tee still holds its outputs";
+    tee.onValue(sv);
+    EXPECT_EQ(a->values.load(), 2) << "a shut Tee still forwards";
+  }
 }
 
 // --- The Let alone, against a probe terminal --------------------------------
