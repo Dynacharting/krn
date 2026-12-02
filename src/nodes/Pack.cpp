@@ -1,6 +1,7 @@
 #include "krn/nodes/Pack.hpp"
 #include "krn/util/Logger.hpp"
 #include "krn/util/Metrics.hpp"
+#include <algorithm>
 #include <iterator>
 #include <stdexcept>
 
@@ -68,7 +69,11 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
     const std::size_t n = names_.size();
     // ENC-1847: a value for a bucket key older than every key kept cannot be
     // joined with the other fields' values for its bucket any more.
-    late = bucket != 0 && st.horizon && bucket <= *st.horizon;
+    // So is a NEW key older than every kept key while the keys are full: it
+    // would be evicted the moment it was inserted.
+    late = bucket != 0 &&
+           ((st.horizon && bucket <= *st.horizon) ||
+            (st.keys.size() >= MAX_KEYS && bucket < *st.keys.begin()));
     if (!late) {
       const bool seen = st.stamp[idx] != 0 || st.unkeyed[idx] ||
                         !st.byKey[idx].empty() || st.floor[idx];
@@ -81,6 +86,8 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
       } else {
         st.byKey[idx][bucket] = ArgValue{sv.value};
         st.keys.insert(bucket);
+        auto& et = st.keyEventNs[bucket];
+        et = std::max(et, sv.eventTimeNs);
       }
 
       // The record under key `k` (nullopt: the latest record), or nothing if
@@ -143,11 +150,15 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
           // order that is only this key: exactly combineLatest.
           const auto& mine = st.byKey[idx];
           auto next = mine.upper_bound(bucket);
+          // A later key's record keeps an event time inside that key (the
+          // newest any field brought for it), never the arriving value's: a
+          // downstream event-time window places a value by its event time.
           for (auto k = st.keys.lower_bound(bucket); k != st.keys.end(); ++k) {
             if (next != mine.end() && *k >= next->first) break;
             if (auto rec = recordAt(*k, /*exact=*/false))
               outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, *k,
-                                         sv.eventTimeNs});
+                                         *k == bucket ? sv.eventTimeNs
+                                                      : st.keyEventNs[*k]});
           }
         }
         if (!outs.empty()) ds = downstream_;
@@ -164,6 +175,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
           st.byKey[i].erase(f);
         }
         st.keys.erase(st.keys.begin());
+        st.keyEventNs.erase(oldest);
         st.horizon = oldest;
       }
     }

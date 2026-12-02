@@ -119,12 +119,16 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
     if (!anyUnkeyed) {
       // ENC-1847 — every input keyed: the tuple for THIS bucket key, kept
       // once complete so a re-sent bucket updates and re-emits its own tuple.
-      // The barrier's slots still follow every value, so a join that turns
-      // out to have an unkeyed input (below) starts from where it would have.
-      if (!sb.slots[portIndex].has_value()) ++sb.filled;
-      sb.slots[portIndex] = sv.value;
-      late = sb.horizon && bucket <= *sb.horizon;
+      // Too late: at or before the newest key evicted, or a NEW key older
+      // than every kept key while the keys are full (it would be evicted the
+      // moment it was inserted).
+      late = (sb.horizon && bucket <= *sb.horizon) ||
+             (sb.byKey.size() >= MAX_KEYS && bucket < sb.byKey.begin()->first);
       if (!late) {
+        // The barrier's slots still follow every value, so a join that turns
+        // out to have an unkeyed input (below) starts from where it would.
+        if (!sb.slots[portIndex].has_value()) ++sb.filled;
+        sb.slots[portIndex] = sv.value;
         auto& t = sb.byKey[bucket];
         if (t.slots.empty()) t.slots.resize(arity_);
         if (!t.slots[portIndex].has_value()) ++t.filled;
@@ -133,6 +137,11 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
           batch.reserve(arity_);
           for (std::size_t i = 0; i < arity_; ++i) batch.push_back(*t.slots[i]);
           p = parent_;
+          // An emitted tuple's values are consumed by the barrier too, as
+          // they were before ENC-1847, so an input that later turns unkeyed
+          // does not re-pair them.
+          for (auto& s : sb.slots) s.reset();
+          sb.filled = 0;
         }
         // Bound the kept keys: the oldest goes, and a value for it or an
         // older key is too late from then on.

@@ -88,8 +88,12 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   holds a value for it; with `onUpdate`, the record for a key takes each
   field's value *as of* that key (its value for the greatest key at or before
   it, so a field that skipped a bucket is carried forward, as combineLatest
-  did), and a re-send also re-emits the later keys whose record read the
-  re-sent value. In key order both are exactly the old behaviour. An
+  did), and a value for a key also re-emits the later keys whose record read
+  it — each at an event time inside its own key, so a rollup downstream places
+  it right. When every input's values arrive in key order across all inputs,
+  both policies behave exactly as before; when one input lags another (it
+  closes a bucket after another input has moved on), the lagging bucket is no
+  longer torn or lost but joined with the same bucket. An
   `Aggregate` whose inputs are all keyed keeps one tuple per key and re-emits
   it when any member is re-sent; a bucket one input never emits completes no
   tuple. An `Aggregate` with an unkeyed input (a raw source beside a window)
