@@ -253,60 +253,112 @@ TEST(HistoryBoundByLateness, LatenessAtTheCapBuildsAndLiveMatchesTheFill) {
 }
 
 // ---------------------------------------------------------------------------
-// The bound itself: what the key flow computes, and that a node keeps exactly
-// that much — so a short lateness keeps a short history.
+// The bound itself: what the key flow computes, and what a node keeps.
 
 namespace {
 
-std::map<std::string, std::size_t> boundsByType(const std::string& json) {
+std::map<std::string, HistoryBound> boundsByType(const std::string& json) {
   rapidjson::Document d;
   d.Parse(json.c_str());
   tree::HistoryBounds b;
   (void)tree::resolveOutputKeys(d, &b);
   // Pointers into `d`: read the types now, while it is alive.
-  std::map<std::string, std::size_t> out;
-  for (const auto& [spec, keys] : b) out[(*spec)["type"].GetString()] = keys;
+  std::map<std::string, HistoryBound> out;
+  for (const auto& [spec, bound] : b) out[(*spec)["type"].GetString()] = bound;
   return out;
 }
+
+std::size_t workerKeys(const std::string& json) { return boundsByType(json).at("Worker").maxKeys; }
 
 } // namespace
 
 TEST(HistoryBoundByLateness, TheBoundIsCeilLatenessOverPeriodPlusOne) {
   // Default lateness is one period: 2 buckets.
-  EXPECT_EQ(boundsByType(R"({"streamKey":"BTC","field":"px","pipeline":[
+  EXPECT_EQ(workerKeys(R"({"streamKey":"BTC","field":"px","pipeline":[
       {"type":"TumblingWindow","periodMs":1000},{"type":"VectorReducer","fn":"last"},
-      {"type":"Worker","fn":"sum"}]})").at("Worker"), 2u);
-  EXPECT_EQ(boundsByType(workerJson(0)).at("Worker"), 1u);
-  EXPECT_EQ(boundsByType(workerJson(1'500)).at("Worker"), 3u);       // ceil(1.5)+1
-  EXPECT_EQ(boundsByType(workerJson(999'000)).at("Worker"), 1000u);
-  EXPECT_EQ(boundsByType(packJson(180'000)).at("Pack"), 181u);
-  EXPECT_EQ(boundsByType(aggregateJson(4'000)).at("Aggregate"), 5u);
+      {"type":"Worker","fn":"sum"}]})"), 2u);
+  EXPECT_EQ(workerKeys(workerJson(0)), 1u);
+  EXPECT_EQ(workerKeys(workerJson(1'500)), 3u);       // ceil(1.5)+1
+  EXPECT_EQ(workerKeys(workerJson(999'000)), 1000u);
+  EXPECT_EQ(boundsByType(packJson(180'000)).at("Pack").maxKeys, 181u);
+  EXPECT_EQ(boundsByType(aggregateJson(4'000)).at("Aggregate").maxKeys, 5u);
   // A BucketTime declares its lateness the same way.
-  EXPECT_EQ(boundsByType(R"({"streamKey":"BTC","field":"px","node":{"type":"BucketTime",
-      "ms":60000,"latenessMs":300000,"child":{"type":"Worker","fn":"sum"}}})").at("Worker"), 6u);
-  // No window upstream: nothing keyed reaches the Worker, and its bound never binds.
-  EXPECT_EQ(boundsByType(R"({"streamKey":"BTC","field":"px","pipeline":[
-      {"type":"Worker","fn":"sum"}]})").at("Worker"), 1u);
-  // Keyed beside keyless (a Tee of the window and the raw Listener): the
-  // Worker's unkeyed entries sit between its keyed ones, so no bound in keys
-  // exists; such an output reports no keys and is unfillable. It keeps the cap.
-  EXPECT_EQ(boundsByType(R"({"streamKey":"BTC","field":"px","pipeline":[
-      {"type":"Tee","outputs":[{"type":"TumblingWindow","periodMs":1000},
-                                {"type":"Expr","expr":"x"}]},
-      {"type":"Worker","fn":"sum"}]})").at("Worker"), kMaxHistoryKeys);
+  EXPECT_EQ(workerKeys(R"({"streamKey":"BTC","field":"px","node":{"type":"BucketTime",
+      "ms":60000,"latenessMs":300000,"child":{"type":"Worker","fn":"sum"}}})"), 6u);
+  // No window upstream: nothing keyed reaches the Worker; the bound never binds.
+  EXPECT_EQ(workerKeys(R"({"streamKey":"BTC","field":"px","pipeline":[
+      {"type":"Worker","fn":"sum"}]})"), 1u);
+  // Keyed beside keyless (a mid-chain Listener forwards the window's values
+  // and its own raw ticks): the Worker's unkeyed entries sit between its keyed
+  // ones, so there is no bound in keys; such an output reports no keys and is
+  // unfillable. It keeps the cap, as before.
+  EXPECT_EQ(workerKeys(R"({"streamKey":"BTC","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":1000},{"type":"VectorReducer","fn":"last"},
+      {"type":"Listener","streamKey":"BTC","field":"px"},
+      {"type":"Worker","fn":"sum"}]})"), kMaxHistoryKeys);
+}
+
+// A join's inputs: each its own reach (lateness + period, ms), in declared
+// order; an input with no window is never keyed.
+TEST(HistoryBoundByLateness, AJoinGetsEachInputsOwnReach) {
+  EXPECT_EQ(boundsByType(packJson(180'000)).at("Pack").inputReachMs,
+            (std::vector<std::int64_t>{181'000, 181'000}));
+  const auto mixed = boundsByType(
+      R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Aggregate","arity":2,"inputs":[)" +
+      windowed("px", 4'000) + R"(,{"type":"Listener","streamKey":"BTC","field":"qty"}]}})");
+  EXPECT_EQ(mixed.at("Aggregate").inputReachMs,
+            (std::vector<std::int64_t>{5'000, kNeverKeyed}));
+}
+
+// Below a join of two separately-advancing inputs, a re-send reaches back by
+// the lateness PLUS the gap between them, which nothing declares: a Worker
+// there keeps the cap (today's reach), and so does an outer join's input.
+// A window below the join bounds it again.
+TEST(HistoryBoundByLateness, BelowAJoinOfTwoWindowsTheGapIsNotBoundedByLateness) {
+  const std::string pack = R"({"type":"Pack","fields":{"p":)" + windowed("px", 1'000) +
+                           R"(,"q":)" + windowed("qty", 1'000) + "}}";
+  EXPECT_EQ(workerKeys(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
+                       pack + R"(,{"type":"Field","name":"p"},{"type":"Worker","fn":"sum"}]}})"),
+            kMaxHistoryKeys);
+  EXPECT_EQ(workerKeys(R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)" +
+                       pack + R"(,{"type":"Field","name":"p"},
+                       {"type":"TumblingWindow","periodMs":60000},{"type":"VectorReducer","fn":"last"},
+                       {"type":"Worker","fn":"sum"}]}})"),
+            2u);
+  {
+    rapidjson::Document d;
+    d.Parse((R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Pack","fields":{"a":{"type":"Chain","stages":[)" +
+             pack + R"(,{"type":"Field","name":"p"}]},"b":)" + windowed("px", 1'000) + "}}}").c_str());
+    tree::HistoryBounds b;
+    (void)tree::resolveOutputKeys(d, &b);
+    EXPECT_EQ(b.at(&d["node"]).inputReachMs,
+              (std::vector<std::int64_t>{kReachUnknown, 2'000}))
+        << "the outer join's input 'a' is itself a join of two windows";
+  }
+  // Two windows reading ONE binding are one origin: not skewed.
+  EXPECT_EQ(workerKeys(R"({"streamKey":"BTC","field":"px","node":{"type":"Let",
+      "bindings":{"w":)" + windowed("px", 3'000) + R"(},
+      "body":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"Worker","fn":"sum"}]}}})"),
+            4u);
 }
 
 // A downstream window re-buckets: the reach past it is ITS lateness, not the
 // upstream one's (it drops anything older than its own lateness).
 TEST(HistoryBoundByLateness, ADownstreamWindowSetsTheReachBelowIt) {
-  EXPECT_EQ(boundsByType(R"({"streamKey":"BTC","field":"px","pipeline":[
+  EXPECT_EQ(workerKeys(R"({"streamKey":"BTC","field":"px","pipeline":[
       {"type":"TumblingWindow","periodMs":1000,"latenessMs":5000},
       {"type":"VectorReducer","fn":"last"},
       {"type":"TumblingWindow","periodMs":60000,"latenessMs":120000},
       {"type":"VectorReducer","fn":"last"},
-      {"type":"Worker","fn":"sum"}]})").at("Worker"), 3u);
-  // ...so a 1 s window with a long lateness is fine below a coarse rollup.
-  EXPECT_NO_THROW(boundsByType(R"({"streamKey":"BTC","field":"px","pipeline":[
+      {"type":"Worker","fn":"sum"}]})"), 3u);
+  // ...but every history-keeping node on the way is still checked: a 1 s
+  // window with an hour of lateness refuses the Worker right below it.
+  EXPECT_THROW(workerKeys(R"({"streamKey":"BTC","field":"px","pipeline":[
+      {"type":"TumblingWindow","periodMs":1000,"latenessMs":3600000},
+      {"type":"VectorReducer","fn":"last"},{"type":"Worker","fn":"sum"},
+      {"type":"TumblingWindow","periodMs":60000,"latenessMs":3600000},
+      {"type":"VectorReducer","fn":"last"}]})"), std::runtime_error);
+  EXPECT_NO_THROW(workerKeys(R"({"streamKey":"BTC","field":"px","pipeline":[
       {"type":"TumblingWindow","periodMs":1000,"latenessMs":3600000},
       {"type":"VectorReducer","fn":"last"},
       {"type":"TumblingWindow","periodMs":60000,"latenessMs":3600000},
@@ -318,9 +370,7 @@ TEST(HistoryBoundByLateness, ADownstreamWindowSetsTheReachBelowIt) {
 // child (built from a copy of the JSON), the node still gets its own bound.
 TEST(HistoryBoundByLateness, BoundsReachLetBodiesAndGroupSplitChildren) {
   EXPECT_THROW(boundsByType(R"({"streamKey":"BTC","field":"px","node":{"type":"Let",
-      "bindings":{"w":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"px"},
-        {"type":"TumblingWindow","periodMs":1000,"latenessMs":1500000},
-        {"type":"VectorReducer","fn":"last"}]}},
+      "bindings":{"w":)" + windowed("px", 1'500'000) + R"(},
       "body":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"Worker","fn":"sum"}]}}})"),
                std::runtime_error);
 
@@ -329,43 +379,54 @@ TEST(HistoryBoundByLateness, BoundsReachLetBodiesAndGroupSplitChildren) {
       {"type":"Worker","fn":"sum"},{"type":"Pack","fields":{"a":{"type":"Worker","fn":"sum"}}}]}})");
   const auto& w = d["child"]["stages"][0];
   const auto& p = d["child"]["stages"][1];
-  tree::HistoryBounds from{{&w, 7}, {&p, 9}, {&d, 11}};
+  tree::HistoryBounds from;
+  from[&w] = HistoryBound{7, {}};
+  from[&p] = HistoryBound{9, {42}};
+  from[&d] = HistoryBound{11, {}};
   rapidjson::Document copy;
   copy.CopyFrom(d["child"], copy.GetAllocator());
   tree::HistoryBounds to;
   tree::readdressHistoryBounds(from, d["child"], copy, to);
   EXPECT_EQ(to.size(), 2u) << "only the child's nodes are carried";
-  EXPECT_EQ(to.at(&copy["stages"][0]), 7u);
-  EXPECT_EQ(to.at(&copy["stages"][1]), 9u);
+  EXPECT_EQ(to.at(&copy["stages"][0]).maxKeys, 7u);
+  EXPECT_EQ(to.at(&copy["stages"][1]).inputReachMs, (std::vector<std::int64_t>{42}));
 }
 
-TEST(HistoryBoundByLateness, AShortLatenessKeepsAShortHistory) {
-  auto sink = std::make_shared<nodes::Responder>(
-      [](const server::RequestKey&, const StreamValue&) {}, server::RequestKey{1});
-  auto at = [](double v, std::int64_t sec) {
-    return StreamValue{"S", ArgType{v}, sec * kSecMs, (kT0Ms + sec * kSecMs + 1) * kMsNs};
-  };
+namespace {
+struct NullSink final : INode {
+  std::size_t n = 0;
+  void onValue(const StreamValue&) override { ++n; }
+  void shutdown() noexcept override {}
+};
+StreamValue atSec(double v, std::int64_t sec) {
+  return StreamValue{"S", ArgType{v}, sec * kSecMs, (kT0Ms + sec * kSecMs + 1) * kMsNs};
+}
+} // namespace
 
-  // Pack and Aggregate with the default lateness (one period): 2 keys.
+TEST(HistoryBoundByLateness, AShortLatenessKeepsAShortHistory) {
+  auto sink = std::make_shared<NullSink>();
+  // Inputs on a 1 s grid with the default lateness (one period): reach 2 s.
+  const std::vector<std::int64_t> reach{2'000, 2'000};
   auto pack = std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
-                                     JoinBy::StreamKey, "", EmitPolicy::OnBucketClose, 2);
+                                     JoinBy::StreamKey, "", EmitPolicy::OnBucketClose, reach);
   auto pp0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 0);
   auto pp1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 1);
-  auto agg = std::make_shared<Aggregate>(2, sink, JoinBy::StreamKey, "", 2);
+  auto agg = std::make_shared<Aggregate>(2, sink, JoinBy::StreamKey, "", reach);
   auto ap0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(agg), 0);
   auto ap1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(agg), 1);
   for (std::int64_t s = 1; s <= 50; ++s) {
-    pp0->onValue(at(1, s)); pp1->onValue(at(2, s));
-    ap0->onValue(at(1, s)); ap1->onValue(at(2, s));
+    pp0->onValue(atSec(1, s)); pp1->onValue(atSec(2, s));
+    ap0->onValue(atSec(1, s)); ap1->onValue(atSec(2, s));
   }
   EXPECT_EQ(pack->keptKeys("S"), 2u);
   EXPECT_EQ(agg->keptKeys("S"), 2u);
 
-  // The same under the old fixed bound: 50 keys.
+  // Under the old fixed bound (a node built with no reach): all 50.
   auto packOld = std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
                                         JoinBy::StreamKey, "", EmitPolicy::OnBucketClose);
   auto op0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(packOld), 0);
-  for (std::int64_t s = 1; s <= 50; ++s) op0->onValue(at(1, s));
+  auto op1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(packOld), 1);
+  for (std::int64_t s = 1; s <= 50; ++s) { op0->onValue(atSec(1, s)); op1->onValue(atSec(2, s)); }
   EXPECT_EQ(packOld->keptKeys("S"), 50u);
 
   // Worker: its function's window (MAX_ACC = 1000) plus 2 entries of re-send
@@ -373,26 +434,65 @@ TEST(HistoryBoundByLateness, AShortLatenessKeepsAShortHistory) {
   auto w = std::make_shared<Worker>(
       [](Span<const ArgType> s) { return ArgType{static_cast<double>(s.size())}; }, sink, 2);
   EXPECT_EQ(w->hold(), 1002u);
-  for (std::int64_t s = 1; s <= 3000; ++s) w->onValue(at(1, s));
+  for (std::int64_t s = 1; s <= 3000; ++s) w->onValue(atSec(1, s));
   EXPECT_EQ(w->held("S"), 1002u);
   EXPECT_EQ(std::make_shared<Worker>(
       [](Span<const ArgType>) { return ArgType{0.0}; }, sink)->hold(), 2000u)
       << "a directly-built Worker keeps the cap";
 }
 
-// End to end through the builder: a short lateness reaches the nodes. A
-// straggler 2 buckets back on a default-lateness (one period) window is
-// dropped by the WINDOW already, and the join agrees with the fill.
-TEST(HistoryBoundByLateness, AShortLatenessLiveStillMatchesTheFill) {
-  for (std::int64_t late : {0, 1'000, 2'500}) {
-    const auto ticks = liveTicks(30, 28);
-    for (const auto& json : {packJson(late), workerJson(late)}) {
-      const auto live = run(json, ticks);
-      const auto fill = run(json, inEventTimeOrder(ticks));
-      ASSERT_TRUE(live && fill);
-      // The fill has no straggler to drop; live's window drops one only when
-      // it is past ITS lateness, which no join or Worker can change.
-      if (late >= 2'500) EXPECT_EQ(live->merged(), fill->merged()) << json;
-    }
+// A QUIET input sends a bucket for the first time only when its own next data
+// passes it — after the other input moved on. Its key is kept until it has
+// moved past it, however far the other input got.
+TEST(HistoryBoundByLateness, AQuietInputsFirstSendIsJoinedNotDropped) {
+  auto sink = std::make_shared<NullSink>();
+  auto pack = std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
+                                     JoinBy::StreamKey, "", EmitPolicy::OnBucketClose,
+                                     std::vector<std::int64_t>{2'000, 2'000});
+  auto p0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 0);
+  auto p1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 1);
+  for (std::int64_t s = 1; s <= 300; ++s) p1->onValue(atSec(2, s));
+  EXPECT_EQ(pack->keptKeys("S"), 300u) << "p has sent nothing: every key may still pair";
+  p0->onValue(atSec(1, 4));
+  EXPECT_EQ(sink->n, 1u) << "second 4 paired with q's second 4";
+  p0->onValue(atSec(1, 299));
+  EXPECT_EQ(sink->n, 2u);
+  EXPECT_EQ(pack->keptKeys("S"), 3u) << "both inputs are past every key but the last reach";
+}
+
+// A SILENT input: the safety cap of kMaxHistoryKeys still holds, and a value
+// for a key evicted under it is dropped and counted — as before ENC-1851.
+TEST(HistoryBoundByLateness, ASilentInputHitsTheSafetyCapAndTheDropIsCounted) {
+  auto sink = std::make_shared<NullSink>();
+  auto pack = std::make_shared<Pack>(std::vector<std::string>{"p", "q"}, sink,
+                                     JoinBy::StreamKey, "", EmitPolicy::OnBucketClose,
+                                     std::vector<std::int64_t>{2'000, 2'000});
+  auto p0 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 0);
+  auto p1 = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), 1);
+  for (std::int64_t s = 1; s <= 1500; ++s) p1->onValue(atSec(2, s));
+  EXPECT_EQ(pack->keptKeys("S"), kMaxHistoryKeys);
+  p0->onValue(atSec(1, 4));                           // evicted under the cap
+  EXPECT_EQ(sink->n, 0u);
+  p0->onValue(atSec(1, 1400));                        // kept
+  EXPECT_EQ(sink->n, 1u);
+}
+
+// End to end, live against fill, a quiet input and a straggler on it, at the
+// default lateness: the quiet input's minutes pair with the other input's.
+TEST(HistoryBoundByLateness, AQuietInputWithAStragglerLiveMatchesTheFill) {
+  // px only every 10 s; qty every second; a px straggler late in second 20,
+  // after second 30's px (inside px's 15 s lateness).
+  std::vector<Tick> ticks;
+  for (std::int64_t s = 0; s <= 60; ++s)
+    ticks.push_back({s * kSecMs + 500, s % 10 == 0 ? std::optional<double>(s) : std::nullopt,
+                     static_cast<double>(s) * 10});
+  ticks.insert(ticks.begin() + 32, Tick{20 * kSecMs + 900, -1.0, std::nullopt});
+  for (const auto& json : {packJson(15'000), aggregateJson(15'000)}) {
+    const auto live = run(json, ticks);
+    const auto fill = run(json, inEventTimeOrder(ticks));
+    ASSERT_TRUE(live && fill);
+    ASSERT_FALSE(fill->sent.empty());
+    EXPECT_EQ(live->lastTuples(json.find("Pack") != std::string::npos ? 1 : 2),
+              fill->lastTuples(json.find("Pack") != std::string::npos ? 1 : 2)) << json;
   }
 }
