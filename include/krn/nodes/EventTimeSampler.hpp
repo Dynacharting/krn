@@ -108,11 +108,24 @@ public:
       const std::int64_t oldest = late_.oldestKept(periodMs_);
       closedLastNs_.erase(closedLastNs_.begin(), closedLastNs_.lower_bound(oldest));
       // ENC-1871: and tell the store how far back this clock can still ask.
-      // Every sample from here on is as of a kept bar's last event, an
-      // accepted straggler's time, or the open bar's last event — all at or
-      // after the oldest kept bucket's start. Published after the erase, so
-      // the floor never passes a time this clock may still sample.
-      if (floor_) floor_->advanceTo(bucketStartNs(oldest));
+      // Every sample from here on is as of an accepted straggler's time (at
+      // or after the cutoff), the open bar's last event (likewise), or a kept
+      // closed bar's last event — at or after the cutoff too, except the
+      // oldest kept bar's, which may lie before it in the cutoff's own
+      // bucket (a later bar's start is past the cutoff). That last event only
+      // grows, and a kept empty bar's first value is an accepted one, so the
+      // floor is monotone. Published after the erase, so it never passes a
+      // time this clock may still sample.
+      if (floor_) {
+        std::int64_t floorNs = late_.cutoffNs();
+        for (const auto& [idx, lastNs] : closedLastNs_) {
+          (void)idx;
+          if (lastNs == 0) continue;   // a kept bar with no data yet
+          floorNs = std::min(floorNs, lastNs);
+          break;                       // later bars' last events are later
+        }
+        floor_->advanceTo(floorNs);
+      }
     }
     bucketEventNs_ = std::max(bucketEventNs_, eventTimeNs);
     StreamValue pulse{"", 0.0,
