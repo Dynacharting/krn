@@ -1,0 +1,469 @@
+// ENC-1850 / SPEC specs/2026-12-01-chart-fill D-f (no look-ahead), D-g
+// (history = live) — an event-time timer whose child routes before it reads.
+//
+// Follow-up to ENC-1848 (`TimerThroughTeeTest.cpp`). `BucketTime` / `Interval`
+// sample a pull child at the clock only when the child answers
+// `samplesAtClock()`; otherwise the child's `onValue` is deferred to the
+// bucket's hand-out, which happens while the Dispatcher is delivering the NEXT
+// bucket's first tick, already written into the store. Three shapes still read
+// ahead after ENC-1848 — each gave 104 108 112 … where the bars are 103 107
+// 111 …:
+//
+//   * Switch{cases:[AtomicAccessor]}       — FIXED: a clock hop. Its selector
+//     reads only the value it is handed, so routing at the bind picks the
+//     branch delivery would; the branch is bound now.
+//   * GroupSplit{child: AtomicAccessor}    — FIXED: a clock hop. Routing reads
+//     only the key; the key's child is found (or built) at the bind and bound.
+//   * Chain[Expr, AtomicAccessor]          — REFUSED at build. The accessor is
+//     fed by the Expr, not by the clock; binding through the Expr would run it
+//     on the ingress thread (the adjacency rule in `INode::samplesAtClock`).
+//
+// Pool-less Dispatcher (the fill's replay shape): the look-ahead was
+// deterministic, not a timing effect.
+
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/Event.hpp"
+#include "krn/Expr.hpp"
+#include "krn/StreamValue.hpp"
+#include "krn/TreeBuilder.hpp"
+#include "krn/nodes/AtomicAccessor.hpp"
+#include "krn/nodes/BucketTime.hpp"
+#include "krn/nodes/GroupSplit.hpp"
+#include "krn/nodes/INode.hpp"
+#include "krn/nodes/Switch.hpp"
+
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <variant>
+#include <vector>
+
+using namespace krn;
+
+namespace {
+
+constexpr std::int64_t kMsNs   = 1'000'000;
+constexpr std::int64_t kT0Ms   = 1'789'862'400'000LL;   // a UTC midnight
+constexpr std::int64_t kMinMs  = 60'000;
+constexpr std::int64_t kStepMs = 15'000;                // 4 ticks a minute
+constexpr std::int64_t kSpanMs = 10 * kMinMs;           // ten minutes
+
+struct Out {
+  double       value;
+  std::int64_t bucketStartMs;
+  std::int64_t eventTimeNs;
+};
+
+class Sink final : public INode {
+public:
+  void onValue(const StreamValue& sv) override {
+    std::lock_guard<std::mutex> lk(mx_);
+    const double* d = std::get_if<double>(&sv.value);
+    out_.push_back(Out{d ? *d : -1.0, sv.bucketStartMs, sv.eventTimeNs});
+  }
+  void shutdown() noexcept override {}
+  std::vector<Out> out() const { std::lock_guard<std::mutex> lk(mx_); return out_; }
+private:
+  mutable std::mutex mx_;
+  std::vector<Out> out_;
+};
+
+// Distinct per tick, so a value names the tick it came from.
+double pxAt(std::int64_t t)  { return 100.0 + static_cast<double>(t / kStepMs); }
+double qtyAt(std::int64_t t) { return 5000.0 + static_cast<double>(t / kStepMs); }
+
+struct Replay {
+  std::vector<Out> out;
+  std::string      buildError;   // non-empty when the request was refused
+  std::size_t      listenersAfterRefusal{0};
+};
+
+Replay replay(const char* json) {
+  Replay r;
+  AtomicStore store;
+  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  tree::Deps deps;
+  deps.store      = &store;
+  deps.dispatcher = &disp;
+
+  rapidjson::Document d;
+  d.Parse(json);
+  EXPECT_FALSE(d.HasParseError()) << json;
+  auto sink = std::make_shared<Sink>();
+  tree::BuiltChain chain;
+  try {
+    chain = tree::buildForRequest(d, deps, sink);
+  } catch (const std::exception& ex) {
+    r.buildError = ex.what();
+    r.listenersAfterRefusal = disp.subscriptionCount();
+    return r;
+  }
+
+  // [0, kSpanMs]: the last tick opens minute 10 and so closes minute 9.
+  for (std::int64_t t = 0; t <= kSpanMs; t += kStepMs) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    payload->AddMember("px",  pxAt(t),  payload->GetAllocator());
+    payload->AddMember("qty", qtyAt(t), payload->GetAllocator());
+    Event ev;
+    ev.symbol      = "BTC";
+    ev.payload     = payload;
+    ev.eventTimeNs = (kT0Ms + t) * kMsNs;
+    disp.onTick(ev);
+  }
+
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  r.out = sink->out();
+  return r;
+}
+
+// Each minute's bar must read `field` as of the minute's own last tick — never
+// the next minute's first tick, which is what closes it.
+void expectNoLookAhead(const Replay& r, std::size_t perBar,
+                       const std::vector<double (*)(std::int64_t)>& expectedOf,
+                       bool stampsBucket) {
+  ASSERT_TRUE(r.buildError.empty()) << "did not build: " << r.buildError;
+  const auto& out = r.out;
+  const std::size_t bars = static_cast<std::size_t>(kSpanMs / kMinMs);
+  ASSERT_EQ(out.size(), bars * perBar) << "one pulse per output per minute";
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const std::size_t bar = i / perBar;
+    const std::int64_t start = static_cast<std::int64_t>(bar) * kMinMs;
+    const std::int64_t last  = start + kMinMs - kStepMs;
+    EXPECT_EQ(out[i].bucketStartMs, stampsBucket ? kT0Ms + start : 0) << "out " << i;
+    EXPECT_EQ(out[i].eventTimeNs, (kT0Ms + last) * kMsNs) << "out " << i;
+    // The look-ahead value would be expectedOf(start + kMinMs).
+    EXPECT_DOUBLE_EQ(out[i].value, expectedOf[i % perBar](last))
+      << "bar " << bar << " (out " << i << ") read a value from after its bucket";
+  }
+}
+
+void expectRefused(const Replay& r, const char* feeder) {
+  ASSERT_FALSE(r.buildError.empty()) << "built, and would read ahead";
+  EXPECT_NE(r.buildError.find("look-ahead"), std::string::npos) << r.buildError;
+  EXPECT_NE(r.buildError.find(std::string("'") + feeder + "'"), std::string::npos)
+    << r.buildError;
+  EXPECT_EQ(r.listenersAfterRefusal, 0u) << "a refused build left a Listener subscribed";
+}
+
+// ─── Switch ─────────────────────────────────────────────────────────────────
+
+// The ticket's shape.
+constexpr const char* kBucketSwitch = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Switch","select":0,"cases":[
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}
+})";
+
+// The default branch is a branch too.
+constexpr const char* kBucketSwitchDefault = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Switch","select":7,
+            "cases":[{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}],
+            "default":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}
+})";
+
+// The selector routes on the pulse: case 1 is chosen, and case 0 (which would
+// read qty) never fires. Routing at the bind picks what delivery would.
+constexpr const char* kBucketSwitchSelects = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Switch","select":{"op":"add","args":[{"ref":"value"},1]},
+            "cases":[{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+                     {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}
+})";
+
+constexpr const char* kIntervalSwitch = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"Interval","ms":60000,
+          "child":{"type":"Switch","select":0,"cases":[
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}
+})";
+
+// ─── GroupSplit ─────────────────────────────────────────────────────────────
+
+constexpr const char* kBucketGroupSplit = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"GroupSplit","child":
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}
+})";
+
+constexpr const char* kIntervalGroupSplit = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"Interval","ms":60000,
+          "child":{"type":"GroupSplit","child":
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}
+})";
+
+// Hops compose: a GroupSplit whose child is a Switch over a Tee of two fields.
+constexpr const char* kBucketSplitSwitchTee = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"GroupSplit","child":
+            {"type":"Switch","select":0,"cases":[
+              {"type":"Tee","outputs":[
+                {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+                {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}]}}}
+})";
+
+// ─── Chain: a reader that is not the Chain's head ───────────────────────────
+
+constexpr const char* kBucketChainExprAccessor = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Chain","stages":[
+            {"type":"Expr","expr":{"ref":"value"}},
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}
+})";
+
+constexpr const char* kIntervalChainExprAccessor = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"Interval","ms":60000,
+          "child":{"type":"Chain","stages":[
+            {"type":"Expr","expr":{"ref":"value"}},
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}
+})";
+
+// The same defect behind a hop: the Tee binds the Chain's head (the Expr), not
+// the accessor behind it.
+constexpr const char* kBucketTeeChainExprAccessor = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Tee","outputs":[
+            {"type":"Chain","stages":[
+              {"type":"Expr","expr":{"ref":"value"}},
+              {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}]}}
+})";
+
+// And inside a GroupSplit, whose child is built per key long after the timer's
+// build — the probe is what sees it.
+constexpr const char* kBucketSplitChainExprAccessor = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"GroupSplit","child":
+            {"type":"Chain","stages":[
+              {"type":"Expr","expr":{"ref":"value"}},
+              {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}}
+})";
+
+// A Listener head feeds the accessor the pulse it is pushed — at hand-out.
+constexpr const char* kBucketChainListenerAccessor = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Chain","stages":[
+            {"type":"Listener","streamKey":"BTC","field":"px"},
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}}
+})";
+
+// Controls: the accessor at the Chain's head is bound, and a non-head stage
+// that reads only its input (an Expr after the accessor) is not a reader.
+constexpr const char* kBucketChainAccessorExpr = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"BucketTime","ms":60000,
+          "child":{"type":"Chain","stages":[
+            {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+            {"type":"Expr","expr":{"ref":"value"}}]}}
+})";
+
+// Outside a timer the placement keeps its pre-existing (execution-time)
+// semantics and still builds: the refusal is a timer's, not the Chain's.
+constexpr const char* kNoTimerChainExprAccessor = R"({
+  "key":1,"streamKey":"BTC","field":"px",
+  "node":{"type":"Chain","stages":[
+    {"type":"Expr","expr":{"ref":"value"}},
+    {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]}
+})";
+
+} // namespace
+
+// ─── The reproductions: fixed ───────────────────────────────────────────────
+
+TEST(TimerThroughRouter, BucketTimeThroughASwitchReadsItsOwnBucket) {
+  expectNoLookAhead(replay(kBucketSwitch), 1, {pxAt}, /*stampsBucket=*/true);
+}
+
+TEST(TimerThroughRouter, BucketTimeThroughASwitchDefaultReadsItsOwnBucket) {
+  expectNoLookAhead(replay(kBucketSwitchDefault), 1, {pxAt}, true);
+}
+
+TEST(TimerThroughRouter, ASwitchRoutesAtTheBindAsDeliveryWould) {
+  expectNoLookAhead(replay(kBucketSwitchSelects), 1, {pxAt}, true);
+}
+
+TEST(TimerThroughRouter, IntervalThroughASwitchReadsItsOwnBucket) {
+  expectNoLookAhead(replay(kIntervalSwitch), 1, {pxAt}, /*stampsBucket=*/false);
+}
+
+TEST(TimerThroughRouter, BucketTimeThroughAGroupSplitReadsItsOwnBucket) {
+  expectNoLookAhead(replay(kBucketGroupSplit), 1, {pxAt}, true);
+}
+
+TEST(TimerThroughRouter, IntervalThroughAGroupSplitReadsItsOwnBucket) {
+  expectNoLookAhead(replay(kIntervalGroupSplit), 1, {pxAt}, false);
+}
+
+TEST(TimerThroughRouter, NestedHopsReadTheirOwnBucket) {
+  expectNoLookAhead(replay(kBucketSplitSwitchTee), 2, {pxAt, qtyAt}, true);
+}
+
+// ─── The reproductions: refused ─────────────────────────────────────────────
+
+TEST(TimerThroughRouter, ABucketTimeRefusesAReaderBehindAChainStage) {
+  expectRefused(replay(kBucketChainExprAccessor), "Expr");
+}
+
+TEST(TimerThroughRouter, AnIntervalRefusesAReaderBehindAChainStage) {
+  expectRefused(replay(kIntervalChainExprAccessor), "Expr");
+}
+
+TEST(TimerThroughRouter, TheRefusalSeesThroughATee) {
+  expectRefused(replay(kBucketTeeChainExprAccessor), "Expr");
+}
+
+TEST(TimerThroughRouter, TheRefusalSeesIntoAGroupSplitsLazyChild) {
+  expectRefused(replay(kBucketSplitChainExprAccessor), "Expr");
+}
+
+TEST(TimerThroughRouter, TheRefusalCoversAListenerFeedingAReader) {
+  expectRefused(replay(kBucketChainListenerAccessor), "Listener");
+}
+
+TEST(TimerThroughRouter, AReaderAtTheChainsHeadStillBuildsAndReadsItsBucket) {
+  expectNoLookAhead(replay(kBucketChainAccessorExpr), 1, {pxAt}, true);
+}
+
+TEST(TimerThroughRouter, WithoutATimerTheChainStillBuilds) {
+  const Replay r = replay(kNoTimerChainExprAccessor);
+  EXPECT_TRUE(r.buildError.empty()) << r.buildError;
+  EXPECT_FALSE(r.out.empty());
+}
+
+// ─── The hops' contracts, on bare nodes ─────────────────────────────────────
+
+namespace {
+
+class Push final : public INode {
+public:
+  void onValue(const StreamValue& sv) override { seen.push_back(sv); }
+  void shutdown() noexcept override {}
+  std::vector<StreamValue> seen;
+};
+
+expr::Compiled constSelector(int idx) {
+  rapidjson::Document d;
+  d.SetInt(idx);
+  return expr::compile(d);
+}
+
+} // namespace
+
+TEST(TimerThroughRouter, ASwitchOfPushBranchesIsNotAClockHop) {
+  Switch sw(constSelector(0),
+            {std::make_shared<Push>()}, std::make_shared<Push>());
+  EXPECT_FALSE(sw.samplesAtClock());
+  EXPECT_FALSE(sw.bindAdvancesClock());
+}
+
+TEST(TimerThroughRouter, ASwitchBindsAPullBranchNowAndDefersAPushBranch) {
+  AtomicStore store;
+  auto sink = std::make_shared<Sink>();
+  auto acc  = std::make_shared<AtomicAccessor>("BTC", "px", &store, sink);
+  auto push = std::make_shared<Push>();
+
+  Switch toPull(constSelector(0), {acc, push}, nullptr);
+  ASSERT_TRUE(toPull.samplesAtClock());
+  store.set("BTC", "px", 1.0);
+  auto deliver = toPull.bindAtClock(StreamValue{"", 0.0, 42, 7});
+  ASSERT_TRUE(deliver);
+  store.set("BTC", "px", 2.0);           // a later tick, written before delivery
+  deliver();
+  ASSERT_EQ(sink->out().size(), 1u);
+  EXPECT_DOUBLE_EQ(sink->out()[0].value, 1.0) << "the pull branch was sampled at the bind";
+  EXPECT_TRUE(push->seen.empty()) << "only the selected branch is routed to";
+
+  Switch toPush(constSelector(1), {acc, push}, nullptr);
+  auto deferred = toPush.bindAtClock(StreamValue{"", 0.0, 42, 7});
+  ASSERT_TRUE(deferred);
+  EXPECT_TRUE(push->seen.empty()) << "a push branch is deferred, not run at bind";
+  deferred();
+  ASSERT_EQ(push->seen.size(), 1u);
+  EXPECT_EQ(push->seen[0].bucketStartMs, 42);
+  EXPECT_EQ(push->seen[0].eventTimeNs, 7);
+
+  Switch toNothing(constSelector(5), {acc, push}, nullptr);
+  EXPECT_FALSE(toNothing.bindAtClock(StreamValue{"", 0.0, 0, 7}))
+    << "out of range with no default binds nothing";
+  toPull.shutdown();
+  EXPECT_FALSE(toPull.bindAtClock(StreamValue{"", 0.0, 0, 7})) << "nothing after shutdown";
+}
+
+TEST(TimerThroughRouter, ATimerUnderASwitchOnATimersBindPathIsRefused) {
+  AtomicStore store;
+  auto inner = std::make_shared<BucketTime>(
+    std::chrono::milliseconds(60000),
+    std::make_shared<AtomicAccessor>("BTC", "px", &store, std::make_shared<Sink>()));
+  auto sw = std::make_shared<Switch>(constSelector(0),
+    std::vector<std::shared_ptr<INode>>{inner}, nullptr);
+  EXPECT_TRUE(sw->samplesAtClock());
+  EXPECT_TRUE(sw->bindAdvancesClock());
+  EXPECT_THROW(BucketTime(std::chrono::milliseconds(60000), sw), std::invalid_argument);
+}
+
+TEST(TimerThroughRouter, AGroupSplitIsAHopOnlyWhenItsChildIsDeliveredToAndSamples) {
+  auto make = [](const std::string&) { return std::make_shared<Push>(); };
+  EXPECT_FALSE(GroupSplit(make, true, {false, false}).samplesAtClock());
+  EXPECT_TRUE(GroupSplit(make, true, {true, false}).samplesAtClock());
+  EXPECT_FALSE(GroupSplit(make, false, {true, true}).samplesAtClock())
+    << "a materialize-only child never receives the value";
+  EXPECT_FALSE(GroupSplit(make, false, {true, true}).bindAdvancesClock());
+  EXPECT_TRUE(GroupSplit(make, true, {true, true}).bindAdvancesClock());
+}
+
+TEST(TimerThroughRouter, AGroupSplitBuildsAndBindsTheKeysChildAtTheBind) {
+  AtomicStore store;
+  auto sink = std::make_shared<Sink>();
+  int built = 0;
+  GroupSplit split(
+    [&](const std::string&) {
+      ++built;
+      return std::make_shared<AtomicAccessor>("BTC", "px", &store, sink);
+    },
+    true, {true, false});
+  store.set("BTC", "px", 1.0);
+  auto deliver = split.bindAtClock(StreamValue{"", 0.0, 42, 7});
+  ASSERT_TRUE(deliver);
+  EXPECT_EQ(built, 1);
+  store.set("BTC", "px", 2.0);
+  deliver();
+  ASSERT_EQ(sink->out().size(), 1u);
+  EXPECT_DOUBLE_EQ(sink->out()[0].value, 1.0);
+
+  // The same key reuses its child.
+  auto again = split.bindAtClock(StreamValue{"", 0.0, 42, 8});
+  ASSERT_TRUE(again);
+  EXPECT_EQ(built, 1);
+
+  split.shutdown();
+  EXPECT_FALSE(split.bindAtClock(StreamValue{"", 0.0, 0, 9})) << "nothing after shutdown";
+  EXPECT_EQ(built, 1) << "no child is built after shutdown (ENC-1833)";
+}
+
+TEST(TimerThroughRouter, AGroupSplitWhoseFactoryThrowsAtTheBindBindsNothing) {
+  GroupSplit split(
+    [](const std::string&) -> std::shared_ptr<INode> {
+      throw std::runtime_error("refused");
+    },
+    true, {true, false});
+  std::function<void()> deliver;
+  EXPECT_NO_THROW(deliver = split.bindAtClock(StreamValue{"", 0.0, 0, 7}));
+  EXPECT_FALSE(deliver);
+}
