@@ -268,9 +268,14 @@ value proves the bucket over (ENC-1761; Nick's ruling, 2026-12-01):
   on the ingress thread: bounded by the lookback, not small. The pushed
   value of a builtin Listener is still the current value (over the newest
   `taHistoryMax` entries) stamped with the tick's own time. Under the flat key
-  namespace, a builtin driven by two fields recomputes over one field's history
-  and replaces the other field's version at a shared time; the namespaced keys
-  (`atomicKeyNamespaceByField`) are exact.
+  namespace every field of a symbol writes the same `<fn>` key, and the fill's
+  version at a time is the one the field written **last** at that time
+  computed (map order inside a tick, arrival order across ticks). A
+  straggler's recompute therefore rewrites only the times its own field wrote
+  last; a version another field wrote later stays (ENC-1882: each history entry
+  carries its arrival number). The namespaced keys (`atomicKeyNamespaceByField`)
+  have one writer each. `tests/dispatch/AsOfSharedBuiltinTest.cpp` checks every
+  function in the registry, flat and namespaced, against the fill.
   **A late write the clock never sees** (ENC-1869) — a tick that carries the
   sampled field but not the clock's (a quote-only straggler under a trade
   clock), or a write to another symbol's key the child reads — still reaches

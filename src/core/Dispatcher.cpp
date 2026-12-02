@@ -443,7 +443,7 @@ void Dispatcher::ingest(const std::string& symbol,
       const bool late = pos != e.end();
       // Two statements: `insert(...) - e.begin()` may read `begin()` before a
       // front insert moves it.
-      const auto inserted = e.insert(pos, {t, raw});
+      const auto inserted = e.insert(pos, HistEntry{t, raw, ++_histArrivals});
       std::size_t idx = static_cast<std::size_t>(inserted - e.begin());
 
       // The new entry ends its time's group. An entry with `_maxHistory`
@@ -511,6 +511,37 @@ void Dispatcher::ingest(const std::string& symbol,
         view.entries.assign(e.begin() + static_cast<std::ptrdiff_t>(from), e.end());
         view.fromIdx = start - from;
         view.changedAtNs = t;
+        // ENC-1882: under the flat key namespace every field of the symbol
+        // writes the same `<fn>` slot, and the fill's version at a time is
+        // the one the field written LAST there computed (map order inside a
+        // tick, arrival order across ticks). Mark the times where another
+        // field arrived after this one: the recompute leaves those versions,
+        // whose windows this straggler is not in. (A field of this tick
+        // still to come is not in its history yet; its own pass writes after
+        // this one, as in the fill.) Namespaced keys have one writer each.
+        if (!_cfg.atomicKeyNamespaceByField && symFields.size() > 1) {
+          const auto& ve = view.entries;
+          view.othersLater.assign(ve.size(), 0);
+          bool any = false;
+          for (std::size_t g = view.fromIdx; g < ve.size(); ++g) {
+            if (g + 1 < ve.size() && ve[g + 1].first == ve[g].first) continue;
+            const std::int64_t at = ve[g].first;
+            for (const auto& [other, ofh] : symFields) {
+              if (&ofh == &fh) continue;
+              const auto& oe = ofh.entries;
+              const auto after = std::upper_bound(
+                  oe.begin(), oe.end(), at,
+                  [](std::int64_t x, const auto& v) { return x < v.first; });
+              if (after != oe.begin() && std::prev(after)->first == at &&
+                  std::prev(after)->seq > ve[g].seq) {
+                view.othersLater[g] = 1;
+                any = true;
+                break;
+              }
+            }
+          }
+          if (!any) view.othersLater.clear();
+        }
       } else {
         view.entries.push_back(e.back());
       }
@@ -614,7 +645,7 @@ void Dispatcher::computeAndStoreAtomics(const std::string& symbol,
   HistoryView view;
   view.timed  = eventTimeNs != 0;
   view.window = history;
-  if (!history.empty()) view.entries.emplace_back(eventTimeNs, history.back());
+  if (!history.empty()) view.entries.push_back(HistEntry{eventTimeNs, history.back(), 0});
   storeAndDeliverBuiltins(symbol, field, view, elide, readKeys, eventTimeNs,
                           BuiltinPhase::Both, nullptr);
 }
@@ -696,6 +727,9 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
   for (std::size_t g = start; g < e.size(); ++g) {
     // `g` ends its time's group when the next entry is later (or none).
     if (g + 1 < e.size() && e[g + 1].first == e[g].first) continue;
+    // ENC-1882: another field wrote this flat key last at this time; its
+    // version is the fill's, and this straggler is not in its window.
+    if (!view.othersLater.empty() && view.othersLater[g]) continue;
     if (g + 1 == e.size()) {
       versions.emplace_back(e[g].first, value(current));
       break;
