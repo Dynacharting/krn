@@ -454,6 +454,285 @@ TEST(TimerThroughRouter, ATimerUnderASplitOnATimersBindPathIsRefused) {
   EXPECT_NE(r.buildError.find("nest one timer only"), std::string::npos) << r.buildError;
 }
 
+// ─── ENC-1852: a reader as a LATER stage after a timer ──────────────────────
+// ENC-1850 refused a reader directly after a timer. A reader one or more
+// stages further on is handed the bar at the same hand-out, after the next
+// bucket's first tick was written, so it read ahead too (5004 5008 … where
+// the bars are 5003 5007 …). The builder now carries, for every node it
+// builds, whether anything after it reads the store (`Deps::downstreamReads`),
+// so the timer sees a reader at any depth, through any wrapper.
+
+namespace {
+
+void expectRefused1852(const Replay& r) {
+  if (r.buildError.empty()) {
+    std::string seen;
+    for (std::size_t i = 0; i < r.out.size() && i < 4; ++i)
+      seen += " " + std::to_string(r.out[i].value);
+    FAIL() << "built, and would read ahead; first outputs:" << seen;
+  }
+  EXPECT_NE(r.buildError.find("look-ahead"), std::string::npos) << r.buildError;
+  EXPECT_NE(r.buildError.find("ENC-1852"), std::string::npos) << r.buildError;
+  EXPECT_EQ(r.listenersAfterRefusal, 0u) << "a refused build left a Listener subscribed";
+}
+
+} // namespace
+
+// The ticket's shape: Chain[timer, stage, reader].
+TEST(TimerReaderLaterStage, ABucketTimeRefusesAReaderTwoStagesAfterIt) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerReaderLaterStage, AnIntervalRefusesAReaderTwoStagesAfterIt) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"Interval","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerReaderLaterStage, AReaderSeveralStagesOnIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"Filter","when":true},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+// The request's own pipeline is the other sequential composition.
+TEST(TimerReaderLaterStage, TheRequestPipelineIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
+}
+
+TEST(TimerReaderLaterStage, ATimerNodeBeforeAPipelineIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+    "pipeline":[
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
+}
+
+// The reader after the timer, as a later stage of the request's pipeline,
+// behind the `node` that holds the timer: ENC-1850's direct case, one level up.
+TEST(TimerReaderLaterStage, ATimerNodeBeforeAPipelineReaderIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+    "pipeline":[{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
+}
+
+// A childless timer binds its downstream at the clock — but only that one.
+TEST(TimerReaderLaterStage, AChildlessTimerRefusesAReaderAfterTheOneItBinds) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerReaderLaterStage, AChildlessTimerRefusesAReaderBehindAPushStage) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+// Nesting: the timer's Chain ends before the reader does.
+TEST(TimerReaderLaterStage, AReaderAfterANestedChainIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"Chain","stages":[
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+        {"type":"Expr","expr":{"ref":"value"}}]},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+// Wrappers between the timer and the reader.
+TEST(TimerReaderLaterStage, AReaderAfterATeeStageIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Tee","outputs":[{"type":"Expr","expr":{"ref":"value"}}]},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerReaderLaterStage, AReaderAfterASwitchStageIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Switch","select":0,"cases":[{"type":"Expr","expr":{"ref":"value"}}]},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+// The timer as a fan-in's input: the fan-in hands its output on at hand-out.
+TEST(TimerReaderLaterStage, AReaderAfterAFanInOverATimerIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"Aggregate","arity":1,"inputs":[
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+// The timer as a Let binding: its consumer is a Ref placed mid-Chain.
+TEST(TimerReaderLaterStage, AReaderAfterARefToATimerBindingIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{
+      "bar":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      "body":{"type":"Chain","stages":[
+        {"type":"Ref","name":"bar"},
+        {"type":"Expr","expr":{"ref":"value"}},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}})"));
+}
+
+TEST(TimerReaderLaterStage, AReaderAfterOneOfTwoRefsToATimerBindingIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{
+      "bar":{"type":"BucketTime","ms":60000}},
+      "body":{"type":"Tee","outputs":[
+        {"type":"Chain","stages":[{"type":"Ref","name":"bar"},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}]},
+        {"type":"Chain","stages":[{"type":"Ref","name":"bar"},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}]}}})"));
+}
+
+// A GroupSplit builds its child per key, at run time, where a refusal reaches
+// nobody: the probe build surfaces it at build time.
+TEST(TimerReaderLaterStage, AReaderAfterASplitOfTimersIsRefusedAtBuild) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"GroupSplit","child":
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}})"));
+}
+
+TEST(TimerReaderLaterStage, ALaterStageReaderInsideASplitChildIsRefusedAtBuild) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}}})"));
+}
+
+// A second timer after the first binds its reader at a clock the first one's
+// hand-out moves — late, too.
+TEST(TimerReaderLaterStage, ATimerReadingAfterATimerIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]}})"));
+}
+
+// A TumblingWindow closes a bucket on the next bucket's first value, already
+// written to the store: a reader after it reads that value.
+TEST(TimerReaderLaterStage, AReaderAfterATumblingWindowIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[
+      {"type":"TumblingWindow","ms":60000},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
+}
+
+TEST(TimerReaderLaterStage, AReaderLaterAfterATumblingWindowIsRefused) {
+  expectRefused1852(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[
+      {"type":"TumblingWindow","ms":60000},
+      {"type":"VectorReducer","fn":"last"},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
+}
+
+// ─── ENC-1852 controls: no reader after the timer, or a bound one ───────────
+
+TEST(TimerReaderLaterStage, PushStagesAfterATimerStillBuildAndReadTheirBucket) {
+  expectNoLookAhead(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"Filter","when":true}]}})"),
+    1, {pxAt}, true);
+}
+
+TEST(TimerReaderLaterStage, ATimerNodeBeforeAPushPipelineStillBuilds) {
+  expectNoLookAhead(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"child":
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+    "pipeline":[{"type":"Expr","expr":{"ref":"value"}}]})"),
+    1, {pxAt}, true);
+}
+
+TEST(TimerReaderLaterStage, AChildlessTimerBindsItsReaderAndPushesOn) {
+  expectNoLookAhead(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"BucketTime","ms":60000},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      {"type":"Expr","expr":{"ref":"value"}}]}})"),
+    1, {pxAt}, true);
+}
+
+TEST(TimerReaderLaterStage, AReaderBeforeTheTimerStillBuilds) {
+  // Upstream of the timer, the reader is read on every tick and only moves
+  // the clock: nothing reads at hand-out.
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Chain","stages":[
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      {"type":"Expr","expr":{"ref":"value"}}]}})"));
+}
+
+TEST(TimerReaderLaterStage, ALetBindingTimerWithABoundConsumerStillBuilds) {
+  expectNoLookAhead(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{
+      "bar":{"type":"BucketTime","ms":60000}},
+      "body":{"type":"Chain","stages":[
+        {"type":"Ref","name":"bar"},
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+        {"type":"Expr","expr":{"ref":"value"}}]}}})"),
+    1, {pxAt}, true);
+}
+
+TEST(TimerReaderLaterStage, WithoutATimerAReaderLaterInTheChainStillBuilds) {
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"Expr","expr":{"ref":"value"}},
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]})"));
+}
+
+TEST(TimerReaderLaterStage, ATumblingWindowWithNoReaderAfterItStillBuilds) {
+  expectBuildsAndEmits(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[
+      {"type":"TumblingWindow","ms":60000},
+      {"type":"VectorReducer","fn":"last"}]})"));
+}
+
 // ─── The hops' contracts, on bare nodes ─────────────────────────────────────
 
 namespace {

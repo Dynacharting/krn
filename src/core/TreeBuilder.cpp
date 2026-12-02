@@ -1327,6 +1327,26 @@ bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
 }
 } // namespace
 
+// ENC-1852 (chart-fill D-f) — the builder's view of what reads the store
+// AFTER a node. See `Deps::downstreamReads`.
+
+// A node that, handed a value, reads the store when it gets it: a reader
+// (`samplesAtClock`, which also covers a hop or a timer that binds one) or a
+// node holding a reader behind a stage (`readsBehindClock`).
+bool readsWhenHanded(const std::shared_ptr<krn::INode>& n) {
+  return n && (n->samplesAtClock() || n->readsBehindClock());
+}
+
+// The `Deps` to build the stage BEFORE `next` with, where `d` is what `next`
+// was built with: `next`'s downstream is now strictly after the new
+// downstream, and `next` itself is the new downstream.
+Deps feeding(const Deps& d, const std::shared_ptr<krn::INode>& next) {
+  Deps out = d;
+  out.afterDownstreamReads = d.downstreamReads;
+  out.downstreamReads      = d.downstreamReads || readsWhenHanded(next);
+  return out;
+}
+
 // High-level entry: request JSON -> Listener head wired into optional pipeline -> terminal
 BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
                            const Deps&                  depsIn,
@@ -1536,6 +1556,12 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
 
   std::shared_ptr<krn::INode> midHead = terminal;
 
+  // ENC-1852: what reads after `midHead`, moved up one stage per build. The
+  // terminal is the last node; nothing is after it.
+  Deps midDeps = deps;
+  midDeps.downstreamReads      = readsWhenHanded(terminal);
+  midDeps.afterDownstreamReads = false;
+
   // The pipeline, built tail-first. `midHead` stays `terminal` when absent.
   const char* pipeKeys[] = {"pipeline", "stages"};
   for (const char* k : pipeKeys) {
@@ -1545,10 +1571,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       for (size_t i = arr.Size(); i > 0; --i) {
         curDown = buildOne(arr[static_cast<rapidjson::SizeType>(i - 1)],
                            streamKey,
-                           deps,
+                           midDeps,
                            curDown);
         keepAlive.push_back(curDown);
         ours.push_back(curDown);
+        midDeps = feeding(midDeps, curDown);
       }
       midHead = curDown;
       break;
@@ -1557,7 +1584,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
 
   // The `node` subtree, upstream of whatever the pipeline left in `midHead`.
   if (rq.HasMember("node") && rq["node"].IsObject()) {
-    midHead = buildOne(rq["node"], streamKey, deps, midHead);
+    midHead = buildOne(rq["node"], streamKey, midDeps, midHead);
     keepAlive.push_back(midHead);
     ours.push_back(midHead);
   }
@@ -1613,29 +1640,78 @@ namespace {
 //   * inside the child, behind a stage (`Chain[Expr, AtomicAccessor]`) — the
 //     child answers `readsBehindClock()`;
 //   * after the timer: everything the child emits is delivered at hand-out,
-//     so a `downstream` that reads the store (`Chain[BucketTime{...},
-//     AtomicAccessor]`) reads late — unless the timer has no child, in which
-//     case it binds that downstream itself.
+//     so a reader anywhere after it — `downstream` itself
+//     (`Chain[BucketTime{...}, AtomicAccessor]`, ENC-1850) or any number of
+//     stages further on, through any wrapper, a fan-in or a `Ref`
+//     (`Chain[BucketTime{...}, Expr, AtomicAccessor]`, ENC-1852) — reads late.
+//     The builder carries that answer in `Deps::downstreamReads`. A childless
+//     timer binds `downstream` itself, so for it only what is after a bound
+//     `downstream` counts (`Deps::afterDownstreamReads`).
 // Binding through the stage before the reader would evaluate it on the
 // ingress thread — the inline-the-DAG design `INode::samplesAtClock`'s
 // adjacency rule exists to refuse — so the tree is refused instead.
+//
+// The refusal has its own type so the GroupSplit probe, which swallows a
+// child that does not build, can still surface it at build time.
+class LookAheadRefused final : public std::invalid_argument {
+public:
+  using std::invalid_argument::invalid_argument;
+};
+
+constexpr const char* kLookAheadTail =
+  ", so that node would read the store when the bucket is handed out — after "
+  "the next bucket's first value was written (look-ahead, chart-fill D-f). Put "
+  "the reader where the timer binds it: directly as the child, at the head of "
+  "a 'Chain', or as a branch of a 'Tee', 'Switch' or 'GroupSplit'; nothing "
+  "after the timer may read the store (ENC-1850, ENC-1852).";
+
+// Whether a value handed to `downstream` reaches a reader: what the builder
+// carried, or `downstream`'s own answer when a caller built it outside a
+// sequential builder.
+bool downstreamReads(const krn::tree::Deps&             deps,
+                     const std::shared_ptr<krn::INode>& downstream) {
+  return downstream &&
+         (deps.downstreamReads || krn::tree::readsWhenHanded(downstream));
+}
+
 void refuseReadBehindClock(const char*                        timer,
                            const std::shared_ptr<krn::INode>& child,
-                           const std::shared_ptr<krn::INode>& downstream) {
-  const bool inChild = child && child->readsBehindClock();
-  const bool after   = child && downstream && child != downstream &&
-                       (downstream->samplesAtClock() || downstream->readsBehindClock());
+                           const std::shared_ptr<krn::INode>& downstream,
+                           const krn::tree::Deps&             deps) {
+  const bool childless = !child || child == downstream;
+  const bool inChild   = child && child->readsBehindClock();
+  // A childless timer binds a `downstream` that samples at the clock, and
+  // hands on only what that emits — so only a reader strictly after it
+  // counts. Otherwise `downstream` is handed the value at hand-out, so a
+  // reader there or anywhere after counts. (That is also the right answer
+  // when `downstream` is a fan-in port: it reads nothing and hands on to the
+  // fan-in's downstream, whose answer `downstreamReads` already is.)
+  const bool after =
+    (childless && downstream && downstream->samplesAtClock())
+      ? deps.afterDownstreamReads
+      : downstreamReads(deps, downstream);
   if (!inChild && !after) return;
-  throw std::invalid_argument(std::string(timer) +
+  throw LookAheadRefused(std::string(timer) +
     (inChild ? ": its child hands a value to a node that reads the store (an "
-               "'AtomicAccessor') through a stage before it"
-             : ": the node after it reads the store (an 'AtomicAccessor') and is "
-               "fed by the timer's child") +
-    ", not by the timer's clock, so that node would read the store when the "
-    "bucket is handed out — after the next bucket's first value was written "
-    "(look-ahead, chart-fill D-f). Put the reader where the timer binds it: "
-    "directly as the child, at the head of a 'Chain', or as a branch of a "
-    "'Tee', 'Switch' or 'GroupSplit' (ENC-1850).");
+               "'AtomicAccessor') through a stage before it, not by the "
+               "timer's clock"
+             : ": a node after it reads the store (an 'AtomicAccessor' — the "
+               "next stage or any later one) and is fed by the timer's "
+               "hand-out, not by the timer's clock") +
+    kLookAheadTail);
+}
+
+// A TumblingWindow hands bucket N on when the first value of a later bucket
+// moves its clock past N — after the Dispatcher wrote that value to the
+// store. A reader anywhere after it reads that later value (ENC-1852).
+void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
+                           const krn::tree::Deps&             deps) {
+  if (!downstreamReads(deps, downstream)) return;
+  throw LookAheadRefused(std::string(
+    "TumblingWindow: a node after it reads the store (an 'AtomicAccessor' — "
+    "the next stage or any later one). The window hands each bucket on when a "
+    "later bucket's first value arrives, already written to the store") +
+    kLookAheadTail);
 }
 
 // What a GroupSplit's probe child is built into. It answers the clock
@@ -1685,6 +1761,10 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
   try {
     probe = krn::tree::buildOne(childSpec, defaultStreamKey, probeDeps,
                                 std::make_shared<ProbeDownstream>(downstream));
+  } catch (const LookAheadRefused&) {
+    // ENC-1852: every key's child would be refused the same way, at run time,
+    // where nothing reports it. Refuse the split at build instead.
+    throw;
   } catch (...) {
     return out;
   }
@@ -1765,7 +1845,7 @@ void registerBuiltinNodeTypes() {
       // already built — and may hold Listeners subscribed to the Dispatcher —
       // so tear it down before the refusal unwinds (ENC-1291).
       try {
-        refuseReadBehindClock("Interval", child, downstream);
+        refuseReadBehindClock("Interval", child, downstream, deps);
         return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
       } catch (...) {
@@ -1800,7 +1880,7 @@ void registerBuiltinNodeTypes() {
       // already built — and may hold Listeners subscribed to the Dispatcher —
       // so tear it down before the refusal unwinds (ENC-1291).
       try {
-        refuseReadBehindClock("BucketTime", child, downstream);
+        refuseReadBehindClock("BucketTime", child, downstream, deps);
         return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));
@@ -1818,7 +1898,7 @@ void registerBuiltinNodeTypes() {
   // caller passes `downstream`. No timer thread and no pool (ENC-1761).
   NodeTypeRegistry::registerNodeType("TumblingWindow",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
-       const tree::Deps& /*deps*/, std::shared_ptr<INode> downstream)
+       const tree::Deps& deps, std::shared_ptr<INode> downstream)
         -> std::shared_ptr<INode> {
       int ms = intOr(v, "ms", intOr(v, "periodMs", 0));
       if (ms <= 0)
@@ -1826,6 +1906,7 @@ void registerBuiltinNodeTypes() {
       static constexpr int MAX_TUMBLING_MS = 3600000;
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
+      refuseReadAfterWindow(downstream, deps);   // ENC-1852
 
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
           downstream,
@@ -2270,11 +2351,13 @@ void registerBuiltinNodeTypes() {
       std::vector<std::shared_ptr<INode>> built;   // downstream first
       built.reserve(stages.Size());
       auto curDown = downstream;
+      tree::Deps stageDeps = deps;   // ENC-1852: moved up one stage per build
       for (size_t i = stages.Size(); i > 0; --i) {
         curDown = tree::buildOne(stages[static_cast<rapidjson::SizeType>(i - 1)],
-                                 defaultStreamKey, deps, curDown);
+                                 defaultStreamKey, stageDeps, curDown);
         unwind.keep(curDown);
         built.push_back(curDown);
+        stageDeps = tree::feeding(stageDeps, curDown);
       }
       unwind.disarm();
       if (built.size() == 1) return curDown;   // a one-stage Chain is its stage
@@ -2468,6 +2551,11 @@ void registerBuiltinNodeTypes() {
         throw std::runtime_error("Ref: unknown binding '" + name + "'");
 
       s->consumers[name].push_back(downstream);
+      // ENC-1852: the binding's value travels to `downstream`, so its
+      // producer is built with what reads after it.
+      s->consumerReads[name].push_back(
+        {tree::readsWhenHanded(downstream) || deps.downstreamReads,
+         deps.afterDownstreamReads});
       return std::make_shared<RefStub>();
     });
 
@@ -2515,8 +2603,23 @@ void registerBuiltinNodeTypes() {
           sink = tee;            // lifecycle, NOT a clock target (ENC-1290)
         }
 
+        // ENC-1852: what reads after the producer is what reads at or after
+        // its consumers. Through the Tee, a consumer that samples is bound
+        // at the clock, so for it only what follows it counts; any other is
+        // handed the value, so it and what follows it count.
+        tree::Deps prodDeps = deps;
+        prodDeps.downstreamReads      = false;
+        prodDeps.afterDownstreamReads = false;
+        const auto& reads = scope.consumerReads[name];
+        for (std::size_t c = 0; c < consumers.size() && c < reads.size(); ++c) {
+          prodDeps.downstreamReads = prodDeps.downstreamReads || reads[c].reads;
+          const bool bound = consumers[c] && consumers[c]->samplesAtClock();
+          prodDeps.afterDownstreamReads = prodDeps.afterDownstreamReads ||
+            (bound ? reads[c].afterReads : reads[c].reads);
+        }
+
         auto prodHead =
-          tree::buildOne(bindings[name.c_str()], defaultStreamKey, deps, sink);
+          tree::buildOne(bindings[name.c_str()], defaultStreamKey, prodDeps, sink);
         if (!declaredInputIsSelfClocked(bindings[name.c_str()]))
           clockTargets.emplace_back(prodHead);
         unwind.keep(prodHead);
