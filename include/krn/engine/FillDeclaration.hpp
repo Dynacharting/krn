@@ -78,6 +78,11 @@ struct FillDeclaration {
   // that sets this and does not override that method never reports satisfied.
   bool reportsWarmup { false };
 
+  // NODES ONLY — the node builds its sub-nodes when their first value
+  // arrives (GroupSplit), so they may not exist when warm-up is judged. Until
+  // ENC-1839, a tree with such a node and any history-holding node is refused.
+  bool buildsLazily { false };
+
   // NODES ONLY — what the node reads at execution time, so the walk can follow
   // it to the components that produce it without knowing the node's shape.
   //   * `reads`   — atomic keys of the stream the node reads (pushed or

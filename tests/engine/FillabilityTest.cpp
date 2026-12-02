@@ -126,20 +126,21 @@ std::string registerPluginNode() {
   return type;
 }
 
-// The all-declared request the acceptance tests share: a plugin node wrapping
-// a BucketTime whose child reads a provider key.
+// The all-declared request the acceptance tests share: a plugin node wrapping,
+// under a member name no builtin uses, an AtomicAccessor that reads a provider
+// key. It holds exactly one history node (the AtomicAccessor), so the interim
+// chained-history refusal does not apply.
 //
 //   head Listener on 'price'              0
-//   plugin node                           span 2 s (declared below)
-//   BucketTime ms=60000                   span 60 s
-//   AtomicAccessor '<ns>.x'               0, plus the provider: span 5 s, count 10
+//   plugin node                           0 (declared below)
+//   AtomicAccessor '<ns>.x'               reports; plus the provider: span 5 s, count 10
 //   pipeline Expr                         0
-//   computer                              count 20
+//   computer 'test.counter'               count 20
+//   computer 'test.ta'                    span 3 s, count 7
 std::string acceptanceRequest(const std::string& pluginType, const std::string& ns) {
   return R"({"streamKey":"S","field":"price",
              "node":{"type":")" + pluginType + R"(","wrapped":{"inner":
-               {"type":"BucketTime","ms":60000,
-                "child":{"type":"AtomicAccessor","field":")" + ns + R"(.x"}}}},
+               {"type":"AtomicAccessor","field":")" + ns + R"(.x"}}},
              "pipeline":[{"type":"Expr","expr":{"ref":"value"}}]})";
 }
 
@@ -149,16 +150,17 @@ TEST(FillabilityTest, AllDeclaredTreeIsFillableWithTheSummedDepth) {
   AtomicProviderRegistry::declareFill(provider.ns(),
                                       FillDeclaration::replayableWith(depth(5 * kSec, 10)));
   registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
+  registerComputer("test.ta", FillDeclaration::replayableWith(depth(3 * kSec, 7)));
   const auto plugin = registerPluginNode();
-  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith(depth(2 * kSec, 0)));
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith());
 
   auto rq = parse(acceptanceRequest(plugin, provider.ns()));
   const auto a = analyzeFill(rq, krn::util::Config{});
 
   ASSERT_TRUE(a.fillable()) << describe(a);
-  // No node declares a count, so nothing is re-rated: the plain sum.
-  EXPECT_EQ(a.warmup, depth(2 * kSec + 60 * kSec + 5 * kSec, 10 + 20))
+  EXPECT_EQ(a.warmup, depth(5 * kSec + 3 * kSec, 10 + 20 + 7))
       << "span=" << a.warmup.spanNs << " count=" << a.warmup.count;
+  EXPECT_TRUE(a.nodesReportWarmup);   // the AtomicAccessor
 }
 
 TEST(FillabilityTest, OneUndeclaredProviderIsUnfillableAndNamed) {
@@ -166,7 +168,7 @@ TEST(FillabilityTest, OneUndeclaredProviderIsUnfillableAndNamed) {
   ScopedProvider  provider(uniqueName("fillns"));   // registered, NOT declared
   registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
   const auto plugin = registerPluginNode();
-  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith(depth(2 * kSec, 0)));
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith());
 
   auto rq = parse(acceptanceRequest(plugin, provider.ns()));
   const auto a = analyzeFill(rq, krn::util::Config{});
@@ -174,7 +176,7 @@ TEST(FillabilityTest, OneUndeclaredProviderIsUnfillableAndNamed) {
   ASSERT_FALSE(a.fillable());
   ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
   EXPECT_EQ(a.refusals[0].culprit, "atomic provider '" + provider.ns() + "'");
-  EXPECT_EQ(a.refusals[0].path, "node.wrapped.inner.child");
+  EXPECT_EQ(a.refusals[0].path, "node.wrapped.inner");
   EXPECT_NE(a.refusals[0].reason.find("undeclared means unfillable"), std::string::npos)
       << a.refusals[0].reason;
 }
@@ -186,7 +188,7 @@ TEST(FillabilityTest, DeclaringTheProviderIsTheOnlyDifference) {
   ScopedProvider  provider(uniqueName("fillns"));
   registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
   const auto plugin = registerPluginNode();
-  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith(depth(2 * kSec, 0)));
+  NodeTypeRegistry::declareFill(plugin, FillDeclaration::replayableWith());
   auto rq = parse(acceptanceRequest(plugin, provider.ns()));
 
   EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
@@ -247,9 +249,9 @@ TEST(FillabilityTest, WallClockDependenceIsRefusedWithItsReason) {
 TEST(FillabilityTest, MultiSymbolTreeIsRefused) {
   ScopedComputers computers;
   auto rq = parse(R"({"streamKey":"AAA","field":"price",
-                      "node":{"type":"Aggregate","arity":2,"inputs":[
-                        {"type":"Listener","field":"price"},
-                        {"type":"Listener","streamKey":"BBB","field":"price"}]}})");
+                      "node":{"type":"Pack","fields":{
+                        "a":{"type":"Listener","field":"price"},
+                        "b":{"type":"Listener","streamKey":"BBB","field":"price"}}}})");
   const auto a = analyzeFill(rq, krn::util::Config{});
   ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
   EXPECT_EQ(a.refusals[0].culprit, "request");
@@ -307,14 +309,21 @@ TEST(FillabilityTest, DispatcherBuiltinReadsAreRefused) {
 // the first of pipeline/stages is built, so only it is walked.
 TEST(FillabilityTest, WindowDepthsAndTheFirstPipelineArray) {
   ScopedComputers computers;
-  auto windows = parse(R"({"streamKey":"S","field":"price",
+  auto interval = parse(R"({"streamKey":"S","field":"price",
       "node":{"type":"Interval","ms":1000,"child":{"type":"Expr","expr":{"ref":"value"}}},
-      "pipeline":[{"type":"TumblingWindow","periodMs":3000},
-                  {"type":"VectorReducer","fn":"mean"}],
+      "pipeline":[{"type":"Expr","expr":{"ref":"value"}}],
       "stages":[{"type":"NoSuchNodeTypeEver"}]})");
-  auto a = analyzeFill(windows, krn::util::Config{});
+  auto a = analyzeFill(interval, krn::util::Config{});
   ASSERT_TRUE(a.fillable()) << describe(a);
-  EXPECT_EQ(a.warmup, depth(4 * kSec, 0));
+  EXPECT_EQ(a.warmup, depth(1 * kSec, 0));
+  EXPECT_FALSE(a.nodesReportWarmup);
+
+  auto tumbling = parse(R"({"streamKey":"S","field":"price",
+      "pipeline":[{"type":"TumblingWindow","periodMs":3000},
+                  {"type":"VectorReducer","fn":"mean"}]})");
+  a = analyzeFill(tumbling, krn::util::Config{});
+  ASSERT_TRUE(a.fillable()) << describe(a);
+  EXPECT_EQ(a.warmup, depth(3 * kSec, 0));
 
   auto stagesOnly = parse(R"({"streamKey":"S","field":"price",
       "stages":[{"type":"BucketTime","ms":2000}]})");
@@ -338,30 +347,96 @@ TEST(FillabilityTest, ReplacingAProviderDropsItsDeclaration) {
 }
 
 // Decision A for D-p: a node count (Worker) and unbounded last-value state
-// (AtomicAccessor, Aggregate, Pack) are not planned — the walk says the tree
-// needs the runtime check, and its planned warm-up holds spans and component
-// record counts only.
+// (AtomicAccessor, Pack) are not planned — the walk says the tree needs the
+// runtime check, and its planned warm-up holds spans and component record
+// counts only.
 TEST(FillabilityTest, UnplannableWarmupIsFlaggedNotSummed) {
   ScopedComputers computers;
   registerComputer("test.counter", FillDeclaration::replayableWith(depth(0, 20)));
   auto rq = parse(R"({"streamKey":"S","field":"price",
-      "node":{"type":"BucketTime","ms":60000,
-              "child":{"type":"Worker","fn":"mean"}}})");
+      "pipeline":[{"type":"Worker","fn":"mean"}]})");
   auto a = analyzeFill(rq, krn::util::Config{});
   ASSERT_TRUE(a.fillable()) << describe(a);
   EXPECT_TRUE(a.nodesReportWarmup);
-  EXPECT_EQ(a.warmup, depth(60 * kSec, 20));   // the Worker's 1000 is not in it
+  EXPECT_EQ(a.warmup, depth(0, 20));   // the Worker's 1000 is not in it
 
   for (const char* json : {
          R"({"streamKey":"S","field":"price","pipeline":[{"type":"AtomicAccessor","field":"bid"}]})",
-         R"({"streamKey":"S","field":"price","node":{"type":"Pack","fields":{"a":{"type":"Listener","field":"price"}}}})",
-         R"({"streamKey":"S","field":"price","node":{"type":"Aggregate","arity":1,"inputs":[{"type":"Listener","field":"price"}]}})"}) {
+         R"({"streamKey":"S","field":"price","node":{"type":"Pack","fields":{"a":{"type":"Listener","field":"price"}}}})"}) {
     auto t = parse(json);
-    EXPECT_TRUE(analyzeFill(t, krn::util::Config{}).nodesReportWarmup) << json;
+    const auto r = analyzeFill(t, krn::util::Config{});
+    EXPECT_TRUE(r.fillable()) << json << describe(r);
+    EXPECT_TRUE(r.nodesReportWarmup) << json;
   }
-  auto windowsOnly = parse(R"({"streamKey":"S","field":"price",
-      "pipeline":[{"type":"TumblingWindow","ms":1000},{"type":"VectorReducer","fn":"max"}]})");
-  EXPECT_FALSE(analyzeFill(windowsOnly, krn::util::Config{}).nodesReportWarmup);
+}
+
+// ---- ENC-1764 interim refusals (Option 2), lifted by ENC-1839 ----
+
+// More than one history-holding node: each one is named.
+TEST(FillabilityTest, ChainedHistoryIsRefusedNamingEveryHistoryNode) {
+  ScopedComputers computers;
+  struct Case { const char* json; std::vector<std::pair<std::string, std::string>> named; };
+  const Case cases[] = {
+    {R"({"streamKey":"S","field":"price",
+         "pipeline":[{"type":"Worker","fn":"mean"},{"type":"Worker","fn":"max"}]})",
+     {{"Worker", "pipeline[0]"}, {"Worker", "pipeline[1]"}}},
+    {R"({"streamKey":"S","field":"price",
+         "pipeline":[{"type":"TumblingWindow","ms":60000},{"type":"VectorReducer","fn":"sum"},
+                     {"type":"Worker","fn":"mean"}]})",
+     {{"TumblingWindow", "pipeline[0]"}, {"Worker", "pipeline[2]"}}},
+    {R"({"streamKey":"S","field":"price",
+         "pipeline":[{"type":"Worker","fn":"mean"},{"type":"TumblingWindow","ms":60000}]})",
+     {{"Worker", "pipeline[0]"}, {"TumblingWindow", "pipeline[1]"}}},
+    {R"({"streamKey":"S","field":"price",
+         "node":{"type":"BucketTime","ms":60000,
+                 "child":{"type":"AtomicAccessor","field":"bid"}}})",
+     {{"BucketTime", "node"}, {"AtomicAccessor", "node.child"}}},
+    {R"({"streamKey":"S","field":"price",
+         "node":{"type":"Pack","fields":{"a":{"type":"AtomicAccessor","field":"bid"},
+                                         "b":{"type":"Listener","field":"price"}}}})",
+     {{"Pack", "node"}, {"AtomicAccessor", "node.fields.a"}}},
+  };
+  for (const auto& c : cases) {
+    auto rq = parse(c.json);
+    const auto a = analyzeFill(rq, krn::util::Config{});
+    ASSERT_EQ(a.refusals.size(), c.named.size()) << c.json << describe(a);
+    for (std::size_t i = 0; i < c.named.size(); ++i) {
+      EXPECT_EQ(a.refusals[i].culprit, "node type '" + c.named[i].first + "'") << c.json;
+      EXPECT_EQ(a.refusals[i].path, c.named[i].second) << c.json;
+      EXPECT_NE(a.refusals[i].reason.find("ENC-1839"), std::string::npos);
+    }
+  }
+}
+
+TEST(FillabilityTest, AggregateIsRefused) {
+  ScopedComputers computers;
+  auto rq = parse(R"({"streamKey":"S","field":"price",
+      "node":{"type":"Aggregate","arity":2,"inputs":[
+        {"type":"Listener","field":"price"},{"type":"Listener","field":"qty"}]}})");
+  const auto a = analyzeFill(rq, krn::util::Config{});
+  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+  EXPECT_EQ(a.refusals[0].culprit, "node type 'Aggregate'");
+  EXPECT_EQ(a.refusals[0].path, "node");
+  EXPECT_NE(a.refusals[0].reason.find("out of phase"), std::string::npos);
+}
+
+TEST(FillabilityTest, LazyBuilderOverHistoryIsRefused) {
+  ScopedComputers computers;
+  for (const char* type : {"GroupSplit", "SymbolSplit"}) {
+    auto rq = parse(std::string(R"({"streamKey":"S","field":"price","node":{"type":")") +
+                    type + R"(","child":{"type":"Worker","fn":"mean"}}})");
+    const auto a = analyzeFill(rq, krn::util::Config{});
+    ASSERT_EQ(a.refusals.size(), 1u) << type << describe(a);
+    EXPECT_EQ(a.refusals[0].culprit, std::string("node type '") + type + "'");
+    EXPECT_EQ(a.refusals[0].path, "node");
+    EXPECT_NE(a.refusals[0].reason.find("Worker at node.child"), std::string::npos)
+        << a.refusals[0].reason;
+
+    // Over stateless children it is fine.
+    auto ok = parse(std::string(R"({"streamKey":"S","field":"price","node":{"type":")") +
+                    type + R"(","child":{"type":"Expr","expr":{"ref":"value"}}}})");
+    EXPECT_TRUE(analyzeFill(ok, krn::util::Config{}).fillable()) << type;
+  }
 }
 
 class Sink final : public krn::INode {
@@ -437,17 +512,6 @@ TEST(WarmupLedgerTest, WorkerIsWarmOnceItsAccumulatorIsFull) {
   EXPECT_TRUE(r.ledger->status().satisfied());
 }
 
-TEST(WarmupLedgerTest, AggregateIsWarmAfterOneCompleteTuple) {
-  Replay r(R"({"streamKey":"S","field":"px",
-               "node":{"type":"Aggregate","arity":2,"inputs":[
-                 {"type":"Listener","field":"px"},{"type":"Listener","field":"qty"}]}})");
-  ASSERT_EQ(r.ledger->tracked(), 1u);   // the fan-in; its Listeners do not report
-  r.tick({{"px", 1.0}});
-  EXPECT_EQ(r.pending(), std::vector<std::string>{"Aggregate#0"});
-  r.tick({{"qty", 3.0}});
-  EXPECT_TRUE(r.ledger->status().satisfied());
-}
-
 TEST(WarmupLedgerTest, PackIsWarmOnceEveryFieldHasAValue) {
   Replay r(R"({"streamKey":"S","field":"px",
                "node":{"type":"Pack","fields":{
@@ -498,18 +562,20 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
     ASSERT_TRUE(static_cast<bool>(fn)) << t << " has no fill declaration";
     rapidjson::Document empty;
     empty.SetObject();
-    EXPECT_TRUE(fn(empty, krn::util::Config{}).replayable) << t;
+    // Aggregate is the one builtin refused outright (interim, ENC-1839).
+    EXPECT_EQ(fn(empty, krn::util::Config{}).replayable,
+              std::string(t) != "Aggregate") << t;
   }
 }
 
 // The checked-in corpus, through the real walk with no computers registered.
-// Every entry gets an answer, and exactly one refusal kind when refused:
-//   * 23 read more than one stream (D-o);
-//   * 4 read a Dispatcher builtin (`mean`, `median`, …);
-//   * the other 245 are fillable.
-// Measured over the JSON independently of the walk (a Python pass over the
-// corpus with the 56 names `registerFunction` registers in
-// src/core/BuiltinFunctions.cpp); no entry falls in both refused groups.
+// Every entry gets an answer. Expected counts were measured over the JSON
+// independently of the walk (a Python pass that applies the same rules to the
+// corpus, with the 56 names `registerFunction` registers in
+// src/core/BuiltinFunctions.cpp). An entry can earn several kinds, so each
+// kind counts the entries that carry it:
+//   multi-stream (D-o) 23 · Dispatcher builtin 4 · Aggregate 52 ·
+//   chained history 63 · lazy builder over history 10 · fillable 167.
 TEST(FillabilityTest, CorpusVerdicts) {
   ScopedComputers computers;
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
@@ -520,24 +586,27 @@ TEST(FillabilityTest, CorpusVerdicts) {
   ASSERT_TRUE(corpus.IsArray());
   ASSERT_EQ(corpus.Size(), 272u);
 
-  int fillable = 0, multiStream = 0, builtin = 0;
+  int fillable = 0, multi = 0, builtin = 0, aggregate = 0, chained = 0, lazy = 0;
   for (const auto& e : corpus.GetArray()) {
     const auto a = analyzeFill(e["request"], krn::util::Config{});
     if (a.fillable()) { ++fillable; continue; }
-    ASSERT_EQ(a.refusals.size(), 1u)
-        << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
-    const auto& r = a.refusals[0];
-    if (r.culprit == "request" &&
-        r.reason.find("multi-symbol interleaving") != std::string::npos)
-      ++multiStream;
-    else if (r.culprit.rfind("Dispatcher builtin '", 0) == 0)
-      ++builtin;
-    else
-      ADD_FAILURE() << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
+    bool m = false, b = false, ag = false, c = false, l = false;
+    for (const auto& r : a.refusals) {
+      if (r.culprit == "request" && r.reason.find("multi-symbol") != std::string::npos) m = true;
+      else if (r.culprit.rfind("Dispatcher builtin '", 0) == 0) b = true;
+      else if (r.culprit == "node type 'Aggregate'") ag = true;
+      else if (r.reason.find("so does at least one other node") != std::string::npos) c = true;
+      else if (r.reason.find("builds its children lazily") != std::string::npos) l = true;
+      else ADD_FAILURE() << "corpus_id " << e["corpus_id"].GetInt() << describe(a);
+    }
+    multi += m; builtin += b; aggregate += ag; chained += c; lazy += l;
   }
-  EXPECT_EQ(fillable, 245);
-  EXPECT_EQ(multiStream, 23);
+  EXPECT_EQ(fillable, 167);
+  EXPECT_EQ(multi, 23);
   EXPECT_EQ(builtin, 4);
+  EXPECT_EQ(aggregate, 52);
+  EXPECT_EQ(chained, 63);
+  EXPECT_EQ(lazy, 10);
 }
 
 } // namespace
