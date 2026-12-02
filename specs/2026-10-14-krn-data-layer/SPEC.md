@@ -180,6 +180,37 @@ invisible on the sample. The real per-call cost the scoping found was not symbol
 fixed by ENC-1634 (copy-on-write listener snapshots, krn #118). Reopen only if a multi-granule
 B2 profile shows symbol handling as a measurable share of the value path.
 
+*D13 verdict, 2026-12-01 — **B2 < B1**, measured on three NVDA days (chart fill D-c, D-d).*
+Quoted from krn-data `data/bench/b2-results-nvda-da161fc.md` (ENC-1750, krn-data #24, `9caedb1`)
+and `data/bench/sql-baseline-nvda.md` (ENC-1751); the numbers are theirs, not re-derived here.
+The multi-granule sample the 2026-11-10 status waited for is the NVDA `XNAS.ITCH` trades and mbo
+of 2026-10-27, 10-29 and 11-05; B2 ran at krn `da161fc` (past ENC-1634) under the shared bench
+lock, a load gate, pinned cores and the D13 ClickHouse caps.
+
+- **ENC-1750, the verdict:** "B2 < B1 on every day, graph and schema. ENC-1634 does not change
+  that." On trades, B1 is **128–168×** faster than krn's best B2 step on the default graph and
+  **733–923×** on the wide graph; on mbo, **5–36×** per record. "B2 ≥ B1" is therefore "out of
+  reach by two to three orders of magnitude on trades while the graph keeps 1000-value
+  histories". Outputs byte-identical on 24 of 24 timing rows; 60 of 60 falsifications red.
+- **Where the time goes (ENC-1750 §5):** recomputing statistics over 1000-value windows on every
+  record — the Dispatcher's builtins over each field's history (about 43% default, 83% wide;
+  `median`'s sort alone 65% wide), the graph's `Worker(sum)` window (about 29% default) and the
+  walk over every registered reducer (about 15% default). Not the transport, and not the harness's
+  capture sink. Even at a 1-value history, B1 is still about 94× faster.
+- **ENC-1751, the yardstick:** ClickHouse SQL computing the same two-pass statistics runs at
+  **parity with krn on the default graph (0.95–1.02×)** and **1.21–1.27× on the wide graph**
+  (ENC-1750's figures against its own step 3; ENC-1751 quoted 0.98–1.02× and 1.26–1.27× against
+  the older pin). ClickHouse's one-pass operators are **7×** and **2.2×** faster, at the cost of up
+  to **1.6e-4** relative error and 2.2e-6 for a window of equal prices, where krn is within
+  3.5e-14 of the exact value. Every deterministic column is bit-identical on N/N rows.
+- **What it means.** B1 only moves bytes; the B2 vs B1 gap is the cost of computing, not krn
+  slowness, and SQL that computes the same thing is no faster — so nothing here argues against D1.
+  The faster SQL is faster only with an operator whose answers differ, which *is* D1's point. The
+  v1 bar is set by chart fill D-y (Nick, 16:08Z): "workable", i.e. B3 fill latency of **seconds,
+  not minutes**, for a large region; "optimisations will come regardless of today's speeds".
+- **Transport** (open in the 2026-11-10 status) was settled separately by B1 on the NVDA month,
+  krn-data `data/bench/b1_nvda_results.md` (ENC-1662): "Use the native protocol."
+
 **D14 — Two deployment profiles, so ClickHouse being required is not a contradiction.**
 Research/ingest runs a single-node self-hosted ClickHouse by design; the client profile is
 live-only or reads a central L1 over the wire with no local store. Parquet and DuckDB are
@@ -194,9 +225,12 @@ query Parquet. §C10, §15.
 |---|---|---|
 | **workspace** | `tools/stack.sh up clickhouse` — rootless podman, single node, memory-capped | first slice (T1) |
 | **krn** | `data/` → `krn_data` library: schema, Databento adapter, ingest, shim; `Dispatcher::onRecord`; benchmarks; later event time + `ReplaySource` + sinks | first slice + post-measurement |
-| **embassy** | seed `baseMs` from the fill window; pre-size `createBuffer` | deferred (chart fill) |
-| **treaty** | wire change if Q1 resolves toward a second time basis | deferred |
-| **customer-layer** | chart-fill request surface | deferred |
+| **embassy** | ~~seed `baseMs` from the fill window; pre-size `createBuffer`~~ | superseded: chart fill §3 |
+| **treaty** | ~~wire change if Q1 resolves toward a second time basis~~ — Q1 resolved as amend, so there is no second time basis | superseded: chart fill §3 |
+| **customer-layer** | ~~chart-fill request surface~~ | superseded: chart fill §3 |
+
+The three deferred rows are owned by the chart fill SPEC now; its §3 and §6 hold their current
+per-repo changes and tickets. They are struck rather than deleted so the dependency is visible.
 
 Dependency direction is unchanged: `krn_data` depends on `krn_engine`; `krn_engine` depends
 on neither it nor any connector. **Arrow and the ClickHouse client must never become engine
@@ -214,7 +248,9 @@ dependencies.**
 - `quotes` (L1 top-of-book) population: no `mbp-1` in the plan; TOB comes from the
   reconstructed book.
 - Sharding (§7) and projections (§8.2) — premature at one symbol.
-- Chart fill (§10), including infinite scroll-back, which the current wire cannot express.
+- Chart fill (§10), including infinite scroll-back, which the current wire cannot express. *It is
+  not a non-goal of the platform: it is designed in the chart fill SPEC, where a view may request
+  any region of key space (chart fill D-b) over a generalised region wire.*
 - Corporate actions, adjusted prices, symbol-change continuity.
 - Retention, compaction, multi-provider merge.
 - Parquet and DuckDB.
@@ -227,14 +263,14 @@ Resolve before the ticket that depends on each. None block the first slice.
 
 | id | question | blocks |
 |---|---|---|
-| **Q1** | `bucketStartMs` under event time: amend `specs/2026-09-20-timestamps-on-the-wire` D9/D10, or carry both bases on the wire? *Recommend amend.* | the wire half of event time |
-| **Q5** | Is bit-identical output promised for *all* graphs, or only those avoiding C11's execution-time-sampling case? *Honest answer: the latter.* | replay parity fixture |
+| ~~**Q1**~~ | ~~`bucketStartMs` under event time: amend `specs/2026-09-20-timestamps-on-the-wire` D9/D10, or carry both bases on the wire?~~ **SETTLED: amend** — chart fill D-f. Every window keys off the data; the wire carries the bucket key without assuming it is time; TOW D9/D10 are amended to match (workspace ticket ENC-1766). See the D9 amendment. | — |
+| ~~**Q5**~~ | ~~Is bit-identical output promised for *all* graphs, or only those avoiding C11's execution-time-sampling case?~~ **SETTLED as chart fill D-o.** Bit-identity is the hard guarantee, parity-tested. Under D-f everything is data-driven, so the only determinism refusals left are anything that still touches a wall clock and anything that depends on multi-symbol interleaving. A refused tree is **unfillable**, never filled approximately. Engine only: plugin parity is the plugin owner's (chart fill D-e). | — |
 | **Q7** | Cross-symbol graphs (`by:"none"`, ENC-1292) cannot shard. Unsharded, or symbol-group shard, and who picks the group? | sharding |
 | **Q8** | Long-interval fill: accept the raw scan, or one narrow exception to D4? | after B3 |
-| **Q10** | Chart fill depth at scene-init: accept bounded attach-with-N-bars, or change the wire? *Recommend accept.* | embassy ticket |
+| ~~**Q10**~~ | ~~Chart fill depth at scene-init: accept bounded attach-with-N-bars, or change the wire?~~ **RETIRED** by chart fill D-b and D-z2: a view requests any region of key space it moves into, including before live data began, so there is no attach-time depth to bound; the recipe path that the question assumed keeps its frozen `baseMs` and gets no fill. Nick: "spot on". | — |
 | **Q11** | Persist derived series as a cache? If yes, invalidation key is graph identity. | after B3 |
 | ~~**Q14**~~ | ~~Databento client library, or decode DBN directly?~~ **RESOLVED by T4 (ENC-1482): decode DBN ourselves.** See Q14 below. | — |
-| **Q15** | Confirm the planner **refuses** a graph reading `trades` + `book_events` for one symbol/window (D12) rather than reconciling. *Recommend refuse — and T5 measured the evidence: 157 of 157 `mbo` executions are also `trades` rows at the same `(ts_event, sequence)`.* | the planner |
+| ~~**Q15**~~ | ~~Confirm the planner **refuses** a graph reading `trades` + `book_events` for one symbol/window (D12) rather than reconciling.~~ *T5's evidence stands: 157 of 157 `mbo` executions are also `trades` rows at the same `(ts_event, sequence)`.* **RETIRED** by chart fill D-i (and D-z2): no tree ever reads both tables for one symbol and window; a tree needing both reads MBO only and derives its trades from MBO executions. See D12's status note. Nick: "spot on". | — |
 
 **Q14 — resolved by T4 (ENC-1482): we decode DBN ourselves; we do not link
 `databento-cpp`.** The deciding number is dependency weight, and it is larger than it looks.
@@ -497,8 +533,9 @@ comments.
 - **⚠ The B2 numbers predate ENC-1624.** The krn-data engine pin (`ca544ec`) still appended
   each value to history and recomputed atomics once per Listener, which ENC-1624 removed. B2
   is re-measured after ENC-1631 bumps the pin.
-- **Open until a multi-granule sample exists:** the transport choice (design doc §5.2) and any
-  `B2 ≥ B1` comparison (D13).
+- ~~**Open until a multi-granule sample exists:** the transport choice (design doc §5.2) and any
+  `B2 ≥ B1` comparison (D13).~~ **Both answered on NVDA:** transport by ENC-1662 (native), and
+  `B2 < B1` by ENC-1750 and ENC-1751. See D13's verdict note.
 
 **Q-level: `session_id` reuse on re-ingest — RULED, and the first answer was wrong.**
 Assigned to T5 from ENC-1480.
