@@ -66,8 +66,9 @@ public:
     const double* d = std::get_if<double>(&sv.value);
     out_.push_back(Out{d ? *d : -1.0, sv.bucketStartMs, sv.eventTimeNs});
   }
-  void shutdown() noexcept override {}
+  void shutdown() noexcept override { ++shutdowns; }
   std::vector<Out> out() const { std::lock_guard<std::mutex> lk(mx_); return out_; }
+  int shutdowns{0};
 private:
   mutable std::mutex mx_;
   std::vector<Out> out_;
@@ -81,6 +82,7 @@ struct Replay {
   std::vector<Out> out;
   std::string      buildError;   // non-empty when the request was refused
   std::size_t      listenersAfterRefusal{0};
+  int              sinkShutdownsAtBuild{0};
 };
 
 Replay replay(const char* json) {
@@ -103,6 +105,7 @@ Replay replay(const char* json) {
     r.listenersAfterRefusal = disp.subscriptionCount();
     return r;
   }
+  r.sinkShutdownsAtBuild = sink->shutdowns;
 
   // [0, kSpanMs]: the last tick opens minute 10 and so closes minute 9.
   for (std::int64_t t = 0; t <= kSpanMs; t += kStepMs) {
@@ -144,12 +147,20 @@ void expectNoLookAhead(const Replay& r, std::size_t perBar,
   }
 }
 
-void expectRefused(const Replay& r, const char* feeder) {
+void expectRefused(const Replay& r) {
   ASSERT_FALSE(r.buildError.empty()) << "built, and would read ahead";
   EXPECT_NE(r.buildError.find("look-ahead"), std::string::npos) << r.buildError;
-  EXPECT_NE(r.buildError.find(std::string("'") + feeder + "'"), std::string::npos)
-    << r.buildError;
+  EXPECT_NE(r.buildError.find("ENC-1850"), std::string::npos) << r.buildError;
   EXPECT_EQ(r.listenersAfterRefusal, 0u) << "a refused build left a Listener subscribed";
+}
+
+// A tree the timer's clock value never reaches a reader through: it builds,
+// and emits.
+void expectBuildsAndEmits(const Replay& r) {
+  EXPECT_TRUE(r.buildError.empty()) << "refused a tree that does not read ahead: "
+                                    << r.buildError;
+  EXPECT_FALSE(r.out.empty());
+  EXPECT_EQ(r.sinkShutdownsAtBuild, 0) << "the build shut the request's downstream down";
 }
 
 // ─── Switch ─────────────────────────────────────────────────────────────────
@@ -318,23 +329,23 @@ TEST(TimerThroughRouter, NestedHopsReadTheirOwnBucket) {
 // ─── The reproductions: refused ─────────────────────────────────────────────
 
 TEST(TimerThroughRouter, ABucketTimeRefusesAReaderBehindAChainStage) {
-  expectRefused(replay(kBucketChainExprAccessor), "Expr");
+  expectRefused(replay(kBucketChainExprAccessor));
 }
 
 TEST(TimerThroughRouter, AnIntervalRefusesAReaderBehindAChainStage) {
-  expectRefused(replay(kIntervalChainExprAccessor), "Expr");
+  expectRefused(replay(kIntervalChainExprAccessor));
 }
 
 TEST(TimerThroughRouter, TheRefusalSeesThroughATee) {
-  expectRefused(replay(kBucketTeeChainExprAccessor), "Expr");
+  expectRefused(replay(kBucketTeeChainExprAccessor));
 }
 
 TEST(TimerThroughRouter, TheRefusalSeesIntoAGroupSplitsLazyChild) {
-  expectRefused(replay(kBucketSplitChainExprAccessor), "Expr");
+  expectRefused(replay(kBucketSplitChainExprAccessor));
 }
 
 TEST(TimerThroughRouter, TheRefusalCoversAListenerFeedingAReader) {
-  expectRefused(replay(kBucketChainListenerAccessor), "Listener");
+  expectRefused(replay(kBucketChainListenerAccessor));
 }
 
 TEST(TimerThroughRouter, AReaderAtTheChainsHeadStillBuildsAndReadsItsBucket) {
