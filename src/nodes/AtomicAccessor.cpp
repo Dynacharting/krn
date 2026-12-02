@@ -52,10 +52,12 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   // First check AtomicStore for the field, AS OF THE CLOCK'S EVENT TIME
   // (ENC-1841, chart-fill D-g): a bar reads each field as of its own last
   // event, so a straggler's field never leaks into a later bar and a re-fired
-  // bar never reads a newer one. An undeclared key, or an untimed clock,
-  // answers exactly as `get` does.
+  // bar never reads a newer one. Only when a bucketing clock declared a
+  // lookback to this node; otherwise, or for an untimed clock, exactly `get`.
   bool known = false;
-  auto opt = store_->getAsOf(symbol_, field_, clock.eventTimeNs, &known);
+  auto opt = asOf_.load(std::memory_order_acquire)
+                 ? store_->getAsOf(symbol_, field_, clock.eventTimeNs, &known)
+                 : store_->get(symbol_, field_);
 
   // If not found in the store, try connector-registered namespace providers.
   // A key the store HAS but that had no value yet at this time is an answer

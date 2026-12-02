@@ -27,8 +27,12 @@ public:
 
   // ENC-1841: the sample is taken as of the clock's event time, so the store
   // keeps this key's versions back as far as the clock asks.
+  // Only an accessor a clock declared to reads as of a time; any other reads
+  // the latest arrival, as before. Called at build, before any value.
   void declareAsOfLookback(std::int64_t lookbackNs) override {
-    if (store_) store_->declareLookback(symbol_, field_, lookbackNs);
+    if (!store_ || lookbackNs < 0) return;
+    store_->declareLookback(symbol_, field_, lookbackNs);
+    asOf_.store(true, std::memory_order_release);
   }
 
 private:
@@ -37,6 +41,7 @@ private:
   AtomicStore* store_;
 
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> asOf_{false};   // ENC-1841
   mutable std::mutex mx_;
   std::shared_ptr<INode> downstream_;
 };
