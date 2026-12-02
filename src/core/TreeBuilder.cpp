@@ -1805,9 +1805,10 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 //
 //   BucketTime, Interval  LATE: marks its handOut. Withholds (the value only
 //                         moves its clock). Its child is driven by its pulse:
-//                         built `underPulse`. Interval stamps no bucket:
-//                         it marks `lateUnkeyed` too (ENC-1857, keyedness
-//                         read from the type's output-key declaration).
+//                         built `underPulse`. Each late mark names the
+//                         window it came from, and whether that window
+//                         stamps no bucket (Interval; read from the type's
+//                         output-key declaration) — ENC-1857.
 //   TumblingWindow       LATE: marks its handOut. Withholds (bucket N waits
 //                         for N+1's first value).
 //   Listener              ORIGINATES current values (its own clock's ticks):
@@ -1940,28 +1941,48 @@ void checkJoin(const krn::tree::JoinCensus::Join& j) {
 // that stamps its bucket (BucketTime instead of Interval). The keyed form on
 // another grid is already refused by the output-key flow (two event-time keys
 // in one output).
-void checkUnkeyedWindowInJoin(const krn::tree::JoinCensus::Join& j) {
-  if (j.inputs.size() < 2) return;
-  const std::string* unkeyed = nullptr;
-  const std::string* other   = nullptr;
-  std::size_t late = 0;
-  for (const auto& [name, mark] : j.inputs) {
-    if (!mark || !mark->late) continue;
-    ++late;
-    if (mark->lateUnkeyed && !unkeyed) unkeyed = &name;
-    else if (!other)                   other   = &name;
-  }
-  if (!unkeyed || late < 2) return;
-  throw LookAheadRefused(j.type + ": input '" + *unkeyed + "' is handed on by a "
-    "window that stamps no bucket key ('Interval'), beside input '" +
-    (other ? *other : std::string("?")) + "', also handed on by a window. A join "
-    "pairs window outputs by bucket key; with no key it can only take the "
-    "unkeyed input's latest value, whose bucket depends on when its clock last "
-    "moved and on the join's input order — on another clock, one after bar N "
+//
+// What is NOT refused: values from ONE unkeyed window only — a join inside an
+// Interval's child whose inputs all read at its pulse, or two Refs to one
+// Interval binding. They are that window's bucket, together.
+[[noreturn]] void throwUnkeyedWindowInJoin(const std::string& type,
+                                           const std::string& unkeyed,
+                                           const std::string& other) {
+  const std::string where = (unkeyed == other)
+    ? "input '" + unkeyed + "' receives values from a window that stamps no "
+      "bucket key ('Interval') and from another window"
+    : "input '" + unkeyed + "' is handed on by a window that stamps no bucket "
+      "key ('Interval'), beside input '" + other + "', handed on by another window";
+  throw LookAheadRefused(type + ": " + where + ". A join pairs window outputs "
+    "by bucket key; with no key it can only take the unkeyed window's latest "
+    "value, whose bucket depends on when that window's clock last moved and on "
+    "the join's input order: on another clock, a bucket after bar N "
     "(look-ahead, chart-fill D-f); on the same clock, N or N-1, filed under the "
     "wrong key (D-k, D-g). Refused rather than approximated (ENC-1857): use "
-    "'BucketTime' (the same pulse, stamped with its bucket) for every window "
-    "input of the join, on the same period.");
+    "'BucketTime' (the same event-time timer, stamped with its bucket) for "
+    "every window input of the join, on one period, or put the whole join "
+    "inside one Interval's child with store reads only.");
+}
+
+void checkUnkeyedWindowInJoin(const krn::tree::JoinCensus::Join& j) {
+  if (j.inputs.size() < 2) return;   // one input: nothing to pair
+  std::size_t lateInputs = 0;
+  for (const auto& [name, mark] : j.inputs)
+    if (mark && mark->late) ++lateInputs;
+  if (lateInputs < 2) return;   // beside a current value: checkJoin's (ENC-1854)
+  for (const auto& [uName, uMark] : j.inputs) {
+    if (!uMark) continue;
+    for (const auto& u : uMark->lateFrom) {
+      if (!u.unkeyed) continue;
+      for (const auto& [oName, oMark] : j.inputs) {
+        if (!oMark) continue;
+        for (const auto& o : oMark->lateFrom) {
+          if (o.origin == u.origin) continue;
+          throwUnkeyedWindowInJoin(j.type, uName, oName);
+        }
+      }
+    }
+  }
 }
 
 void checkJoins(const krn::tree::JoinCensus& c) {
