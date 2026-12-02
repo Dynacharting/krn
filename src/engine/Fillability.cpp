@@ -178,10 +178,10 @@ struct Walk {
     // namespace that has ever had a provider is never again read as a raw
     // field. Only a dotted key under a namespace that has had no provider and
     // carries no declaration is raw data here.
-    auto fn = AtomicProviderRegistry::fillDeclaration(ns);
-    const bool registered = AtomicProviderRegistry::hasNamespace(ns);
-    if (!fn && !registered && !AtomicProviderRegistry::wasProviderNamespace(ns))
-      return;
+    auto view = AtomicProviderRegistry::fillView(ns);   // one locked read
+    auto& fn = view.fill;
+    const bool registered = view.registered;
+    if (!fn && !registered && !view.everRegistered) return;
 
     const std::string culprit = "atomic provider '" + ns + "'";
     if (!fn) {

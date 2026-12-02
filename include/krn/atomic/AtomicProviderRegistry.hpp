@@ -114,6 +114,23 @@ public:
     return providerNamespaces().count(ns) > 0;
   }
 
+  // ENC-1874 — everything the fill walk needs about `ns`, read under ONE
+  // lock, so a concurrent replace cannot pair one provider's declaration with
+  // another provider's presence.
+  struct FillView {
+    engine::ComponentFillFn fill;            // empty = undeclared
+    bool                    registered { false };
+    bool                    everRegistered { false };
+  };
+  static FillView fillView(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    FillView v;
+    if (auto it = fills().find(ns); it != fills().end()) v.fill = it->second;
+    v.registered     = map().count(ns) > 0;
+    v.everRegistered = providerNamespaces().count(ns) > 0;
+    return v;
+  }
+
   // A copy of `ns`'s declaration, or an empty function when there is none.
   static engine::ComponentFillFn fillDeclaration(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
