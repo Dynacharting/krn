@@ -17,7 +17,12 @@
 #include "krn/Event.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/nodes/AtomicAccessor.hpp"
+#include "krn/nodes/Interval.hpp"
 #include "krn/nodes/Responder.hpp"
+#include "krn/nodes/Tee.hpp"
+#include <chrono>
+#include <map>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <algorithm>
@@ -314,4 +319,52 @@ TEST(IntervalAsOf, AWriteAfterItsBarClosedDoesNotReviseIt_KnownLimit) {
   EXPECT_EQ(f.pulses, (std::vector<Pulse>{{105, 103.0}, {61'000, 103.0}})) << "fill";
   EXPECT_EQ(l.pulses, (std::vector<Pulse>{{105, 100.0}, {61'000, 103.0}}))
       << "live: bar 0 keeps the earlier value, no re-send; bar 1 reads the write";
+}
+
+namespace {
+struct Capture final : INode {
+  std::vector<std::pair<std::string, double>> got;   // (accessor's symbol, value)
+  void onValue(const StreamValue& sv) override {
+    const double* d = std::get_if<double>(&sv.value);
+    got.emplace_back(sv.symbol, d ? *d : -1.0);
+  }
+  void shutdown() noexcept override {}
+};
+}  // namespace
+
+// Found by ENC-1885's review: the re-take runs on the LATE WRITER's thread,
+// and with two ingress threads the clock symbol's next tick may already have
+// written its computer key before its clock value reaches the Interval. The
+// re-take must not read that key from the next bucket. ENC-1843 makes every
+// computer write timed (an untimed one is refused while an as-of reader
+// exists), so the key is read as of the bar like any other. The interleaving
+// is replayed deterministically on one thread. Child: Tee{ B.x, A.comp }.
+TEST(IntervalAsOf, AReTakeReadsASiblingComputerKeyAsOfTheBarNotTheNextTick) {
+  const std::int64_t t0 = kT0Ms * kMsNs;
+  AtomicStore store;
+  auto cap = std::make_shared<Capture>();
+  auto bx  = std::make_shared<AtomicAccessor>("B", "x", &store, cap);
+  auto ac  = std::make_shared<AtomicAccessor>("A", "comp", &store, cap);
+  auto tee = std::make_shared<Tee>(std::vector<std::shared_ptr<INode>>{bx, ac});
+  auto iv  = std::make_shared<Interval>(std::chrono::milliseconds(60'000), tee, true);
+  auto clockAt = [&](std::int64_t ms) {
+    return StreamValue{"A", 0.0, 0, t0 + ms * kMsNs};
+  };
+
+  // Thread A, tick @105 ms: its computer writes A.comp, then the clock.
+  store.setAt("B", "x", 10.0, t0 + 100 * kMsNs);
+  store.setAt("A", "comp", 1.0, t0 + 105 * kMsNs);
+  if (auto d = iv->bindAtClock(clockAt(105))) d();
+  // Thread A, tick @61 s: the computer writes first (a value of the NEXT bar) ...
+  store.setAt("A", "comp", 999.0, t0 + 61'000 * kMsNs);
+  // ... thread B interleaves a late write @103 ms: the watcher re-takes bar 0 ...
+  store.setAt("B", "x", 13.0, t0 + 103 * kMsNs);
+  // ... and thread A's clock value closes bar 0.
+  if (auto d = iv->bindAtClock(clockAt(61'000))) d();
+
+  std::map<std::string, double> bar0;
+  for (const auto& [s, v] : cap->got) bar0[s] = v;
+  EXPECT_EQ(bar0["B"], 13.0) << "the late write is re-taken into the open bar";
+  EXPECT_EQ(bar0["A"], 1.0) << "bar 0 (last event 105 ms) read A.comp from the 61 s tick";
+  iv->shutdown();
 }
