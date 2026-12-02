@@ -21,6 +21,7 @@
 #include "krn/Dispatcher.hpp"
 #include "krn/Event.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
+#include "../support/ScopedComputerRegistrations.hpp"
 #include "krn/engine/FieldSource.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/engine/SymbolTable.hpp"
@@ -119,6 +120,7 @@ struct Rig {
 // factory registered on the process-global EventComputerRegistry under the
 // connector's own type name. Nothing in the engine names that type.
 TEST(RecordEventTypeTest, ATypedRecordReachesTheRegistryComputerForItsType) {
+  testsupport::ScopedComputerRegistrations scope;   // ENC-1843
   const std::string mine  = uniqueType("onchain");
   const std::string other = uniqueType("other");
   Seen seenMine, seenOther;

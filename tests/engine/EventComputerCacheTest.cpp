@@ -12,6 +12,7 @@
 #include "krn/Dispatcher.hpp"
 #include "krn/Event.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
+#include "../support/ScopedComputerRegistrations.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/rt/ThreadPool.hpp"
 #include "krn/util/Config.hpp"
@@ -68,6 +69,7 @@ TEST(EventComputerCacheTest, LateRegisteredFactoryIsPickedUp) {
   // Old behavior: the dispatcher's ctor took a snapshot via the static hook,
   // so anything registered after construction would never fire. New behavior:
   // the per-type cache is built lazily on first event, so this must work.
+  testsupport::ScopedComputerRegistrations scope;   // ENC-1843
   const std::string evType = uniqueType("late");
   std::atomic<int> factoryCalls{0};
   std::atomic<int> invocations{0};
@@ -91,6 +93,7 @@ TEST(EventComputerCacheTest, EachDispatcherGetsFreshInstances) {
   rt::ThreadPool pool(1);
   AtomicStore store;
 
+  testsupport::ScopedComputerRegistrations scope;   // ENC-1843
   const std::string evType = uniqueType("fresh");
   std::atomic<int> factoryCalls{0};
   std::atomic<int> invocations{0};
