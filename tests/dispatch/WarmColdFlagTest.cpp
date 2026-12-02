@@ -28,7 +28,10 @@
 #include "krn/Event.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/engine/EventComputerRegistry.hpp"
+#include "krn/engine/FieldSource.hpp"
 #include "krn/engine/Fillability.hpp"
+#include "krn/engine/IEventComputer.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/util/Config.hpp"
 
@@ -37,6 +40,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +55,59 @@ namespace {
 constexpr std::int64_t kMsNs  = 1'000'000;
 constexpr std::int64_t kT0Ms  = 1'789'862'400'000LL;   // a UTC midnight
 constexpr std::int64_t kMinMs = 60'000;
+
+// The event type the ticks carry: the default, or the test computer's.
+std::string gEventType = Event{}.type;
+
+// An event computer that needs history: the mean of the last kAvgN `px`
+// values, delivered through `notifyListeners` as `avgN` on every tick — a
+// partial-history mean before kAvgN ticks, like a market SMA. It declares
+// that count, as a plugin's computer does.
+constexpr std::size_t kAvgN = 50;
+constexpr const char* kAvgType = "warmcold.tick";
+class AvgComputer final : public engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return kAvgType; }
+  void compute(const std::string& symbol, const engine::FieldSource& fields,
+               engine::ComputeContext& ctx) override {
+    double px = 0;
+    if (!fields.tryGetNumber("px", px)) return;
+    win_.push_back(px);
+    if (win_.size() > kAvgN) win_.pop_front();
+    double s = 0;
+    for (double x : win_) s += x;
+    ctx.setAt(symbol, "avgN", s / static_cast<double>(win_.size()));
+    if (ctx.dispatcher)
+      ctx.dispatcher->notifyListeners(symbol, "avgN", s / static_cast<double>(win_.size()));
+  }
+private:
+  std::deque<double> win_;
+};
+
+// Each test runs with no event computer registered (or only its own): the
+// computers' declared warm-up gates every derived and pulled value.
+class WarmColdFlag : public ::testing::Test {
+protected:
+  WarmColdFlag() : saved_(engine::EventComputerRegistry::exchangeForTest({})) {}
+  ~WarmColdFlag() override {
+    engine::EventComputerRegistry::exchangeForTest(std::move(saved_));
+    gEventType = Event{}.type;
+  }
+  void registerAvg() {
+    engine::HistoryDepth d;
+    d.count = kAvgN;
+    engine::EventComputerRegistry::registerFactory(
+        kAvgType, "warmcold.avg",
+        engine::EventComputerRegistry::Factory{
+            [](const util::Config&) { return std::make_unique<AvgComputer>(); }},
+        engine::ComponentFillFn{[d](const util::Config&) {
+          return engine::FillDeclaration::replayableWith(d).writingAsOf();
+        }});
+    gEventType = kAvgType;
+  }
+private:
+  engine::EventComputerRegistry::Table saved_;
+};
 
 // The exact bits of a value, so "equal" means byte-identical.
 std::string bits(const ArgType& v) {
@@ -147,6 +204,7 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
     payload->AddMember("px", priceAt(static_cast<std::int64_t>(i)), payload->GetAllocator());
     Event ev;
     ev.symbol      = "BTC";
+    ev.type        = gEventType;
     ev.payload     = payload;
     ev.eventTimeNs = (kT0Ms + t) * kMsNs;
     disp.onTick(ev);
@@ -256,7 +314,7 @@ const std::string kMean   = R"({"type":"VectorReducer","fn":"mean"})";
 
 // Worker after Worker: the second Worker's window holds the first's cold
 // partial-window means until they age out, so it warms only after ~2000 values.
-TEST(WarmColdFlag, WorkerThenWorkerFillsExactly) {
+TEST_F(WarmColdFlag, WorkerThenWorkerFillsExactly) {
   const auto ts = every(1'000, 6'000);           // a tick a second
   const std::int64_t x0 = 4'000 * 1'000;
   const auto v = fillAndLive(req("[" + kWorker + "," + kWorker + "]"), ts, x0, 500'000);
@@ -266,7 +324,7 @@ TEST(WarmColdFlag, WorkerThenWorkerFillsExactly) {
 
 // Window then Worker: the window's first bucket may be partial, so the Worker
 // counts it cold until it leaves its 1000-bucket window.
-TEST(WarmColdFlag, WindowThenWorkerFillsExactly) {
+TEST_F(WarmColdFlag, WindowThenWorkerFillsExactly) {
   const auto ts = every(20'000, 3 * 1'400);      // three ticks a minute
   const std::int64_t x0 = 1'200 * kMinMs;
   const auto v = fillAndLive(req("[" + kWin + "," + kLast + "," + kWorker + "]"), ts, x0,
@@ -276,7 +334,7 @@ TEST(WarmColdFlag, WindowThenWorkerFillsExactly) {
 }
 
 // Worker then window: the window's buckets are cold while the Worker is.
-TEST(WarmColdFlag, WorkerThenWindowFillsExactly) {
+TEST_F(WarmColdFlag, WorkerThenWindowFillsExactly) {
   const auto ts = every(1'000, 3'000);
   const std::int64_t x0 = 2'000 * 1'000;
   const auto v = fillAndLive(req("[" + kWorker + "," + kWin + "," + kMean + "]"), ts, x0,
@@ -288,7 +346,7 @@ TEST(WarmColdFlag, WorkerThenWindowFillsExactly) {
 // ENC-1792's default 1-minute OHLC tree: a window, then a Pack of four fields,
 // onBucketClose. Fillable now, exact, and warm at the first attempt: its span
 // plans the warm-up whole, so no widening is needed.
-TEST(WarmColdFlag, DefaultOhlcTreeFillsExactlyWithoutWidening) {
+TEST_F(WarmColdFlag, DefaultOhlcTreeFillsExactlyWithoutWidening) {
   const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
     "pipeline":[{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":60000}},
     "body":{"type":"Pack","fields":{
@@ -308,7 +366,7 @@ TEST(WarmColdFlag, DefaultOhlcTreeFillsExactlyWithoutWidening) {
 }
 
 // ENC-1792's minimal keyed record tree: a Pack of one field over a window.
-TEST(WarmColdFlag, PackOfOneFieldOverAWindowFillsExactly) {
+TEST_F(WarmColdFlag, PackOfOneFieldOverAWindowFillsExactly) {
   const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
     "pipeline":[{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":300000}},
     "body":{"type":"Pack","fields":{
@@ -323,7 +381,7 @@ TEST(WarmColdFlag, PackOfOneFieldOverAWindowFillsExactly) {
 // A region that starts right after a gap: the first bucket the fill sees is
 // the region's own, and a window cannot tell it is whole, so it is cold and
 // the fill widens past the gap. Conservative, never wrong.
-TEST(WarmColdFlag, FirstBucketAfterAGapIsColdAndTheFillWidens) {
+TEST_F(WarmColdFlag, FirstBucketAfterAGapIsColdAndTheFillWidens) {
   std::vector<std::int64_t> ts;
   for (std::int64_t t = 0; t < 60 * kMinMs; t += 7'000) ts.push_back(t);
   for (std::int64_t t = 180 * kMinMs; t < 240 * kMinMs; t += 7'000) ts.push_back(t);
@@ -337,7 +395,7 @@ TEST(WarmColdFlag, FirstBucketAfterAGapIsColdAndTheFillWidens) {
 // The walk: the shapes ENC-1764 refused as chained history are fillable now,
 // because every history node carries the flag. GroupSplit over history and
 // Aggregate stay refused (the second slice).
-TEST(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
+TEST_F(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
   for (const std::string& p :
        {"[" + kWorker + "," + kWorker + "]", "[" + kWin + "," + kLast + "," + kWorker + "]",
         "[" + kWorker + "," + kWin + "," + kMean + "]"}) {
@@ -351,7 +409,7 @@ TEST(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
 // A replay that starts part-way through a bucket: that bucket holds only part
 // of live's values, so it is cold, and its value differs from live's. The
 // next bucket lies wholly after the start and is warm and exact.
-TEST(WarmColdFlag, AWindowsPartialFirstBucketIsColdAndDiffers) {
+TEST_F(WarmColdFlag, AWindowsPartialFirstBucketIsColdAndDiffers) {
   const auto ts = every(5'000, 200);
   const std::string tree = req("[" + kWin + "," + kMean + "]");
   const std::int64_t mid = 2 * kMinMs + 30'000;   // half-way through bucket 2
@@ -371,7 +429,7 @@ TEST(WarmColdFlag, AWindowsPartialFirstBucketIsColdAndDiffers) {
 
 // A BucketTime clock with a pulled sample: the pulse carries the bucket's bit
 // (its first bucket cold), and the AtomicAccessor carries the pulse's.
-TEST(WarmColdFlag, BucketTimeWithAPulledSampleFillsExactly) {
+TEST_F(WarmColdFlag, BucketTimeWithAPulledSampleFillsExactly) {
   const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"latenessMs":0,
               "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}})";
@@ -381,4 +439,53 @@ TEST(WarmColdFlag, BucketTimeWithAPulledSampleFillsExactly) {
   expectExact(v, x0);
   ASSERT_FALSE(v.first.outs.empty());
   EXPECT_FALSE(v.first.outs.front().warm);
+}
+
+// An event computer's partial-history values (a mean of fewer than its
+// declared kAvgN ticks) are cold, so a Worker fed by them is not filled from
+// them: live and the widened fill agree, and the unwidened fill is cold.
+TEST_F(WarmColdFlag, AComputersWarmUpValuesAreColdDownstream) {
+  registerAvg();
+  const std::string tree =
+      R"({"key":1,"streamKey":"BTC","field":"avgN","pipeline":[{"type":"Worker","fn":"mean"}]})";
+  const auto ts = every(1'000, 2'500);
+  const std::int64_t x0 = 1'500 * 1'000;
+  const auto v = fillAndLive(tree, ts, x0, 200'000);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// The same for a pulled read of a computer's key under a clock.
+TEST_F(WarmColdFlag, APulledComputerKeyIsColdUntilTheComputerIsWarm) {
+  registerAvg();
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"latenessMs":0,
+              "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"avgN"}}})";
+  const auto ts = every(20'000, 600);   // three a minute: kAvgN ticks is ~17 min
+  const std::int64_t x0 = 10 * kMinMs;  // the fill starts one minute before
+  const auto v = fillAndLive(tree, ts, x0, 30 * kMinMs);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// A node that drops by value, in a tree that holds history, is refused: a
+// cold value it drops leaves no mark (the review's counterexample: a Filter
+// between a warming Worker and a window). Over raw values alone it is exact.
+TEST_F(WarmColdFlag, WalkRefusesAValueDropperInATreeWithHistory) {
+  const std::string filter = R"({"type":"Filter","expr":{"gt":[{"ref":"value"},0]}})";
+  {
+    rapidjson::Document d;
+    d.Parse(req("[" + kWorker + "," + filter + "," + kWin + "," + kLast + "]").c_str());
+    const auto fa = engine::analyzeFill(d, util::Config{});
+    ASSERT_FALSE(fa.fillable());
+    bool named = false;
+    for (const auto& r : fa.refusals)
+      if (r.culprit == "node type 'Filter'") named = true;
+    EXPECT_TRUE(named);
+  }
+  {
+    rapidjson::Document d;
+    d.Parse(req("[" + filter + "]").c_str());
+    EXPECT_TRUE(engine::analyzeFill(d, util::Config{}).fillable());
+  }
 }
