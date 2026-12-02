@@ -219,6 +219,17 @@ std::vector<Case> census() {
   };
 }
 
+void PrintTo(const Case& c, std::ostream* os) { *os << c.name; }
+
+// The key-flow walk (phase A) names the JSON path of what it refuses, and
+// inside the split that path is one `child` deeper. Nothing else may differ.
+std::string withoutSplitPath(std::string s) {
+  const std::string from = "node.child";
+  for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at))
+    s.replace(at, from.size(), "node");
+  return s;
+}
+
 class GroupSplitChildRefusal : public ::testing::TestWithParam<Case> {};
 
 TEST_P(GroupSplitChildRefusal, RefusedAtBuildWithTheSameMessageAsOutside) {
