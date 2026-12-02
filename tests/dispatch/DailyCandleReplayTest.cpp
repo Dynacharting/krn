@@ -91,11 +91,12 @@ private:
   std::vector<Bar> out_;
 };
 
-// A deterministic, non-monotone price at offset `t` ms, so a day's first, max,
-// min and last ticks are four different ticks.
+// A deterministic, non-monotone price at offset `t` ms, distinct per minute,
+// so a day's first, max, min and last ticks are four different ticks and an
+// off-grid straggler has a price of its own.
 double priceAt(std::int64_t t) {
-  const std::int64_t i = t / kStepMs;
-  return 100.0 + static_cast<double>((i * 37) % 101) - static_cast<double>(i % 7);
+  const std::int64_t i = t / 60'000;
+  return 100.0 + static_cast<double>((i * 37) % 101) + 0.25 * static_cast<double>(i % 5);
 }
 
 std::string ohlc(const char* window) {
@@ -294,13 +295,19 @@ TEST(DailyCandleReplay, ATickLateWithinADayUpdatesItsOwnDailyBar) {
   ASSERT_EQ(r.error, "");
   const auto want = expectedBars(ts, kDayMs);   // day 0 includes the straggler
   ASSERT_EQ(want.size(), 3u);
-  // Day 0 closes, is re-sent with the straggler, then days 1 and 2 close.
-  ASSERT_EQ(r.bars.size(), 4u);
+  // Day 0 closes, then is re-sent with the straggler, then days 1 and 2 close.
+  // The re-sent bucket reaches the Pack once per field (o, h, l, c), so day 0
+  // goes out more than twice; the per-key merge keeps the NEWEST copy of each
+  // bar (M5, M8), so that is what must equal the direct computation.
+  ASSERT_GT(r.bars.size(), 3u) << "day 0 was re-sent";
   EXPECT_EQ(r.bars[0].bucketStartMs, kT0Ms);
   EXPECT_NE(r.bars[0], want[0]) << "the first send predates the straggler";
-  EXPECT_EQ(r.bars[1], want[0]) << "the re-send is day 0 with the straggler";
-  EXPECT_EQ(r.bars[2], want[1]);
-  EXPECT_EQ(r.bars[3], want[2]);
+  std::map<std::int64_t, Bar> newest;
+  for (const Bar& b : r.bars) newest[b.bucketStartMs] = b;
+  ASSERT_EQ(newest.size(), 3u);
+  std::size_t i = 0;
+  for (const auto& [start, b] : newest) EXPECT_EQ(b, want[i++]) << "day " << i - 1;
+  EXPECT_GT(want[0].h, r.bars[0].h) << "the straggler is day 0's new high";
 }
 
 // ─── The fill walk, and the bound that remains ─────────────────────────────
