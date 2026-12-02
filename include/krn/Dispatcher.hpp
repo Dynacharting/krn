@@ -300,13 +300,21 @@ public:
                        double value,
                        std::int64_t eventTimeNs);
 
-  // ENC-1839 (chart-fill D-p, M4): true when a value DERIVED by the event
-  // computers for `symbol` at `eventTimeNs` is warm — the stream had by then
-  // ingested every computer's declared warm-up (their summed count of records
-  // before it, and span of event time). Raw values are always warm; this is
-  // for what computers write (notifyListeners, the store keys an
-  // AtomicAccessor reads). False for a stream not yet seen.
-  bool derivedWarmAt(const std::string& symbol, std::int64_t eventTimeNs) const;
+  // ENC-1839 (chart-fill D-p, M4): whether the store value of
+  // (symbol, field) as of eventTimeNs is warm, for a pulled read. A key no
+  // event computer has written is a raw field: warm. A key a computer wrote is
+  // warm from the first write that computer made with its own declared
+  // warm-up met (its count of records of its event type for this stream
+  // before the write, and its span of event time), and cold again from any
+  // later write by a computer that was not. A stream or key past the tracking
+  // bounds (maxSymbols, maxFieldsPerSymbol) answers cold.
+  bool derivedWarmAt(const std::string& symbol, const std::string& field,
+                     std::int64_t eventTimeNs) const;
+
+  // ENC-1839: told by ComputeContext of each store write a computer makes
+  // during this Dispatcher's ingest, with the writing computer's warmth.
+  void noteComputerWrite(const std::string& symbol, const std::string& field,
+                         std::int64_t eventTimeNs);
 
 private:
   // ENC-1486. THE ingress body — the whole of what used to be the tail of
@@ -527,20 +535,26 @@ private:
   std::vector<std::string> _directNotAsOf;
   mutable std::shared_mutex _computersMutex;
 
-  // ENC-1839: per stream, how many records were ingested, the first one's
-  // event time, and the event time from which computer-derived values are
-  // warm. `_warmNeed` is the computers' summed declared warm-up, read once.
-  struct WarmState {
-    std::uint64_t               records{0};
-    std::int64_t                firstNs{0};
+  // ENC-1839: per (stream, event type) that has registry computers, the
+  // records ingested before now and the first one's event time — what each
+  // computer's declared warm-up is counted in. And per (stream, field) a
+  // computer wrote, from when its value is warm. Bounded like the raw ledger:
+  // past the bound nothing is tracked and the answer is cold.
+  struct TypeCount {
+    std::uint64_t records{0};
+    std::int64_t  firstNs{0};
+  };
+  struct KeyWarm {
     std::optional<std::int64_t> warmSinceNs;
   };
-  mutable std::mutex                          _warmMx;
-  std::unordered_map<std::string, WarmState>  _warm;
-  std::optional<engine::HistoryDepth>         _warmNeed;
-  engine::HistoryDepth computerWarmup() const;
-  // Records one ingested record; returns whether values derived from it are warm.
-  bool noteIngested(const std::string& symbol, std::int64_t eventTimeNs);
+  mutable std::mutex _warmMx;
+  std::unordered_map<std::string, TypeCount> _typeCounts;   // symbol + '\x1f' + type
+  std::unordered_map<std::string, std::unordered_map<std::string, KeyWarm>> _keyWarm;
+  bool _keyWarmOverflow{false};
+  // Advances the (symbol, type) count; returns the counts BEFORE this record.
+  std::optional<TypeCount> noteIngested(const std::string& symbol,
+                                        const std::string& eventType,
+                                        std::int64_t eventTimeNs);
   // ENC-1843: the store's lookback gate holds this weakly, so a gate that
   // outlives this Dispatcher (the store usually does) does nothing, and the
   // destructor never has to touch a store that may already be gone. The gate
@@ -554,8 +568,12 @@ private:
   // type calls EventComputerRegistry::createAll(type) and caches the result
   // for the lifetime of this Dispatcher. Late-registered factories are
   // therefore picked up on the first event of their type.
-  std::unordered_map<std::string,
-                     std::vector<std::unique_ptr<engine::IEventComputer>>>
+  // ENC-1839: each with its declared warm-up depth.
+  struct TypedComputer {
+    std::unique_ptr<engine::IEventComputer> computer;
+    engine::HistoryDepth                    need;
+  };
+  std::unordered_map<std::string, std::vector<TypedComputer>>
                                           _computersByType;
   mutable std::mutex                      _computerCacheMx;
 

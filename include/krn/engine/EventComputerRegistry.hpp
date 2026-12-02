@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <limits>
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -127,9 +129,12 @@ public:
 
   // ENC-1843: `createAll`, with each instance's `FillDeclaration::asOfWrites`
   // (false when undeclared, or when the declaration throws for `cfg`).
+  // ENC-1839: and its declared warm-up depth; an undeclared or throwing
+  // declaration needs "all of it" (the maximum), so its values never warm.
   struct Created {
     std::unique_ptr<IEventComputer> computer;
     bool                            asOfWrites { false };
+    HistoryDepth                    depth {};
   };
   static std::vector<Created>
   createAllDeclared(std::string_view eventType, const util::Config& cfg) {
@@ -146,10 +151,18 @@ public:
       auto c = e.factory(cfg);
       if (!c) continue;
       bool asOf = false;
+      HistoryDepth depth{std::numeric_limits<std::int64_t>::max(),
+                         std::numeric_limits<std::uint64_t>::max()};
       if (e.fill) {
-        try { asOf = e.fill(cfg).asOfWrites; } catch (...) { asOf = false; }
+        try {
+          const FillDeclaration d = e.fill(cfg);
+          asOf  = d.asOfWrites;
+          depth = d.depth;
+        } catch (...) {
+          asOf = false;
+        }
       }
-      out.push_back(Created{std::move(c), asOf});
+      out.push_back(Created{std::move(c), asOf, depth});
     }
     return out;
   }
