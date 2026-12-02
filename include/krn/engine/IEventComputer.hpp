@@ -100,14 +100,27 @@ struct ComputeContext {
   // `readInterestGeneration()` differs from the value you derived it at. That
   // moves on every register / unregister of a Listener, every NEW pull read,
   // and every lookback declaration and withdrawal, and never on a tick; it is
-  // one or two atomic loads. LOAD THE GENERATION FIRST, then call `isRead`:
-  // each source bumps its counter after its change is visible, so a change
-  // racing the re-derive either shows in it or moves the generation again.
+  // three acquire loads and no lock. LOAD THE GENERATION FIRST, then
+  // call `isRead`: each source bumps its counter after its change is visible,
+  // so a change racing the re-derive either shows in it or moves the
+  // generation again.
   //
   // A reader that appears mid-stream is seen at the next compute that checks
   // the generation. A computer that pushes (`Dispatcher::notifyListeners`)
   // can build readers by that push (a `GroupSplit` child on a pool-less
   // Dispatcher), so it re-checks the generation after each push.
+  //
+  // A reader built LATER IN THE SAME TICK is not seen by it: computers run
+  // before the Dispatcher delivers the tick's raw fields, so a `GroupSplit`
+  // child built by that delivery (a new key's first value) that pulls or
+  // clocks an output this compute skipped finds it missing or stale on that
+  // first tick, and gets it from the stream's next compute. Live only: the
+  // fill walk refuses a lazily built node over any history node.
+  //
+  // Another COMPUTER that reads this one's outputs through `ctx.store` is not
+  // one of the three ways unless it calls `declareRead` for them (before the
+  // first tick, as store-write elision already requires); undeclared, it is
+  // invisible here and the output may be skipped.
   //
   // Without a dispatcher the Listener half is absent (false, and a constant
   // generation); without a store the store half is.
