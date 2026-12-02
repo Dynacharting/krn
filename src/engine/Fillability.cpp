@@ -190,6 +190,7 @@ struct Walk {
           (d.reason.empty() ? std::string() : ": " + d.reason));
       return;
     }
+    if (!addL1Sources(d, culprit, path)) return;
     planned += d.depth;
   }
 
@@ -215,6 +216,7 @@ struct Walk {
              (d.reason.empty() ? std::string() : ": " + d.reason));
       return;
     }
+    if (!addL1Sources(d, culprit, path)) return;
     HistoryDepth span;
     span.spanNs = d.depth.spanNs;
     planned += span;
@@ -269,6 +271,7 @@ struct Walk {
                (d.reason.empty() ? std::string() : ": " + d.reason));
         continue;
       }
+      if (!addL1Sources(d, culprit, "")) continue;
       planned += d.depth;
     }
   }

@@ -27,7 +27,10 @@ namespace krn::engine {
 //      the tree, the head Listener, every registered event computer, and every
 //      atomic provider a node reads. Undeclared means unfillable. A tree that
 //      reads more than one stream depends on multi-symbol interleaving and is
-//      refused (D-o). Each refusal names its culprit.
+//      refused (D-o). A tree that reads any key under a namespace a plugin
+//      marked not replayable (`AtomicProviderRegistry::markNotReplayable`,
+//      ENC-1865) is refused, naming that key prefix. Each refusal names its
+//      culprit.
 //   2. How much warm-up does it need? The declared depths, summed (D-p).
 //
 // It walks the request's JSON generically: every object with a string `type`
