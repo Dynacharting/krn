@@ -1237,7 +1237,16 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
       "specs/2026-09-20-krn-join-correctness section 5 Q3).");
 
   if (const auto* builder = krn::engine::NodeTypeRegistry::find(type)) {
-    return (*builder)(v, defaultStreamKey, deps, downstream);
+    auto built = (*builder)(v, defaultStreamKey, deps, downstream);
+    // ENC-1850 (chart-fill D-f): inside a timer's child, a node that hands
+    // values to a pull downstream without binding it (`Expr` before an
+    // `AtomicAccessor`) makes that downstream read at the bucket's hand-out —
+    // look-ahead. Record it; the timer refuses. See `Deps::offClockFeeder`.
+    if (deps.offClockFeeder && deps.offClockFeeder->empty() && built &&
+        downstream && built != downstream && downstream->samplesAtClock() &&
+        !built->samplesAtClock())
+      *deps.offClockFeeder = type;
+    return built;
   }
   throw std::runtime_error("TreeBuilder: unknown node type '" + type + "'");
 }
@@ -1637,9 +1646,9 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_INTERVAL_MS)
         throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
 
-      auto child = downstream;
-      if (v.HasMember("child"))
-        child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
+      std::string offClockFeeder;
+      auto child = buildTimerChild(v, defaultStreamKey, deps, downstream,
+                                   offClockFeeder);
 
       // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
       // values carry the event time that moves this Interval's clock.
@@ -1647,6 +1656,7 @@ void registerBuiltinNodeTypes() {
       // is already built — and may hold Listeners subscribed to the
       // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
       try {
+        refuseOffClockFeeder("Interval", offClockFeeder);
         return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
       } catch (...) {
@@ -1672,14 +1682,15 @@ void registerBuiltinNodeTypes() {
       // Read before the child is built, so a bad bound leaks no Listener.
       const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
 
-      auto child = downstream;
-      if (v.HasMember("child"))
-        child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
+      std::string offClockFeeder;
+      auto child = buildTimerChild(v, defaultStreamKey, deps, downstream,
+                                   offClockFeeder);
 
       // The constructor refuses a timer on its bind path (ENC-1761). The child
       // is already built — and may hold Listeners subscribed to the
       // Dispatcher — so tear it down before the refusal unwinds (ENC-1291).
       try {
+        refuseOffClockFeeder("BucketTime", offClockFeeder);
         return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));

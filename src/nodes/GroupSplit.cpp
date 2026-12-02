@@ -1,6 +1,9 @@
 #include "krn/nodes/GroupSplit.hpp"
 #include "krn/util/Logger.hpp"
 
+#include <exception>
+#include <functional>
+
 namespace krn {
 
 GroupSplit::GroupSplit(Factory makeChild, bool deliverToChild, ChildClock childClock)
@@ -55,19 +58,19 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
     // lock that builds children and that shutdown() sets it under, so no child
     // is built once shutdown() holds mx_. A child built just before that is in
     // children_ and is shut down by that same shutdown().
-    if (stopping_) return;
+    if (stopping_) return {};
     // Double-check under exclusive lock
-    auto [it, inserted] = children_.emplace(sv.symbol, nullptr);
+    auto [it, inserted] = children_.emplace(symbol, nullptr);
     if (inserted) {
       if (children_.size() > MAX_CHILDREN) {
         children_.erase(it);
         krn::util::logger().log(krn::util::LogLevel::Warn,
           "GroupSplit: max children reached",
-          {{"symbol", sv.symbol}});
-        return;
+          {{"symbol", symbol}});
+        return {};
       }
       try {
-        it->second = makeChild_(sv.symbol);
+        it->second = makeChild_(symbol);
       } catch (...) {
         // If makeChild_ throws, remove the nullptr entry so the symbol
         // can be retried on the next call rather than being permanently null.
@@ -76,14 +79,12 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
       }
       if (!it->second) {
         children_.erase(it);
-        return;
+        return {};
       }
     }
     child = it->second;
   }
-
-  // ENC-1822: a self-clocked child was only to be materialized for this key.
-  if (child && deliverToChild_) child->onValue(sv);
+  return child;
 }
 
 void GroupSplit::shutdown() noexcept {
