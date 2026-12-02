@@ -224,8 +224,10 @@ void AtomicStore::setBatch(const std::string& streamKey,
 
 void AtomicStore::setBatchAt(const std::string& streamKey,
                              const std::vector<std::pair<std::string, ArgType>>& fields,
-                             std::int64_t eventTimeNs) {
-  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+                             std::int64_t eventTimeNs,
+                             std::vector<std::shared_ptr<AsOfWatcher>>* deferred) {
+  std::vector<std::shared_ptr<AsOfWatcher>> own;
+  std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
@@ -250,7 +252,12 @@ void AtomicStore::setBatchAt(const std::string& streamKey,
   }
   // ENC-1869: one call per distinct watcher for the whole batch, outside the
   // lock, so a watcher may read the store.
-  notify(watchers, eventTimeNs);
+  if (!deferred) notify(watchers, eventTimeNs);
+}
+
+void AtomicStore::notifyWatchers(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
+                                 std::int64_t eventTimeNs) {
+  notify(ws, eventTimeNs);
 }
 
 // ENC-1869. Under `_mutex` (unique: dead entries are pruned in place).
@@ -289,11 +296,14 @@ void AtomicStore::watchVersions(const std::string& streamKey, const std::string&
 }
 
 // ENC-1842. See the header.
-void AtomicStore::setDerivedAt(const std::string& streamKey, const std::string& field,
-                               const std::vector<std::pair<std::int64_t, ArgType>>& versions,
-                               std::int64_t changedAtNs) {
+void AtomicStore::setDerivedAt(
+    const std::string& streamKey, const std::string& field,
+    const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions,
+    std::int64_t changedAtNs,
+    std::vector<std::shared_ptr<AsOfWatcher>>* deferred) {
   if (versions.empty()) return;
-  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  std::vector<std::shared_ptr<AsOfWatcher>> own;
+  std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
@@ -301,8 +311,13 @@ void AtomicStore::setDerivedAt(const std::string& streamKey, const std::string& 
     Slot* s = slotForWrite(streamKey, field);
     if (!s) return;
     s->derived = true;
-    s->value = versions.back().second;
-    s->valueEventNs = versions.back().first;
+    for (auto it = versions.rbegin(); it != versions.rend(); ++it) {
+      if (it->second) {   // the newest time that has a value
+        s->value = *it->second;
+        s->valueEventNs = it->first;
+        break;
+      }
+    }
     if (s->lookbackNs >= 0) {   // undeclared: the one latest slot
       for (const auto& [t, v] : versions) {
         // Replace every version at exactly `t`: a recompute's value at `t` is
@@ -311,11 +326,13 @@ void AtomicStore::setDerivedAt(const std::string& streamKey, const std::string& 
                                    [](const auto& x, std::int64_t tt) { return x.first < tt; });
         auto hi = std::upper_bound(lo, s->versions.end(), t,
                                    [](std::int64_t tt, const auto& x) { return tt < x.first; });
-        if (lo != hi) {
-          lo->second = v;
+        if (!v) {
+          s->versions.erase(lo, hi);
+        } else if (lo != hi) {
+          lo->second = *v;
           s->versions.erase(std::next(lo), hi);
         } else {
-          s->versions.emplace(lo, t, v);
+          s->versions.emplace(lo, t, *v);
         }
       }
       prune(*s);
@@ -324,7 +341,7 @@ void AtomicStore::setDerivedAt(const std::string& streamKey, const std::string& 
   }
   // ENC-1869's watchers, as for a timed write, at the time the change was
   // made (`asOfChangedUntil` answers "forever" from it for a derived key).
-  notify(watchers, changedAtNs != 0 ? changedAtNs : versions.front().first);
+  if (!deferred) notify(watchers, changedAtNs != 0 ? changedAtNs : versions.front().first);
 }
 
 std::vector<std::pair<std::string, std::int64_t>>

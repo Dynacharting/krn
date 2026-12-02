@@ -95,7 +95,16 @@ public:
   /// `setBatch` with every field timed at `eventTimeNs` (0 = untimed).
   void setBatchAt(const std::string& streamKey,
                   const std::vector<std::pair<std::string, ArgType>>& fields,
-                  std::int64_t eventTimeNs);
+                  std::int64_t eventTimeNs,
+                  std::vector<std::shared_ptr<AsOfWatcher>>* deferred = nullptr);
+
+  /// ENC-1842: with `deferred`, `setBatchAt` / `setDerivedAt` add the
+  /// watchers they would tell (ENC-1869) to it, once each, instead of telling
+  /// them; the caller tells them all once with `notifyWatchers`. The
+  /// Dispatcher does that per tick, so one value is one notification however
+  /// many keys it changed (raw and builtin alike), after all of them changed.
+  static void notifyWatchers(const std::vector<std::shared_ptr<AsOfWatcher>>& ws,
+                             std::int64_t eventTimeNs);
 
   /// The value in force at `eventTimeNs`: for a declared key, the newest
   /// version at or before it; for an undeclared key, or event time 0, `get`.
@@ -141,14 +150,17 @@ public:
 
   /// Write a derived key's versions: `versions` (ascending, non-empty, every
   /// time non-zero) each REPLACE whatever version the key held at exactly that
-  /// time; the last is the value `get` returns. An undeclared key keeps one
-  /// slot (the last). Marks the key derived for `asOfChangedUntil`. Same cap
-  /// semantics as `set`. Watchers (ENC-1869) are told `changedAtNs`, the
-  /// time of the change (0: the first version's time), which may be older
-  /// than the first version when the change lies below the lookback.
+  /// time; an empty value removes it (the builtin had no answer then, so the
+  /// one before it is in force, as in the fill). The last value is what `get`
+  /// returns. An undeclared key keeps one slot (the last value). Marks the
+  /// key derived for `asOfChangedUntil`. Same cap semantics as `set`.
+  /// Watchers (ENC-1869) are told `changedAtNs`, the time of the change (0:
+  /// the first version's time), which may be older than the first version
+  /// when the change lies below the lookback; see `deferred` above.
   void setDerivedAt(const std::string& streamKey, const std::string& field,
-                    const std::vector<std::pair<std::int64_t, ArgType>>& versions,
-                    std::int64_t changedAtNs = 0);
+                    const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions,
+                    std::int64_t changedAtNs = 0,
+                    std::vector<std::shared_ptr<AsOfWatcher>>* deferred = nullptr);
 
   /// Every key of `streamKey` that holds a declared lookback, with it. Small;
   /// the Dispatcher reads it only when `lookbackGeneration` moved.
