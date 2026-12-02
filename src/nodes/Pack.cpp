@@ -260,4 +260,13 @@ void Pack::shutdown() noexcept {
     if (p) p->shutdown();
 }
 
+// ENC-1764: see Pack.hpp.
+std::optional<bool> Pack::warmupSatisfied() const noexcept {
+  std::lock_guard<std::mutex> lk(mx_);
+  if (state_.empty()) return false;
+  for (const auto& [key, st] : state_)
+    if (st.filled < names_.size()) return false;
+  return true;
+}
+
 } // namespace krn
