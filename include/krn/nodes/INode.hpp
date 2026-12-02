@@ -3,12 +3,23 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 
 #include "krn/StreamValue.hpp"
 #include "krn/AtomicStore.hpp"
 
 namespace krn {
+
+// ENC-1841 / ENC-1869: what a bucketing clock asks of the store readers it
+// samples (`INode::declareAsOfLookback`).
+struct AsOfDemand {
+  // Keep each read key's versions this far behind its newest (>= 0).
+  std::int64_t lookbackNs{0};
+  // Told of every timed write to a read key (`AtomicStore::watchVersions`).
+  // May be null: then only the lookback is declared.
+  std::shared_ptr<AsOfWatcher> watcher;
+};
 
 class INode {
 public:

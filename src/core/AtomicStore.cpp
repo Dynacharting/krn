@@ -200,10 +200,17 @@ void AtomicStore::set(const std::string& streamKey, const std::string& field, Ar
 
 void AtomicStore::setAt(const std::string& streamKey, const std::string& field,
                         ArgType value, std::int64_t eventTimeNs) {
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
-  if (Slot* s = slotForWrite(streamKey, field)) write(*s, std::move(value), eventTimeNs);
+  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    Slot* s = slotForWrite(streamKey, field);
+    if (!s) return;
+    write(*s, std::move(value), eventTimeNs);
+    if (eventTimeNs != 0 && !_watchers.empty()) collectWatchers(streamKey, field, watchers);
+  }
+  notify(watchers, eventTimeNs);   // ENC-1869: outside the lock
 }
 
 void AtomicStore::setBatch(const std::string& streamKey,
