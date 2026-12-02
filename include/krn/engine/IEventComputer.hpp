@@ -1,13 +1,18 @@
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
+#include "krn/AtomicStore.hpp"
+#include "krn/StreamValue.hpp"
 #include "krn/engine/FieldSource.hpp"
 
 namespace krn {
 struct Event;         // krn/Event.hpp
-class AtomicStore;    // krn/AtomicStore.hpp
 class Dispatcher;     // krn/Dispatcher.hpp
 namespace rt { class ThreadPool; }
 }
@@ -23,11 +28,62 @@ namespace krn::engine {
 // `Dispatcher::notifyListeners` synchronously from `compute()` gets it stamped
 // on its value automatically; one that delivers later, off the ingress call,
 // passes it to the four-argument overload.
+//
+// WRITING THE STORE (ENC-1843, chart-fill SPEC M6: a bar reads each field as
+// of its own last event time, so live equals the fill). Write through `setAt`
+// and `setVersions` below, never through `store->set`. They time each write
+// at this tick's event time, so a key a bucketing clock declared a lookback on
+// keeps the value in force at every kept time, and a late tick's value lands
+// at its own time instead of becoming what the open bar reads. A plain
+// `store->set` is UNTIMED: it collapses such a key to one value in force at
+// every time, which is exactly the leak this contract closes. A computer
+// declares that it keeps the contract with `FillDeclaration::asOfWrites`;
+// one that does not is refused for fill and for a live tree whose clock
+// re-reads bars, never approximated.
+//
+//   * Value from this tick alone (sin of a counter, a field renamed): `setAt`.
+//   * Value from earlier ticks too (a running sum, a moving average): a late
+//     tick changes the value as of its own time AND every later one. Keep the
+//     inputs in event-time order (a late tick is inserted at its own time,
+//     after equal times), recompute, and write every changed later version
+//     with `setVersions`, back as far as `retention` says a reader keeps
+//     (see `krn::synthetic::ReferenceComputer`).
+//
+// Event time 0 (the ingress supplied none) makes both untimed, as for raw
+// fields. Watchers (bucketing clocks) are told once per tick, after every
+// computer and builtin of that tick is written (`deferredWatchers`, set by
+// the Dispatcher); with it null, as in a unit test's context, each write
+// tells them itself. `deferredWatchers` points into the Dispatcher's ingest
+// frame, so a context is valid only during `compute()`: a computer that
+// writes later (from a pool task) copies the context with that pointer set
+// to null, and its writes then tell the watchers themselves.
 struct ComputeContext {
   AtomicStore*    store       { nullptr };
   Dispatcher*     dispatcher  { nullptr };
   rt::ThreadPool* pool        { nullptr };
   std::int64_t    eventTimeNs { 0 };
+  std::vector<std::shared_ptr<AsOfWatcher>>* deferredWatchers { nullptr };
+
+  // `value` in force from this tick's event time. No-op without a store.
+  void setAt(const std::string& streamKey, const std::string& field,
+             ArgType value) const;
+
+  // Replace the versions of `(streamKey, field)` at each given event time
+  // (ascending, every time non-zero); an empty value removes the version at
+  // that time (no value then, so the one before it is in force). The last
+  // value is what a latest read returns. Marks the key as one whose change at
+  // a time changes every later time too, so a bucketing clock re-reads every
+  // later kept bar. With event time 0 (untimed) only the last value is
+  // written, untimed. No-op without a store or with no versions.
+  void setVersions(const std::string& streamKey, const std::string& field,
+                   const std::vector<std::pair<std::int64_t, std::optional<ArgType>>>& versions) const;
+
+  // How far back the store keeps `(streamKey, field)`'s versions (ENC-1871:
+  // back to the reading clock's floor). Not `declared()` when no reader
+  // declared one: then only the latest value is read, and a computer need
+  // keep no versions for it. `cutoffNs(newest)` is the oldest time a reader
+  // may still ask about (INT64_MIN: keep everything).
+  AsOfRetention retention(const std::string& streamKey, const std::string& field) const;
 };
 
 // Computers materialize derived values (TA, aggregates, etc.) from an inbound

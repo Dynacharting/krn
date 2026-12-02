@@ -114,6 +114,21 @@ struct FillDeclaration {
   // name its source; an empty name is refused by the walk.
   std::vector<std::string> l1Sources {};
 
+  // ENC-1843 — EVENT COMPUTERS ONLY (chart-fill SPEC M6, D-g history = live).
+  // True iff every store write the computer makes is timed through
+  // `ComputeContext` (`setAt`, `setVersions`), and a late tick rewrites every
+  // later version it changes, so a bar re-read as of its own event time reads
+  // what the event-time-ordered fill computes. A computer whose value depends
+  // on earlier ticks (a running sum, a moving average) needs `setVersions` for
+  // that; one whose value depends on its own tick alone needs only `setAt`.
+  //
+  // DEFAULT FALSE, and false is REFUSED, never approximated: the fill walk
+  // refuses every tree while such a computer is registered (a live bar that
+  // took a late tick would differ from the fill), and a live tree whose clock
+  // re-reads bars by event time (a `BucketTime` with a pull child) is refused
+  // at build (`Dispatcher`'s as-of gate). Undeclared counts as false.
+  bool asOfWrites { false };
+
   static FillDeclaration replayableWith(HistoryDepth d = {}) {
     FillDeclaration f;
     f.replayable = true;
@@ -136,6 +151,13 @@ struct FillDeclaration {
   FillDeclaration readingL1(std::string source) const {
     FillDeclaration f = *this;
     f.l1Sources.push_back(std::move(source));
+    return f;
+  }
+
+  // A copy that declares `asOfWrites` (ENC-1843).
+  FillDeclaration writingAsOf() const {
+    FillDeclaration f = *this;
+    f.asOfWrites = true;
     return f;
   }
 };
