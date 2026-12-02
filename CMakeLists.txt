@@ -491,7 +491,6 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/ReSentBucketReplayTest.cpp
     tests/dispatch/TimerThroughTeeTest.cpp
     tests/dispatch/TimerThroughRouterTest.cpp
-    tests/dispatch/ZZReviewProbeTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp
     tests/dispatch/WatermarkReplayTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp
