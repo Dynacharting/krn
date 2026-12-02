@@ -11,7 +11,8 @@ closed form of ReferenceConnector's inputs (sample_n = 100 + n):
     reference.sumsq Q_n = sum_{i<=n} (100 + i)^2
 
 Warm-up values (n in 1..3) are NaN, which the wire encodes as JSON null
-(ENC-1584): each warm-up frame must be byte-exactly NULL_FRAME, at least one
+(ENC-1584): each warm-up frame must be byte-exactly NULL_FRAME followed by its
+watermark (ENC-1762; every frame's watermark must rise per key), at least one
 and at most 3 per key, all before the first finite value, which must be tick
 4. Every frame is parsed strictly (no NaN/Infinity literals, no duplicate
 keys). Then it sends SIGTERM and requires exit 0 with the "stopped" log line.
@@ -22,6 +23,7 @@ Usage: engine_server_reference_test.py <path-to-krn_engine_server>
 import base64
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -35,7 +37,12 @@ READ_TIMEOUT_S = 20
 WANT_PER_KEY = 5
 BASE = 100.0
 WARMUP = 3
-NULL_FRAME = '{"type":"update","key":%d,"streamKey":"REF","value":null}'
+# ENC-1762: the frame ends with the stream's watermark (ENC-1803 stamps event
+# time on REF), so the byte-exact prefix is checked and the trailing
+# `,"watermarkNs":<int>}` is checked separately: an exact integer that rises
+# strictly per key, on every frame.
+NULL_FRAME = '{"type":"update","key":%d,"streamKey":"REF","value":null'
+WATERMARK_SUFFIX = re.compile(r',"watermarkNs":(\d+)\}$')
 
 
 def _reject_constant(name):
@@ -184,6 +191,7 @@ def main():
                 ws.send_text(sub)
                 got = {1: [], 2: []}
                 nulls = {1: 0, 2: 0}
+                last_wm = {1: 0, 2: 0}
                 deadline = time.time() + READ_TIMEOUT_S
                 while time.time() < deadline and min(len(v) for v in got.values()) < WANT_PER_KEY:
                     try:
@@ -211,10 +219,18 @@ def main():
                     if "value" not in frame:
                         problems.append("update without a value: %s" % msg)
                         continue
+                    wm = WATERMARK_SUFFIX.search(msg)
+                    if not wm or not isinstance(frame.get("watermarkNs"), int):
+                        problems.append("update without an integer watermarkNs last: %s" % msg)
+                    else:
+                        w = int(wm.group(1))
+                        if w <= last_wm[k]:
+                            problems.append("watermark did not rise for key %d: %s" % (k, msg))
+                        last_wm[k] = w
                     v = frame["value"]
                     if v is None:
-                        if msg != NULL_FRAME % k:
-                            problems.append("warm-up frame is not %s: %s" % (NULL_FRAME % k, msg))
+                        if not wm or msg[:wm.start()] != NULL_FRAME % k:
+                            problems.append("warm-up frame is not %s...: %s" % (NULL_FRAME % k, msg))
                         if got[k]:
                             problems.append("null after a finite value for key %d" % k)
                         nulls[k] += 1

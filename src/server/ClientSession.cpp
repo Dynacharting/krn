@@ -691,6 +691,15 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         if (sv.bucketStartMs != 0) {
           w.Key("bucketStartMs"); w.Int64(sv.bucketStartMs);
         }
+        // ENC-1762 / chart-fill SPEC D-h: how far into the data this stream
+        // has seen, epoch-ns of event time, strictly rising per stream (the
+        // Responder stamps it). The consumer keeps, per bucket key, the value
+        // with the higher watermark. Int64 for the same reason as above, and
+        // omitted when 0: a stream that has seen no event time has no
+        // position to report.
+        if (sv.watermarkNs != 0) {
+          w.Key("watermarkNs"); w.Int64(sv.watermarkNs);
+        }
         w.EndObject();
 
         KRN_METRIC_HIT("ws.msg_out");
@@ -874,6 +883,14 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         w.Key("kind");
         w.String(labels.kind->data(),
                  static_cast<::rapidjson::SizeType>(labels.kind->size()));
+      }
+      // ENC-1763 / chart-fill SPEC D-k: the tree's resolved output keys, in
+      // the JSON shape of treaty `[]dataplane.v1.StreamKey`, for the agent to
+      // copy into StreamSchema.keys. Only when the tree buckets, so an
+      // unbucketed request's ack keeps its exact shape.
+      if (!built.keys.empty()) {
+        w.Key("keys");
+        krn::writeOutputKeysJson(w, built.keys);
       }
       w.EndObject();
 

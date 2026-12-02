@@ -132,25 +132,60 @@ TEST(BucketTimeTest, SamplesAPullChildAtTheClock) {
   EXPECT_EQ(rec->got[0].eventTimeNs, ns(kT0Ms + 700));
 }
 
-// A value older than the clock is still a tick of the open bucket: it is the
-// latest arrival, so it is what the bucket samples, but its older time does
-// not date the pulse backwards.
-TEST(BucketTimeTest, ALateArrivalJoinsTheOpenBucketWithoutMovingItsTime) {
+// ENC-1823 (chart-fill D-g): a value older than the clock updates ITS OWN
+// bucket. If it is that bucket's latest event the bucket fires again at once,
+// under its own key, sampled now; the open bucket's sample is untouched.
+TEST(BucketTimeTest, ALateArrivalReFiresItsOwnBucketNotTheOpenOne) {
   AtomicStore store;
   auto rec = std::make_shared<Recorder>();
   auto acc = std::make_shared<AtomicAccessor>("AAPL", "close", &store, rec);
-  BucketTime bt(1000ms, acc);
+  BucketTime bt(1000ms, acc);                      // default lateness: 1s
   store.set("AAPL", "close", 1.0);
-  ASSERT_FALSE(bt.bindAtClock(at(kT0Ms + 1500)));
-  store.set("AAPL", "close", 2.0);
-  ASSERT_FALSE(bt.bindAtClock(at(kT0Ms + 900)));   // late: joins bucket T0+1s
-  auto deliver = bt.bindAtClock(at(kT0Ms + 2100));
-  ASSERT_TRUE(deliver);
-  deliver();
+  ASSERT_FALSE(bt.bindAtClock(at(kT0Ms + 500)));
+  store.set("AAPL", "close", 3.0);
+  auto d0 = bt.bindAtClock(at(kT0Ms + 1500));      // closes bucket T0
+  ASSERT_TRUE(d0);
+  d0();
   ASSERT_EQ(rec->got.size(), 1u);
-  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[0].value), 2.0);
-  EXPECT_EQ(rec->got[0].bucketStartMs, kT0Ms + 1000);
-  EXPECT_EQ(rec->got[0].eventTimeNs, ns(kT0Ms + 1500)) << "time never runs backwards";
+  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[0].value), 1.0);
+
+  store.set("AAPL", "close", 2.0);
+  auto late = bt.bindAtClock(at(kT0Ms + 900));     // late: bucket T0's last tick
+  ASSERT_TRUE(late) << "its own bucket fires again";
+  late();
+  ASSERT_EQ(rec->got.size(), 2u);
+  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[1].value), 2.0);
+  EXPECT_EQ(rec->got[1].bucketStartMs, kT0Ms);
+  EXPECT_EQ(rec->got[1].eventTimeNs, ns(kT0Ms + 900));
+
+  store.set("AAPL", "close", 0.5);
+  EXPECT_FALSE(bt.bindAtClock(at(kT0Ms + 600)))
+      << "older than the bucket's sampled tick: the bucket's output is unchanged";
+
+  auto d1 = bt.bindAtClock(at(kT0Ms + 2100));      // closes bucket T0+1s
+  ASSERT_TRUE(d1);
+  d1();
+  ASSERT_EQ(rec->got.size(), 3u);
+  EXPECT_DOUBLE_EQ(std::get<double>(rec->got[2].value), 3.0)
+      << "the open bucket kept its own sample; no straggler leaked into it";
+  EXPECT_EQ(rec->got[2].bucketStartMs, kT0Ms + 1000);
+  EXPECT_EQ(rec->got[2].eventTimeNs, ns(kT0Ms + 1500));
+  EXPECT_EQ(bt.lateDropped(), 0u);
+}
+
+TEST(BucketTimeTest, AValuePastTheLatenessIsDroppedAndRetentionIsBounded) {
+  auto rec = std::make_shared<Recorder>();
+  BucketTime bt(1000ms, rec, false, 2500ms);
+  for (std::int64_t t = 0; t <= 10000; t += 100) bt.onValue(at(kT0Ms + t));
+  // Latest T0+10s, cutoff T0+7.5s: buckets 7, 8, 9 closed and kept.
+  EXPECT_EQ(bt.keptClosedBuckets(), 3u);
+  const auto before = rec->got.size();
+  bt.onValue(at(kT0Ms + 7499));
+  EXPECT_EQ(bt.lateDropped(), 1u);
+  EXPECT_EQ(rec->got.size(), before);
+  bt.onValue(at(kT0Ms + 9950));                    // bucket 9's latest
+  ASSERT_EQ(rec->got.size(), before + 1);
+  EXPECT_EQ(rec->got.back().bucketStartMs, kT0Ms + 9000);
 }
 
 TEST(BucketTimeTest, APushChildIsNotSampledAtTheClock) {
