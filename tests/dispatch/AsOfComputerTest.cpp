@@ -145,7 +145,7 @@ Bars run(const char* eventType, const std::string& inputField,
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     payload->AddMember(rapidjson::Value(inputField.c_str(), payload->GetAllocator()),
-                       t.v, payload->GetAllocator());
+                       rapidjson::Value(t.v), payload->GetAllocator());
     Event ev;
     ev.type        = eventType;
     ev.symbol      = "REF";
