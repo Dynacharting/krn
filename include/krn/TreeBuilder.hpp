@@ -50,36 +50,44 @@ namespace tree {
     std::map<std::string, std::vector<std::shared_ptr<HandOut>>> consumerHandOut;
   };
 
-  // ENC-1854 / chart-fill SPEC D-f (no look-ahead) — WHEN a value reaches the
-  // downstream it was built into, relative to the clock that sampled it.
+  // ENC-1854 / chart-fill SPEC D-f (no look-ahead) — WHEN the values that
+  // reach a downstream belong, relative to the clock that delivers them.
   //
   // A window node (`BucketTime`, `Interval`, `TumblingWindow`) samples bucket
   // N as of N's last value and hands it on only when a LATER value — the next
-  // bucket's first — moves its clock. Everything else in the registry hands
-  // on at the clock that produced the value. So a value reaching a fan-in's
-  // input port is either LATE (a window is on its path: it belongs to an
-  // earlier time than the clock delivering it) or CURRENT (it belongs to the
-  // clock delivering it — a store read taken now, a Listener's value, the
-  // clock value itself).
+  // bucket's first — moves its clock: its output is LATE. A value that reaches
+  // a downstream without passing through a window is CURRENT: it belongs to
+  // the clock delivering it (a store read taken now, the clock value, a
+  // Listener's own value). One downstream can receive both (a `Switch` with a
+  // window in one branch, a `Listener` or a `Ref` inside a window's child).
   //
-  // A join that pairs the two pairs bucket N with a value from after N: the
-  // current input was read at, or after, the clock that closed N. That is
-  // look-ahead whatever the inputs' order, so `buildForRequest` refuses such
-  // a join. The census of every registered type is in TreeBuilder.cpp.
+  // A join that receives late and current values pairs bucket N with a value
+  // from after N, whatever its inputs' order, so `buildForRequest` refuses it.
+  // The census of every registered type is in TreeBuilder.cpp.
   //
-  // A window builder marks the `handOut` of the `Deps` it was built with; a
-  // fan-in gives each input a fresh one that feeds its own (a join over a
-  // late input hands on late); a `Let` gives each producer one that feeds its
-  // `Ref`s'. Every other builder copies `Deps`, so a new pass-through or push
-  // type needs no change. A new type that DELAYS its output past the clock
-  // that produced it must call `markLate` on `deps.handOut`.
+  // Who marks: a window marks its `Deps::handOut` late; a `Listener` marks
+  // its own current (its values are its own clock's); a fan-in (or `Let`)
+  // marks each input its clock drives current — late under a window's pulse
+  // (`Deps::underPulse`) — unless the input's head withholds the value
+  // (`INode::withholdsValue`). A fan-in gives each input a fresh mark feeding
+  // its own; a `Let` gives each producer one feeding its `Ref`s'; a stage
+  // feeding a node that withholds the value gets a mark that feeds nothing.
+  // Every other builder copies `Deps`, so a new pass-through or push type
+  // needs no change. A new type that DELAYS its output must mark late and
+  // answer `withholdsValue`.
   struct HandOut {
     bool late{false};
+    bool current{false};
     std::vector<std::shared_ptr<HandOut>> feeds;   // reached by this one's values
     void markLate() {
       if (late) return;
       late = true;
       for (auto& f : feeds) if (f) f->markLate();
+    }
+    void markCurrent() {
+      if (current) return;
+      current = true;
+      for (auto& f : feeds) if (f) f->markCurrent();
     }
   };
 
@@ -177,6 +185,9 @@ namespace tree {
     // outermost `Let` when a caller builds without one). Both may be null.
     std::shared_ptr<HandOut>    handOut;
     std::shared_ptr<JoinCensus> joins;
+    // ENC-1854: inside a window's child, the clock that drives a node is the
+    // window's pulse (bucket N's last value), so a value it makes is late.
+    bool underPulse { false };
   };
 
   // Result of buildForRequest – head plus the downstream chain.

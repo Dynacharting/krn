@@ -737,6 +737,9 @@ public:
   bool readsBehindClock() const noexcept override {
     return anyTargetReadsBehindClock_;
   }
+  // ENC-1854: the clock goes only to inputs whose builder already marked what
+  // it makes them hand on; nothing reaches the fan-in's downstream directly.
+  bool withholdsValue() const noexcept override { return true; }
 
   void onValue(const krn::StreamValue& sv) override {
     // The clock tick. Empty for every fan-in whose inputs are all Listeners
@@ -1116,6 +1119,8 @@ public:
   // the store reads when its predecessor delivers, not at the clock — and so
   // does anything a later stage hands it on to. Decided at construction.
   bool readsBehindClock() const noexcept override { return readsBehindClock_; }
+  // ENC-1854: a value handed to the Chain is handed to its head.
+  bool withholdsValue() const noexcept override { return head_->withholdsValue(); }
 
   void shutdown() noexcept override {
     std::vector<std::shared_ptr<krn::INode>> stages;
