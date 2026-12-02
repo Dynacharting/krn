@@ -171,10 +171,19 @@ struct Walk {
     const auto dot = key.find('.');
     if (dot == std::string::npos || dot == 0) return;
     const std::string ns = key.substr(0, dot);
-    if (!AtomicProviderRegistry::hasNamespace(ns)) return;
+
+    // ENC-1874: the provider's registration, not its presence right now,
+    // decides. A plugin's `stop()` withdraws its providers but not their
+    // declarations (`AtomicProviderRegistry::unregisterNamespace`), and a
+    // namespace that has ever had a provider is never again read as a raw
+    // field. Only a dotted key under a namespace that has had no provider and
+    // carries no declaration is raw data here.
+    auto view = AtomicProviderRegistry::fillView(ns);   // one locked read
+    auto& fn = view.fill;
+    const bool registered = view.registered;
+    if (!fn && !registered && !view.everRegistered) return;
 
     const std::string culprit = "atomic provider '" + ns + "'";
-    auto fn = AtomicProviderRegistry::fillDeclaration(ns);
     if (!fn) {
       refuseComponentOnce(culprit, path,
           "it is read as '" + key + "' and declares neither whether it is "
@@ -188,6 +197,16 @@ struct Walk {
       refuseComponentOnce(culprit, path,
           "it is read as '" + key + "' and declares itself not replayable" +
           (d.reason.empty() ? std::string() : ": " + d.reason));
+      return;
+    }
+    // Declared replayable, but no provider is registered now: its plugin has
+    // stopped (or withdrew it), so a read resolves nothing. Refused, never
+    // filled with whatever that read would yield.
+    if (!registered) {
+      refuseComponentOnce(culprit, path,
+          "it is read as '" + key + "' and its provider is not registered "
+          "(its plugin withdrew it, e.g. in stop()), so a replayed read "
+          "resolves nothing");
       return;
     }
     if (!addL1Sources(d, culprit, path)) return;

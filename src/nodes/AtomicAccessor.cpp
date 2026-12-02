@@ -91,8 +91,9 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   // has been shut down.
   return [ds = std::move(ds),
           // ENC-1760: sampled at the clock's event, so dated by it.
+          // ENC-1834: and for the clock's keys, as for its bucket.
           out = StreamValue{ symbol_, opt.value(), clock.bucketStartMs,
-                             clock.eventTimeNs }]() {
+                             clock.eventTimeNs, 0, clock.keys }]() {
     ds->onValue(out);
   };
 }
@@ -101,10 +102,39 @@ void AtomicAccessor::onValue(const StreamValue& sv) {
   if (auto deliver = bindAtClock(sv)) deliver();
 }
 
+void AtomicAccessor::declareAsOfLookback(const AsOfDemand& demand) {
+  if (!store_ || demand.lookbackNs < 0) return;
+  {
+    // ENC-1870: under mx_, so a declaration and `shutdown` never cross: one
+    // made after shutdown is not made at all (nothing would withdraw it).
+    std::lock_guard<std::mutex> lk(mx_);
+    if (stopping_.load(std::memory_order_acquire)) return;
+    lookbacks_.reserve(lookbacks_.size() + 1);   // a throw here leaves nothing declared
+    store_->declareLookback(symbol_, field_, demand.lookbackNs);
+    lookbacks_.push_back(demand.lookbackNs);
+  }
+  if (demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
+  asOf_.store(true, std::memory_order_release);
+}
+
 void AtomicAccessor::shutdown() noexcept {
   stopping_.store(true, std::memory_order_release);
-  std::lock_guard<std::mutex> lk(mx_);
-  downstream_.reset();
+  std::vector<std::int64_t> declared;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    downstream_.reset();
+    declared.swap(lookbacks_);
+  }
+  // ENC-1870: withdraw this node's as-of declarations, so the key collapses
+  // back to one latest-arrival slot once no live declarer remains.
+  for (std::int64_t ns : declared) {
+    try {
+      store_->withdrawLookback(symbol_, field_, ns);
+    } catch (...) {
+      // noexcept: an allocation failure here leaves the declaration in place
+      // (the ENC-1841 behaviour), never terminates.
+    }
+  }
 }
 
 // ENC-1764: see AtomicAccessor.hpp. Store first, then provider — the order

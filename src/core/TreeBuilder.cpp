@@ -32,6 +32,7 @@
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"
 #include "krn/nodes/Switch.hpp"
+#include "krn/nodes/Responder.hpp"
 #include "krn/engine/Fillability.hpp"
 
 // Runtime deps
@@ -1535,6 +1536,10 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   auto bounds = std::make_shared<HistoryBounds>();
   std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq, bounds.get());
   depsWithStrand.historyBounds = std::move(bounds);
+  // ENC-1834: the terminal puts each declared key's value on every output, in
+  // this order. Told now, before a node exists that could deliver to it.
+  if (auto responder = std::dynamic_pointer_cast<krn::nodes::Responder>(terminal))
+    responder->setOutputKeys(outputKeys);
 
   // ENC-1854: the request's own hand-out mark and its join census, checked
   // once the whole tree (every Let producer included) is built.
@@ -2519,7 +2524,13 @@ void registerBuiltinNodeTypes() {
     // ENC-1851: an Aggregate keeps one tuple per bucket key for re-sends,
     // bounded by the lateness its inputs reach it with.
     NodeTypeRegistry::declareKeyFlow("Aggregate",
-                                     arrayBranches("inputs", "Aggregate", "Aggregate"));
+      [agg = arrayBranches("inputs", "Aggregate", "Aggregate")](
+          const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
+          const std::string& path) {
+        KeyFlowState out = agg(v, in, ctx, path);
+        KeyFlowContext::refuseNonTimeKeys(out, "Aggregate", path);   // ENC-1834
+        return out;
+      });
 
     // ENC-1840 — the nodes that keep ONE contribution per bucket key (chart-
     // fill D-g: a re-sent bucket replaces its earlier view) refuse member-wise
@@ -2539,6 +2550,7 @@ void registerBuiltinNodeTypes() {
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
         KeyFlowContext::refuseMemberwise(in, "Worker", path);
+        KeyFlowContext::refuseNonTimeKeys(in, "Worker", path);   // ENC-1834
         ctx.boundHistory(v, in, {}, "Worker", path);   // ENC-1851
         return in;
       });
@@ -2558,6 +2570,7 @@ void registerBuiltinNodeTypes() {
         // false). A field that is ITSELF member-wise still is: the Pack emits
         // one record per member, all under one key, so the mark is kept.
         KeyFlowState out = ctx.merge(b, /*refsMeet=*/false);
+        KeyFlowContext::refuseNonTimeKeys(out, "Pack", path);         // ENC-1834
         std::vector<KeyFlowState> inputs;                              // ENC-1851
         for (const auto& br : b) inputs.push_back(br.second);
         joinsSymbols(v, inputs, out);

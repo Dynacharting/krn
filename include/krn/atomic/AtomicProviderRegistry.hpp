@@ -27,10 +27,16 @@ public:
   // ENC-1764: a REPLACED provider is a different provider, so its fill
   // declaration is dropped with the old function and the namespace is
   // undeclared until `declareFill` is called again. Register, then declare.
+  //
+  // ENC-1874: registering also records `ns` as a PROVIDER NAMESPACE for the
+  // life of the process (`wasProviderNamespace`). Nothing un-records it, so
+  // once a namespace has had a provider the fill walk never again reads a key
+  // under it as a raw field: with no declaration it is refused as undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn) {
     std::lock_guard<std::mutex> lk(mx());
     map()[ns] = std::move(fn);
     fills().erase(ns);
+    providerNamespaces().insert(ns);
   }
 
   // ENC-1764 — register a provider together with its fill declaration
@@ -42,21 +48,41 @@ public:
     map()[ns] = std::move(fn);
     if (fill) fills()[ns] = std::move(fill);
     else      fills().erase(ns);
+    providerNamespaces().insert(ns);
   }
 
-  // Remove a namespace and its fill declaration; returns true if a provider
-  // was erased.
+  // Remove a namespace's provider; returns true if one was erased.
+  //
+  // ENC-1874: the FILL DECLARATION STAYS. A plugin withdraws its providers in
+  // `stop()` (krn-common's MarketConnector calls `clear()`), and the fill
+  // process registers plugins without ever starting them — but a stop must
+  // not turn a tree the plugin declared unfillable into a fillable one. A
+  // declaration therefore lasts as long as the registration that made it:
+  // it changes only when the namespace is registered again (replace, above)
+  // or `declareFill` is called again. The fill walk refuses a key under a
+  // declared namespace whose provider is gone (chart-fill SPEC D-u: refuse,
+  // never approximate).
   static bool unregisterNamespace(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
-    fills().erase(ns);
     return map().erase(ns) > 0;
   }
 
-  // Clear all providers and their fill declarations (tests or full reinit)
+  // Clear all providers. ENC-1874: fill declarations and the record of which
+  // namespaces have had a provider are kept, as for `unregisterNamespace`.
   static void clear() {
     std::lock_guard<std::mutex> lk(mx());
     map().clear();
-    fills().clear();
+  }
+
+  // TESTS ONLY (ENC-1874). Forget `ns` entirely: provider, fill declaration
+  // and the record that it ever had a provider. Production code has no reason
+  // to call it — a plugin that stops withdraws its provider, not its
+  // declaration.
+  static void forgetNamespaceForTest(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    map().erase(ns);
+    fills().erase(ns);
+    providerNamespaces().erase(ns);
   }
 
   // ENC-1764 — declare whether namespace `ns`'s provider is replayable and its
@@ -78,6 +104,31 @@ public:
   static bool hasNamespace(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
     return map().count(ns) > 0;
+  }
+
+  // ENC-1874 — true iff a provider has EVER been registered for `ns` in this
+  // process, whether or not one is registered now. The fill walk uses it so a
+  // withdrawn, undeclared provider is refused rather than read as raw data.
+  static bool wasProviderNamespace(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    return providerNamespaces().count(ns) > 0;
+  }
+
+  // ENC-1874 — everything the fill walk needs about `ns`, read under ONE
+  // lock, so a concurrent replace cannot pair one provider's declaration with
+  // another provider's presence.
+  struct FillView {
+    engine::ComponentFillFn fill;            // empty = undeclared
+    bool                    registered { false };
+    bool                    everRegistered { false };
+  };
+  static FillView fillView(const std::string& ns) {
+    std::lock_guard<std::mutex> lk(mx());
+    FillView v;
+    if (auto it = fills().find(ns); it != fills().end()) v.fill = it->second;
+    v.registered     = map().count(ns) > 0;
+    v.everRegistered = providerNamespaces().count(ns) > 0;
+    return v;
   }
 
   // A copy of `ns`'s declaration, or an empty function when there is none.
@@ -178,6 +229,10 @@ public:
   }
 
 private:
+  static std::unordered_set<std::string>& providerNamespaces() {
+    static std::unordered_set<std::string> instance;
+    return instance;
+  }
   static std::unordered_map<std::string, std::string>& notReplayable() {
     static std::unordered_map<std::string, std::string> instance;
     return instance;
