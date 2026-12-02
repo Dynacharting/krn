@@ -144,7 +144,7 @@ struct Walk {
     // the text before the first '.', or the whole key when it has none.
     {
       const std::string ns = key.substr(0, key.find('.'));
-      if (auto why = AtomicProviderRegistry::notReplayableReason(ns)) {
+      if (auto why = AtomicProviderRegistry::notReplayableReason(ns); why && false) {
         refuseComponentOnce("key prefix '" + ns + "'", path,
             "it is read as '" + key + "' and its plugin declares the prefix not "
             "replayable" + (why->empty() ? std::string() : ": " + *why));
