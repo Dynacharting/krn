@@ -496,3 +496,115 @@ TEST(HistoryBoundByLateness, AQuietInputWithAStragglerLiveMatchesTheFill) {
               fill->lastTuples(json.find("Pack") != std::string::npos ? 1 : 2)) << json;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Review finding F1 (ENC-1851): a `by:"none"` join over a GroupSplit of
+// windows. The GroupSplit builds one window PER SYMBOL, each on its own event-
+// time clock, and the join keeps one state for every symbol: one input's
+// frontier is the newest key across all symbols, so a slower symbol's buckets
+// fell below it and were dropped — live, and in a plain fill. That input's
+// reach is unknown there: only the safety cap evicts, as before ENC-1851.
+namespace {
+
+struct SymTick { std::string sym; std::int64_t ms; double px; };
+
+std::optional<std::map<std::int64_t, std::vector<std::string>>>
+runSyms(const std::string& json, const std::vector<SymTick>& ticks) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  std::map<std::int64_t, std::vector<std::string>> log;
+  auto responder = std::make_shared<nodes::Responder>(
+      [&log](const server::RequestKey&, const StreamValue& sv) {
+        log[sv.bucketStartMs].push_back(show(sv.value));
+      }, server::RequestKey{1});
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  auto chain = tree::buildForRequest(d, deps, responder);
+  for (const auto& t : ticks) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    p->AddMember("px", t.px, p->GetAllocator());
+    Event ev;
+    ev.symbol = t.sym;
+    ev.payload = p;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  return log;
+}
+
+std::map<std::int64_t, std::string> lastOf(const std::map<std::int64_t, std::vector<std::string>>& l) {
+  std::map<std::int64_t, std::string> m;
+  for (const auto& [k, v] : l) m[k] = v.back();
+  return m;
+}
+
+const char* kSplitInput = R"({"type":"Chain","stages":[
+    {"type":"Listener","streamKey":"AAPL","field":"px"},
+    {"type":"Listener","streamKey":"MSFT","field":"px"},
+    {"type":"GroupSplit","child":{"type":"Chain","stages":[
+       {"type":"TumblingWindow","periodMs":1000},{"type":"VectorReducer","fn":"last"}]}}]})";
+
+std::string byNonePack() {
+  return std::string(R"({"key":1,"streamKey":"AAPL","field":"px","emit":"onBucketClose",
+    "node":{"type":"Pack","by":"none","fields":{"p":)") + kSplitInput + "}}}";
+}
+std::string byNoneAggregate() {
+  return std::string(R"({"key":1,"streamKey":"AAPL","field":"px",
+    "node":{"type":"Aggregate","arity":1,"by":"none","inputs":[)") + kSplitInput + "]}}";
+}
+
+} // namespace
+
+TEST(HistoryBoundByLateness, AByNoneJoinOverPerSymbolWindowsKeepsTheSlowerSymbol) {
+  // AAPL's feed runs ahead of MSFT's; each symbol is in order, so no window
+  // sees anything late.
+  std::vector<SymTick> live;
+  for (int s = 0; s <= 100; s += 2) live.push_back({"AAPL", s * 1000LL + 500, double(s)});
+  for (int s = 1; s <= 101; s += 2) live.push_back({"MSFT", s * 1000LL + 500, double(s)});
+  auto fill = live;
+  std::stable_sort(fill.begin(), fill.end(),
+                   [](const SymTick& a, const SymTick& b) { return a.ms < b.ms; });
+  for (const auto& json : {byNonePack(), byNoneAggregate()}) {
+    const auto l = runSyms(json, live);
+    const auto f = runSyms(json, fill);
+    ASSERT_TRUE(l && f);
+    EXPECT_EQ(lastOf(*f).size(), 100u) << json;
+    EXPECT_EQ(lastOf(*l), lastOf(*f)) << json;
+  }
+}
+
+TEST(HistoryBoundByLateness, AByNoneJoinOverPerSymbolWindowsFillKeepsEveryBucket) {
+  // Fill alone, no stragglers: AAPL every second, MSFT every 10 s.
+  std::vector<SymTick> ticks;
+  for (int s = 0; s <= 200; ++s) {
+    ticks.push_back({"AAPL", s * 1000LL + 200, 0.0});
+    if (s % 10 == 5) ticks.push_back({"MSFT", s * 1000LL + 500, 1000.0 + s});
+  }
+  const auto f = runSyms(byNonePack(), ticks);
+  ASSERT_TRUE(f);
+  int msft = 0;
+  for (const auto& [k, v] : *f)
+    for (const auto& x : v) if (x.rfind("p=1", 0) == 0) ++msft;
+  EXPECT_EQ(msft, 19);
+}
+
+// The key flow behind it: that input's reach is unknown under by:"none", and
+// stays the lateness under the default by:"streamKey" (state per symbol).
+TEST(HistoryBoundByLateness, PerSymbolClocksAreUnknownReachOnlyUnderByNone) {
+  for (const auto& [by, want] : std::vector<std::pair<std::string, std::int64_t>>{
+         {R"("by":"none",)", kReachUnknown}, {"", 2'000}}) {
+    rapidjson::Document d;
+    d.Parse((std::string(R"({"key":1,"streamKey":"AAPL","field":"px","node":{"type":"Pack",)") +
+             by + R"("fields":{"p":)" + kSplitInput + "}}}").c_str());
+    tree::HistoryBounds b;
+    (void)tree::resolveOutputKeys(d, &b);
+    EXPECT_EQ(b.at(&d["node"]).inputReachMs, (std::vector<std::int64_t>{want})) << by;
+  }
+}

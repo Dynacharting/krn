@@ -250,6 +250,7 @@ KeyFlowState KeyFlowContext::merge(
   std::vector<KeyFlowState::Reach> reach;
   bool reachUnknown = false;
   bool skewed = false;
+  bool perSymbolClocks = false;
   std::vector<std::string> reachFrom;
   std::vector<std::string> refTags;
   for (const auto& b : branches) {
@@ -258,6 +259,7 @@ KeyFlowState KeyFlowContext::merge(
     addReach(reach, b.second.reach);             // ENC-1851
     reachUnknown = reachUnknown || b.second.reachUnknown;
     skewed       = skewed || b.second.skewed;
+    perSymbolClocks = perSymbolClocks || b.second.perSymbolClocks;
     for (const auto& f : b.second.reachFrom)
       if (std::find(reachFrom.begin(), reachFrom.end(), f) == reachFrom.end())
         reachFrom.push_back(f);
@@ -277,6 +279,7 @@ KeyFlowState KeyFlowContext::merge(
   // Two different bucketing nodes reach one output: they advance separately.
   out.skewed       = skewed || reachFrom.size() > 1;
   out.reachFrom    = std::move(reachFrom);
+  out.perSymbolClocks = perSymbolClocks;
   out.refTags      = std::move(refTags);
   return out;
 }
