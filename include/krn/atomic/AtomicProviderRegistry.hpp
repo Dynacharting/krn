@@ -15,6 +15,45 @@ class AtomicProviderRegistry {
 public:
   using ProviderFn = std::function<double(const std::string& symbol, const std::string& fullKey)>;
 
+  // ENC-1844 (chart-fill SPEC M6, slice 4; D-g history = live). The AS-OF
+  // resolve: the provider's answer as of event time `asOfEventTimeNs` (ns
+  // since the epoch, always > 0). Optional; a namespace registered without
+  // one is read through its `ProviderFn` exactly as before, whatever the
+  // clock.
+  //
+  // WHEN IT IS CALLED. `AtomicAccessor` falls back to a provider when the
+  // store has no value for the key. It asks as of a time only when it reads
+  // the store as of a time — a bucketing clock (`BucketTime`, `Interval`)
+  // declared a lookback to it — and the clock's value is timed. The time is
+  // the clock's event time: a bar's own LAST event time, also when the bar is
+  // re-fired for a straggler (M12). Every other read (an untimed clock, a
+  // `Listener`-clocked accessor, the fill walk's warm-up probe) calls the
+  // `ProviderFn`.
+  //
+  // WHAT A PROVIDER OWES FOR LIVE = FILL (the plugin owner's job, D-e). The
+  // engine passes the time; it cannot check the answer. An as-of resolve
+  // must:
+  //  1. Answer from data at event times <= `asOfEventTimeNs` only, never a
+  //     later one, also when that data arrived late (D-f, no look-ahead). Two
+  //     events at the same time: the later arrival wins, as in the store.
+  //  2. Keep its history back at least as far as the reading clock's lateness
+  //     (M3): a re-fired bar asks as of a time that old. A time older than
+  //     anything kept is not answered with a newer state — throw, and the
+  //     read is empty (rule 3 of the store's `getAsOf`: unknown, never a
+  //     newer version).
+  //  3. Be a function of the data replayed only (D-o), so a fill built from
+  //     L1 gives the same answer — declared with `declareFill`.
+  // Known limit: a change to a provider's state re-fires no bar by itself.
+  // The store's timed writes reach the clock as watched versions (ENC-1869);
+  // a provider has no such path, so a bar re-reads a provider only when it is
+  // re-fired for another reason (its clock's straggler, a watched store key).
+  // A provider whose state can change at a past time without the clock's
+  // data carrying it is therefore not live = fill, and should not declare
+  // itself replayable.
+  using AsOfProviderFn = std::function<double(const std::string& symbol,
+                                              const std::string& fullKey,
+                                              std::int64_t asOfEventTimeNs)>;
+
   // Tag instance — registry methods are static, so this is purely a handle for
   // EngineRegistries to expose alongside the per-instance singletons.
   static AtomicProviderRegistry& singleton() {
@@ -34,7 +73,7 @@ public:
   // under it as a raw field: with no declaration it is refused as undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn) {
     std::lock_guard<std::mutex> lk(mx());
-    map()[ns] = std::move(fn);
+    map()[ns] = Provider{ std::move(fn), {} };
     fills().erase(ns);
     providerNamespaces().insert(ns);
   }
@@ -44,8 +83,19 @@ public:
   // the namespace undeclared.
   static void registerNamespace(const std::string& ns, ProviderFn fn,
                                 engine::ComponentFillFn fill) {
+    registerNamespace(ns, std::move(fn), AsOfProviderFn{}, std::move(fill));
+  }
+
+  // ENC-1844 — register a provider with its as-of resolve (`AsOfProviderFn`,
+  // above) beside its latest-state `fn`, and its fill declaration, in one
+  // step. An empty `asOf` registers a provider with no as-of resolve; an
+  // empty `fill` leaves the namespace undeclared. Replacing a namespace
+  // replaces both functions: a re-registration without `asOf` has none.
+  static void registerNamespace(const std::string& ns, ProviderFn fn,
+                                AsOfProviderFn asOf,
+                                engine::ComponentFillFn fill = {}) {
     std::lock_guard<std::mutex> lk(mx());
-    map()[ns] = std::move(fn);
+    map()[ns] = Provider{ std::move(fn), std::move(asOf) };
     if (fill) fills()[ns] = std::move(fill);
     else      fills().erase(ns);
     providerNamespaces().insert(ns);
