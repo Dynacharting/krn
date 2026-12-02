@@ -227,3 +227,91 @@ TEST(IntervalAsOf, AVersionTheStoreCouldNotKeepAnswersUnknownNeverLater) {
   const auto f = run("ETH", "vol", inEventTimeOrder(live), /*maxVersions=*/100);
   EXPECT_EQ(f.pulses, (std::vector<Pulse>{{50'000, 50'000.0}}));
 }
+
+// ---------------------------------------------------------------------------
+// ENC-1885: A LATE WRITE TO A READ KEY RE-TAKES THE OPEN BAR. The Interval
+// watches the keys its child reads, so a timed write at or before the open
+// bar's last event that arrives after that bar's last sample (cross-symbol
+// ingress out of event-time order, e.g. two feed connections) re-takes the
+// bar's pending sample. No lateness, no closed-bar re-send (SPEC M2, §2.7 B2).
+
+Tick ethPx(std::int64_t ms, double v) { return {"ETH", ms, {{"px", v}}}; }
+
+// The ticket's repro, verbatim: before the fix live emitted 100, the fill 103.
+TEST(IntervalAsOf, ALateCrossSymbolWriteReTakesTheOpenBar) {
+  const std::vector<Tick> live = {
+      ethPx(100, 100.0),
+      px(105),             // bar 0's last event: sampled as of 105 ms, reads 100
+      ethPx(103, 103.0),   // arrives after that sample, at or before 105 ms
+      px(61'000)};         // closes bar 0
+  const auto l = run("ETH", "px", live);
+  const auto f = run("ETH", "px", inEventTimeOrder(live));
+  const std::vector<Pulse> want = {{105, 103.0}};
+  EXPECT_EQ(f.pulses, want) << "fill";
+  EXPECT_EQ(l.pulses, want) << "live: the late write was not re-sampled into the open bar";
+  EXPECT_EQ(l.unknownReads, 0u);
+}
+
+// The write's own bucket may be OLDER than the open bar (bar 0, already
+// closed and sent): the open bar 1 still reads it, as a fill does. Bar 0
+// keeps the value it was sent with — here the same in live and fill.
+TEST(IntervalAsOf, ALateWriteIntoAClosedBucketReTakesTheOpenBar) {
+  const std::vector<Tick> live = {
+      ethPx(100, 100.0),
+      px(105),             // bar 0 reads 100
+      px(60'500),          // closes bar 0 (100); bar 1 reads 100 as of 60.5 s
+      ethPx(30'000, 130.0),// late, in bar 0's bucket, before bar 1's last event
+      px(125'000)};        // closes bar 1
+  const auto l = run("ETH", "px", live);
+  const auto f = run("ETH", "px", inEventTimeOrder(live));
+  const std::vector<Pulse> want = {{105, 100.0}, {60'500, 130.0}};
+  EXPECT_EQ(f.pulses, want) << "fill";
+  EXPECT_EQ(l.pulses, want) << "live";
+  EXPECT_EQ(l.unknownReads, 0u);
+}
+
+// The same through a builtin (ENC-1842): ETH's `last`, written at the
+// straggler's event time.
+TEST(IntervalAsOf, ALateCrossSymbolWriteReTakesTheOpenBarThroughABuiltin) {
+  const std::vector<Tick> live = {ethPx(100, 100.0), px(105), ethPx(103, 103.0),
+                                  px(61'000)};
+  const std::vector<std::string> subs = {
+      R"({"key":2,"streamKey":"ETH","field":"px"})",
+      R"({"key":3,"streamKey":"ETH","field":"last"})"};
+  const auto l = run("ETH", "last", live, 0, subs);
+  const auto f = run("ETH", "last", inEventTimeOrder(live), 0, subs);
+  const std::vector<Pulse> want = {{105, 103.0}};
+  EXPECT_EQ(f.pulses, want) << "fill";
+  EXPECT_EQ(l.pulses, want) << "live";
+}
+
+// A write newer than the open bar's last event is the in-order case: it
+// changes nothing now, and the next clock value reads it as usual.
+TEST(IntervalAsOf, AWriteAfterTheOpenBarsLastEventIsNotReadIntoIt) {
+  const std::vector<Tick> live = {ethPx(100, 100.0), px(105), ethPx(110, 110.0),
+                                  px(61'000), px(125'000)};
+  const auto l = run("ETH", "px", live);
+  const std::vector<Pulse> want = {{105, 100.0}, {61'000, 110.0}};
+  EXPECT_EQ(l.pulses, want);
+}
+
+// THE KNOWN LIMIT (manager ruling A, 2026-12-02; on Nick's design agenda).
+// A write that arrives after its bar has CLOSED cannot correct it: an
+// Interval pulse is unkeyed (M2, ENC-1857), so a re-sent bar would have no
+// key to replace under (§2.7 B2 refuses `latenessMs` here). That bar keeps
+// the EARLIER value it was sent with — never a later one — and nothing is
+// re-sent. Use BucketTime where revisions matter. Pinned so a change to it
+// is deliberate.
+TEST(IntervalAsOf, AWriteAfterItsBarClosedDoesNotReviseIt_KnownLimit) {
+  const std::vector<Tick> live = {
+      ethPx(100, 100.0),
+      px(105),             // bar 0 reads 100
+      px(61'000),          // closes bar 0, sent with 100
+      ethPx(103, 103.0),   // too late for bar 0
+      px(125'000)};        // closes bar 1 (as of 61 s: reads 103)
+  const auto l = run("ETH", "px", live);
+  const auto f = run("ETH", "px", inEventTimeOrder(live));
+  EXPECT_EQ(f.pulses, (std::vector<Pulse>{{105, 103.0}, {61'000, 103.0}})) << "fill";
+  EXPECT_EQ(l.pulses, (std::vector<Pulse>{{105, 100.0}, {61'000, 103.0}}))
+      << "live: bar 0 keeps the earlier value, no re-send; bar 1 reads the write";
+}

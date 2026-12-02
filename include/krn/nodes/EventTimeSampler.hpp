@@ -16,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "krn/AtomicStore.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/INode.hpp"
