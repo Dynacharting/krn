@@ -1225,3 +1225,55 @@ TEST(ScratchReview, Shapes) {
   dump("S6 lateness refire qty", replay(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"BucketTime","ms":60000,"latenessMs":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}})", &strag));
 }
+TEST(ScratchReview, Shapes2) {
+  dump("S1d switch-mix, b first", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Switch","select":1,"cases":[
+          {"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]},
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()), 6);
+  dump("S1e tee [AA qty, BT qty] b first", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"Tee","outputs":[
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+          {"type":"Interval","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]},
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()), 8);
+  const std::vector<Tick> q2 = {
+    {0}, {15'000}, {30'000}, {45'000},
+    {60'000, false, true}, {61'000, false, true},
+    {75'000}, {90'000}, {105'000}, {120'000}, {135'000}};
+  dump("S9 interval on another clock", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},
+          {"type":"Interval","ms":1000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]}}}})").c_str(), &q2), 8);
+  dump("S10 bucket on another clock", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},
+          {"type":"BucketTime","ms":1000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]}}}})").c_str(), &q2), 8);
+  // false-positive probes
+  dump("F1 split of timer beside timer", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"GroupSplit","child":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","field":"qty"}}}}}})").c_str()), 3);
+  dump("F4 nested Let ref chain (late)", replay(R(R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "node":{"type":"Let","bindings":{"x":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      "body":{"type":"Let","bindings":{"y":{"type":"Ref","name":"x"}},
+        "body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"y"},
+          "b":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}}}})").c_str()), 3);
+  dump("F4b nested Let ref chain (current) must refuse", replay(R(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{"x":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+      "body":{"type":"Let","bindings":{"y":{"type":"Ref","name":"x"}},
+        "body":{"type":"Pack","fields":{"b":{"type":"Ref","name":"y"},
+          "a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}}}})").c_str()), 3);
+  dump("F5 pipeline TumblingWindow after current join", replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Aggregate","arity":2,"inputs":[{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]},
+    "pipeline":[{"type":"Expr","expr":{"ref":"value"}}]})"), 3);
+  dump("F6 binding used in join and in window child", replay(R(R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose",
+    "node":{"type":"Let","bindings":{"x":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      "body":{"type":"Tee","outputs":[
+        {"type":"Pack","fields":{"a":{"type":"Ref","name":"x"},
+          "b":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}},
+        {"type":"Ref","name":"x"}]}}})").c_str()), 3);
+}
