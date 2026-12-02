@@ -639,8 +639,11 @@ TEST(FillabilityTest, HistoryNodeWithoutTheWarmColdFlagIsRefused) {
         << a.refusals[0].reason;
 
     // The same declaration with the flag is fillable.
-    NodeTypeRegistry::declareFill(plugin, FillDeclaration(d).trackingWarmth());
-    EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
+    const auto flagged = registerPluginNode();
+    NodeTypeRegistry::declareFill(flagged, FillDeclaration(d).trackingWarmth());
+    auto rq2 = parse(R"({"streamKey":"S","field":"price","node":{"type":")" + flagged +
+                     R"("}})");
+    EXPECT_TRUE(analyzeFill(rq2, krn::util::Config{}).fillable());
   }
 }
 
@@ -760,9 +763,10 @@ TEST(WarmupLedgerTest, WorkerAfterAWorkerIsWarmOnlyOnWarmValues) {
   const std::size_t n = krn::Worker::kMaxAccumulated;
   for (std::size_t i = 0; i + 1 < n; ++i) r.tick({{"px", static_cast<double>(i)}});
   // Both accumulators are full; the second holds the first's cold outputs.
-  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#1"});
+  // (The builder builds downstream first, so the second Worker is #0.)
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#0"});
   for (std::size_t i = 0; i + 1 < n - 1; ++i) r.tick({{"px", 1.0}});
-  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#1"});
+  EXPECT_EQ(r.pending(), std::vector<std::string>{"Worker#0"});
   r.tick({{"px", 1.0}});
   EXPECT_TRUE(r.ledger->status().satisfied());
 }
