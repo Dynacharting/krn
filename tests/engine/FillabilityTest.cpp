@@ -14,8 +14,10 @@
 #include "krn/TreeBuilder.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
+#include "krn/engine/EngineRegistries.hpp"
 #include "krn/engine/FillDeclaration.hpp"
 #include "krn/engine/Fillability.hpp"
+#include "krn/engine/IConnector.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
 #include "krn/nodes/Worker.hpp"
@@ -94,14 +96,15 @@ private:
   EventComputerRegistry::Table saved_;
 };
 
-// A provider namespace for one test, removed (with its declaration) after.
+// A provider namespace for one test, forgotten entirely (provider, declaration
+// and the record that it had one) after.
 class ScopedProvider {
 public:
   explicit ScopedProvider(std::string ns) : ns_(std::move(ns)) {
     AtomicProviderRegistry::registerNamespace(
         ns_, [](const std::string&, const std::string&) { return 1.0; });
   }
-  ~ScopedProvider() { AtomicProviderRegistry::unregisterNamespace(ns_); }
+  ~ScopedProvider() { AtomicProviderRegistry::forgetNamespaceForTest(ns_); }
   const std::string& ns() const { return ns_; }
 
 private:
@@ -195,8 +198,9 @@ TEST(FillabilityTest, DeclaringTheProviderIsTheOnlyDifference) {
   EXPECT_FALSE(analyzeFill(rq, krn::util::Config{}).fillable());
   AtomicProviderRegistry::declareFill(provider.ns(), FillDeclaration::replayableWith());
   EXPECT_TRUE(analyzeFill(rq, krn::util::Config{}).fillable());
-  // unregisterNamespace drops the declaration with the provider, so a later
-  // registration under the same name starts undeclared again.
+  // Registering the namespace again replaces the provider, and a replaced
+  // provider starts undeclared again (unregistering alone keeps the
+  // declaration — ENC-1874).
   AtomicProviderRegistry::unregisterNamespace(provider.ns());
   AtomicProviderRegistry::registerNamespace(
       provider.ns(), [](const std::string&, const std::string&) { return 0.0; });
