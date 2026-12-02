@@ -246,7 +246,7 @@ TEST(ReviewProbe, FuzzLiveEqualsFill) {
     std::stable_sort(fill.begin(), fill.end(), [](const Tick& a, const Tick& b) { return a.ms < b.ms; });
     const std::string field = mode == 1 ? "qty" : mode == 2 ? "max" : mode == 3 ? "min" : "vol";
     const std::string sym = mode == 1 ? "BTC" : "ETH";
-    std::vector<std::string> js = {bucketJson("BucketTime", sym, field, 1'500'000)};
+    std::vector<std::string> js = {bucketJson("BucketTime", sym, field, 20000)};
     if (mode >= 2) {
       js.push_back(R"({"key":2,"streamKey":"ETH","field":"vol"})");
       js.push_back(R"({"key":3,"streamKey":"ETH","field":")" + field + R"("})");
