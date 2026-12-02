@@ -221,6 +221,7 @@ set(KRN_ENGINE_SOURCES
   src/core/RequestRegistry.cpp
   src/core/TreeBuilder.cpp
   src/data/SymbolTable.cpp
+  src/engine/Fillability.cpp
   src/engine/IEventComputer.cpp
   src/forum/ConnectorsClient.cpp
   src/nodes/Aggregate.cpp
@@ -274,6 +275,8 @@ set(KRN_ENGINE_HEADERS
   include/krn/engine/EventComputerRegistry.hpp
   include/krn/engine/EventTypeRegistry.hpp
   include/krn/engine/FieldSource.hpp
+  include/krn/engine/FillDeclaration.hpp
+  include/krn/engine/Fillability.hpp
   include/krn/engine/IConnector.hpp
   include/krn/engine/IEventComputer.hpp
   include/krn/engine/IngressRegistry.hpp
@@ -507,6 +510,7 @@ if (KRN_BUILD_TESTS)
     tests/engine/ConnectorLifecycleTest.cpp
     tests/engine/EngineRegistriesShapeTest.cpp
     tests/engine/EventComputerCacheTest.cpp
+    tests/engine/FillabilityTest.cpp
     tests/engine/IngressFactoryDispatchTest.cpp
     tests/engine/RegistriesTest.cpp
     tests/engine/SymbolTableTest.cpp

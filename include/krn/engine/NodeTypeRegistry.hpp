@@ -10,9 +10,16 @@
 #include "krn/KeyFlow.hpp"
 #include "krn/OutputKey.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/engine/FillDeclaration.hpp"
 #include "krn/nodes/INode.hpp"
 
 namespace krn::engine {
+
+// ENC-1764: a node type's fill declaration (`krn/engine/FillDeclaration.hpp`).
+// A function of the node's own JSON spec, because a node's depth usually is
+// (a window's period), and of the engine config.
+using NodeFillFn = std::function<FillDeclaration(const rapidjson::Value& spec,
+                                                 const util::Config&     cfg)>;
 
 // Factory signature for pipeline nodes discovered in JSON specs.
 // Connectors may register custom node types; engine registers its built-ins.
@@ -111,11 +118,41 @@ public:
   static void clear() {
     std::lock_guard lk(mx());
     map().clear();
+    fills().clear();
     keyDecls().clear();
     keyFlows().clear();
   }
 
+  // ENC-1764 — declare whether `name` is replayable and its history depth.
+  // Independent of registerNodeType (either may come first). FIRST WINS, as
+  // registerNodeType does, so the declaration that stands is the one written
+  // beside the builder that stands; returns false when `name` was already
+  // declared. A registered type with no declaration makes every tree
+  // containing it unfillable.
+  static bool declareFill(std::string name, NodeFillFn fn) {
+    if (!fn) return false;
+    std::lock_guard lk(mx());
+    return fills().emplace(std::move(name), std::move(fn)).second;
+  }
+  static bool declareFill(std::string name, FillDeclaration decl) {
+    return declareFill(std::move(name),
+                [d = std::move(decl)](const rapidjson::Value&, const util::Config&) {
+                  return d;
+                });
+  }
+
+  // A copy of the declaration, or an empty function when there is none.
+  static NodeFillFn fillDeclaration(std::string_view name) {
+    std::lock_guard lk(mx());
+    auto it = fills().find(std::string(name));
+    return it == fills().end() ? NodeFillFn{} : it->second;
+  }
+
 private:
+  static std::unordered_map<std::string, NodeFillFn>& fills() {
+    static std::unordered_map<std::string, NodeFillFn> m;
+    return m;
+  }
   static std::unordered_map<std::string, NodeKeyFlowFn>& keyFlows() {
     static std::unordered_map<std::string, NodeKeyFlowFn> m;
     return m;

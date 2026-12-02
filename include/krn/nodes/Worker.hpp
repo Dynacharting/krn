@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include "krn/nodes/HistoryBound.hpp"
@@ -75,6 +76,13 @@ public:
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
 
+  // How many input values `fn_` can see per symbol — the Worker's history
+  // depth for chart fill (ENC-1764, SPEC D-p).
+  static constexpr std::size_t kMaxAccumulated = 1000;
+
+  // ENC-1764: warmed up once every symbol's accumulator is full — only then
+  // does `fn_` see the same window live would.
+  std::optional<bool> warmupSatisfied() const noexcept override;
   // ENC-1840: re-sent buckets dropped because their output window reached
   // back past the held history (see hold_).
   std::uint64_t lateDropped() const noexcept {
@@ -85,7 +93,7 @@ private:
   Fn fn_;
   std::shared_ptr<INode> downstream_;
 
-  static constexpr std::size_t MAX_ACC     = 1000;
+  static constexpr std::size_t MAX_ACC     = kMaxAccumulated;
   static constexpr std::size_t MAX_SYMBOLS = 10000;
   // ENC-1840: entries HELD per symbol. `fn_` still sees at most MAX_ACC (the
   // window ending at each output's entry); the extra is the history a re-sent

@@ -1,6 +1,7 @@
 // include/krn/nodes/INode.hpp
 #pragma once
 #include <functional>
+#include <optional>
 
 #include "krn/StreamValue.hpp"
 #include "krn/AtomicStore.hpp"
@@ -129,6 +130,27 @@ public:
   // child on its bind path (the build fails loudly instead of emitting nothing).
   virtual bool bindAdvancesClock() const noexcept { return false; }
 
+  // ENC-1764 (chart-fill SPEC D-p, decision A): THE WARM-UP-SATISFIED CONTRACT.
+  // A node whose fill declaration sets `reportsWarmup` cannot have its warm-up
+  // planned from a span or a count — it holds state of unbounded age (a last
+  // value, a join barrier) or counts values that a filter or a window upstream
+  // re-rates. So it answers here, during replay: true once it has seen the
+  // history its declaration names, false until then. The region evaluator
+  // asks (through `engine::WarmupLedger`) when the replay reaches the region's
+  // lower edge, and widens the replay backward by whole ingested windows until
+  // every such node says true; if the data runs out first, the affected
+  // buckets are answered as no data.
+  //
+  // MONOTONE: once true it stays true for the rest of the replay, so an
+  // evaluator may also poll after x0 and start emitting where it turns true.
+  // Until ENC-1839, the walk refuses every tree in which a per-node answer
+  // could be wrong (two history nodes, Aggregate, GroupSplit over history),
+  // so a tree that reaches the ledger has at most one reporting node.
+  //
+  // `nullopt` = this node does not report. For a node that declares
+  // `reportsWarmup`, that is a defect the ledger surfaces, never "satisfied".
+  // Called on the replay thread between values, never concurrently with them.
+  virtual std::optional<bool> warmupSatisfied() const noexcept { return std::nullopt; }
   // ENC-1850 (chart-fill D-f): true when a value handed to this node reaches a
   // store reader (a node that `samplesAtClock`) that is NOT bound at the
   // clock — it is fed by a stage before it (`Chain[Expr, AtomicAccessor]`,
