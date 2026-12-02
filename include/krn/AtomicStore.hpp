@@ -143,9 +143,12 @@ public:
   /// time non-zero) each REPLACE whatever version the key held at exactly that
   /// time; the last is the value `get` returns. An undeclared key keeps one
   /// slot (the last). Marks the key derived for `asOfChangedUntil`. Same cap
-  /// semantics as `set`.
+  /// semantics as `set`. Watchers (ENC-1869) are told `changedAtNs`, the
+  /// time of the change (0: the first version's time), which may be older
+  /// than the first version when the change lies below the lookback.
   void setDerivedAt(const std::string& streamKey, const std::string& field,
-                    const std::vector<std::pair<std::int64_t, ArgType>>& versions);
+                    const std::vector<std::pair<std::int64_t, ArgType>>& versions,
+                    std::int64_t changedAtNs = 0);
 
   /// Every key of `streamKey` that holds a declared lookback, with it. Small;
   /// the Dispatcher reads it only when `lookbackGeneration` moved.

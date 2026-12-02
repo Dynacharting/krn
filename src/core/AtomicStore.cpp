@@ -290,32 +290,41 @@ void AtomicStore::watchVersions(const std::string& streamKey, const std::string&
 
 // ENC-1842. See the header.
 void AtomicStore::setDerivedAt(const std::string& streamKey, const std::string& field,
-                               const std::vector<std::pair<std::int64_t, ArgType>>& versions) {
+                               const std::vector<std::pair<std::int64_t, ArgType>>& versions,
+                               std::int64_t changedAtNs) {
   if (versions.empty()) return;
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
-  Slot* s = slotForWrite(streamKey, field);
-  if (!s) return;
-  s->derived = true;
-  s->value = versions.back().second;
-  s->valueEventNs = versions.back().first;
-  if (s->lookbackNs < 0) return;   // undeclared: the one latest slot
-  for (const auto& [t, v] : versions) {
-    // Replace every version at exactly `t`: a recompute's value at `t` is the
-    // whole answer as of `t`, so keeping the older ones would only grow.
-    auto lo = std::lower_bound(s->versions.begin(), s->versions.end(), t,
-                               [](const auto& x, std::int64_t tt) { return x.first < tt; });
-    auto hi = std::upper_bound(lo, s->versions.end(), t,
-                               [](std::int64_t tt, const auto& x) { return tt < x.first; });
-    if (lo != hi) {
-      lo->second = v;
-      s->versions.erase(std::next(lo), hi);
-    } else {
-      s->versions.emplace(lo, t, v);
+  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
+  {
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    Slot* s = slotForWrite(streamKey, field);
+    if (!s) return;
+    s->derived = true;
+    s->value = versions.back().second;
+    s->valueEventNs = versions.back().first;
+    if (s->lookbackNs >= 0) {   // undeclared: the one latest slot
+      for (const auto& [t, v] : versions) {
+        // Replace every version at exactly `t`: a recompute's value at `t` is
+        // the whole answer as of `t`, so keeping the older ones would only grow.
+        auto lo = std::lower_bound(s->versions.begin(), s->versions.end(), t,
+                                   [](const auto& x, std::int64_t tt) { return x.first < tt; });
+        auto hi = std::upper_bound(lo, s->versions.end(), t,
+                                   [](std::int64_t tt, const auto& x) { return tt < x.first; });
+        if (lo != hi) {
+          lo->second = v;
+          s->versions.erase(std::next(lo), hi);
+        } else {
+          s->versions.emplace(lo, t, v);
+        }
+      }
+      prune(*s);
     }
+    if (!_watchers.empty()) collectWatchers(streamKey, field, watchers);
   }
-  prune(*s);
+  // ENC-1869's watchers, as for a timed write, at the time the change was
+  // made (`asOfChangedUntil` answers "forever" from it for a derived key).
+  notify(watchers, changedAtNs != 0 ? changedAtNs : versions.front().first);
 }
 
 std::vector<std::pair<std::string, std::int64_t>>
@@ -398,10 +407,14 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   const auto& v = it->second.versions;
   auto lo = std::lower_bound(v.begin(), v.end(), sinceNs,
                              [](const auto& x, std::int64_t t) { return x.first < t; });
+  // ENC-1842: a derived key changed at `sinceNs` changed every later version
+  // too (a builtin over the history carries it forward). That includes a
+  // change older than its oldest kept version: the recompute then started at
+  // the base it keeps below the lookback, with no version at `sinceNs`.
+  if (it->second.derived &&
+      ((lo != v.end() && lo->first == sinceNs) || (!v.empty() && sinceNs < v.front().first)))
+    return kForever;
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
-  // ENC-1842: a derived key's version at `sinceNs` was recomputed with every
-  // later one (a builtin over the history carries the change forward).
-  if (it->second.derived) return kForever;
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
                              [](std::int64_t t, const auto& x) { return t < x.first; });
   return hi == v.end() ? kForever : hi->first;
