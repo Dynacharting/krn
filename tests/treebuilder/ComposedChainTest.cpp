@@ -970,8 +970,7 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
       {"type":"Chain","stages":[
         {"type":"Listener","streamKey":"AAPL","field":"ask"},
         {"type":"BucketTime","ms":1000,
-         "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"ask"}}]}]},
-    "pipeline":[{"type":"Worker","fn":"last"}]
+         "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"ask"}}]}]}
   })";
   store_.set("AAPL", "aa", 5.0);
 
