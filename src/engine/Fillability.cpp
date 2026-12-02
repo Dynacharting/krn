@@ -427,10 +427,16 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 //                              of a field may be any age.
 //   Interval, BucketTime,      one period of event time: the bucket straddling
 //   TumblingWindow             the region's lower edge needs data from its own
-//                              start (D-p, I2).
+//                              start (D-p, I2). TRACKS WARMTH: the first bucket
+//                              and a bucket holding a cold value are cold.
 //   Worker                     REPORTS, count `Worker::kMaxAccumulated`: its
 //                              function runs over every value it retained.
+//                              TRACKS WARMTH: cold until a full window of warm
+//                              entries.
 //   Pack                       REPORTS: a field's latest value may be any age.
+//                              TRACKS WARMTH: a record is warm iff every joined
+//                              value is.
+//   AtomicAccessor             (above) TRACKS WARMTH: its clock's bit.
 //   Aggregate                  NOT REPLAYABLE (interim, ENC-1839): its tuple
 //                              barrier resets on every completion, so a replay
 //                              can stay out of phase with live for good, and
@@ -444,6 +450,7 @@ void registerBuiltinFillDeclarations() {
       [](const rapidjson::Value& v, const util::Config&) {
         auto d = readsFieldOfStream(v);
         d.reportsWarmup = true;
+        d.tracksWarmth  = true;   // its sample carries its clock's bit
         return d;
       });
 
@@ -452,19 +459,23 @@ void registerBuiltinFillDeclarations() {
         [](const rapidjson::Value& v, const util::Config&) {
           HistoryDepth h;
           h.spanNs = periodNs(v);
-          return FillDeclaration::replayableWith(h);
+          // ENC-1839: the first bucket, and a bucket with a cold value, is cold.
+          return FillDeclaration::replayableWith(h).trackingWarmth();
         });
 
   {
     HistoryDepth h;
     h.count = Worker::kMaxAccumulated;
-    NodeTypeRegistry::declareFill("Worker", FillDeclaration::replayableReportingWarmup(h));
+    NodeTypeRegistry::declareFill("Worker",
+        FillDeclaration::replayableReportingWarmup(h).trackingWarmth());
   }
-  NodeTypeRegistry::declareFill("Pack", FillDeclaration::replayableReportingWarmup());
+  NodeTypeRegistry::declareFill("Pack",
+      FillDeclaration::replayableReportingWarmup().trackingWarmth());
   NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::notReplayable(
       "its tuple barrier resets on every completion, so a replay can stay out "
       "of phase with live indefinitely and nothing shows when they agree; "
-      "refused until values carry a warm/cold flag (ENC-1839)"));
+      "refused until the warm/cold flag covers its barrier (ENC-1839, second "
+      "slice)"));
 
   for (const char* t : {"GroupSplit", "SymbolSplit"}) {
     auto d = FillDeclaration::replayableWith();
