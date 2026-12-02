@@ -31,6 +31,7 @@
 #include "krn/nodes/Expr.hpp"
 #include "krn/nodes/Filter.hpp"
 #include "krn/nodes/Switch.hpp"
+#include "krn/nodes/Responder.hpp"
 #include "krn/engine/Fillability.hpp"
 
 // Runtime deps
@@ -1534,6 +1535,10 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   auto bounds = std::make_shared<HistoryBounds>();
   std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq, bounds.get());
   depsWithStrand.historyBounds = std::move(bounds);
+  // ENC-1834: the terminal puts each declared key's value on every output, in
+  // this order. Told now, before a node exists that could deliver to it.
+  if (auto responder = std::dynamic_pointer_cast<krn::nodes::Responder>(terminal))
+    responder->setOutputKeys(outputKeys);
 
   // ENC-1854: the request's own hand-out mark and its join census, checked
   // once the whole tree (every Let producer included) is built.

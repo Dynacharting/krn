@@ -700,6 +700,25 @@ void ClientSession::handleSubscribe(const ::rapidjson::Document& doc) {
         if (sv.watermarkNs != 0) {
           w.Key("watermarkNs"); w.Int64(sv.watermarkNs);
         }
+        // ENC-1834 / chart-fill SPEC D-m, M8: every declared key's value, in
+        // the order of the `subscribed` ack's `keys`, in the key's own units —
+        // the event-time key as INT64 ns of event time. The Responder hands
+        // over the full tuple or nothing (`nodes::Responder`), so this array
+        // is either complete or absent. An INT64 is an exact JSON integer
+        // (never through the double path, as for `bucketStartMs` above); a
+        // FLOAT64 is a double, which rapidjson writes at full round-trip
+        // precision. Absent for a tree that declares no keys, so an unkeyed
+        // frame keeps its exact shape. `bucketStartMs` stays beside it for the
+        // agent's pre-keyed paths.
+        if (!sv.keys.empty()) {
+          w.Key("keyValues");
+          w.StartArray();
+          for (const auto& kv : sv.keys) {
+            if (kv.value.arm == krn::OutputKeyScalar::Arm::Int64) w.Int64(kv.value.i64);
+            else                                                   w.Double(kv.value.f64);
+          }
+          w.EndArray();
+        }
         w.EndObject();
 
         KRN_METRIC_HIT("ws.msg_out");
