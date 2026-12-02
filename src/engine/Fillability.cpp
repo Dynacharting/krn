@@ -122,7 +122,36 @@ struct Walk {
     return false;
   }
 
+  // ENC-1865: a component's L1 sources join the union once it is accepted.
+  // An empty name is a declaration defect: refused, never guessed at.
+  bool addL1Sources(const FillDeclaration& d, const std::string& culprit,
+                    const std::string& path) {
+    for (const auto& s : d.l1Sources)
+      if (s.empty()) {
+        refuse(culprit, path, "it declares an empty L1 source name");
+        return false;
+      }
+    out.l1Sources.insert(d.l1Sources.begin(), d.l1Sources.end());
+    return true;
+  }
+
   void readKey(const std::string& key, const std::string& path) {
+    // ENC-1865: a key under a namespace a plugin marked not replayable. Its
+    // values are written straight into the engine from state replay rebuilds
+    // from empty, so no declaration of this tree can make it fillable.
+    // Checked first, so the namespace is what is named, even for a key that
+    // is also a field-namespaced builtin (`flow.ofi.mean`). The namespace is
+    // the text before the first '.', or the whole key when it has none.
+    {
+      const std::string ns = key.substr(0, key.find('.'));
+      if (auto why = AtomicProviderRegistry::notReplayableReason(ns)) {
+        refuseComponentOnce("key prefix '" + ns + "'", path,
+            "it is read as '" + key + "' and its plugin declares the prefix not "
+            "replayable" + (why->empty() ? std::string() : ": " + *why));
+        return;
+      }
+    }
+
     // A Dispatcher builtin is NOT a function of this tree's data. It is
     // computed only for raw fields some Listener in the PROCESS subscribes
     // (src/core/Dispatcher.cpp, the per-field loop in `ingest`), its history

@@ -2,6 +2,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,15 @@ struct FillAnalysis {
   // edge (decision A, 2026-12-01). Buckets it cannot warm before the data runs
   // out are answered as no data (D-p, Nick 18:59Z).
   bool                      nodesReportWarmup { false };
+
+  // ENC-1865 — the union of the L1 sources (`FillDeclaration::l1Sources`)
+  // declared by every component the walk accepted: the nodes in the tree, the
+  // atomic providers it reads, and every registered event computer. Sorted,
+  // each name once. Empty when no accepted component names one. What the
+  // planner does with the union — including refusing one that needs two
+  // sources for one symbol and window — is the planner's (SPEC D-i, ENC-1772);
+  // the walk only reports it. Meaningful only when `fillable()`.
+  std::set<std::string>     l1Sources;
 
   std::vector<FillRefusal>  refusals;
 
