@@ -212,3 +212,26 @@ TEST(ZZReview1851, MixedGridJoinCapEvictsAReSendableBucket) {
     EXPECT_EQ(lm, fm) << type;
   }
 }
+
+// F1c: the same tree, FILL ONLY (event-time order, no stragglers): AAPL every
+// second, MSFT every 10 s (odd seconds). Prints how many MSFT buckets reach the
+// output.
+TEST(ZZReview1851, ByNoneOverGroupSplitFillAlone) {
+  const std::string json = R"({"key":1,"streamKey":"AAPL","field":"px","emit":"onBucketClose",
+    "node":{"type":"Pack","by":"none","fields":{"p":{"type":"Chain","stages":[
+      {"type":"Listener","streamKey":"AAPL","field":"px"},
+      {"type":"Listener","streamKey":"MSFT","field":"px"},
+      {"type":"GroupSplit","child":{"type":"Chain","stages":[
+         {"type":"TumblingWindow","periodMs":1000},{"type":"VectorReducer","fn":"last"}]}}]}}}})";
+  std::vector<T> ticks;
+  for (int s = 0; s <= 200; ++s) {
+    ticks.push_back({"AAPL", s * 1000LL + 200, 0.0});
+    if (s % 10 == 5) ticks.push_back({"MSFT", s * 1000LL + 500, 1000.0 + s});
+  }
+  auto f = run(json, ticks);
+  ASSERT_TRUE(f);
+  int msft = 0;
+  for (auto& [k, v] : *f) for (auto& x : v) if (x.find("p=10") != std::string::npos) ++msft;
+  std::cout << "MSFT buckets joined in the fill: " << msft << " of 19\n";
+  EXPECT_EQ(msft, 19);
+}
