@@ -85,7 +85,14 @@ struct Replay {
   int              sinkShutdownsAtBuild{0};
 };
 
-Replay replay(const char* json) {
+// One tick of a custom replay: the fields it carries.
+struct Tick {
+  std::int64_t t;
+  bool         px{true};
+  bool         qty{true};
+};
+
+Replay replay(const char* json, const std::vector<Tick>* ticks = nullptr) {
   Replay r;
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
@@ -108,11 +115,17 @@ Replay replay(const char* json) {
   r.sinkShutdownsAtBuild = sink->shutdowns;
 
   // [0, kSpanMs]: the last tick opens minute 10 and so closes minute 9.
-  for (std::int64_t t = 0; t <= kSpanMs; t += kStepMs) {
+  std::vector<Tick> every;
+  if (!ticks) {
+    for (std::int64_t t = 0; t <= kSpanMs; t += kStepMs) every.push_back(Tick{t});
+    ticks = &every;
+  }
+  for (const Tick& tk : *ticks) {
+    const std::int64_t t = tk.t;
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
-    payload->AddMember("px",  pxAt(t),  payload->GetAllocator());
-    payload->AddMember("qty", qtyAt(t), payload->GetAllocator());
+    if (tk.px)  payload->AddMember("px",  pxAt(t),  payload->GetAllocator());
+    if (tk.qty) payload->AddMember("qty", qtyAt(t), payload->GetAllocator());
     Event ev;
     ev.symbol      = "BTC";
     ev.payload     = payload;
@@ -864,4 +877,265 @@ TEST(TimerThroughRouter, AGroupSplitWhoseFactoryThrowsAtTheBindBindsNothing) {
   std::function<void()> deliver;
   EXPECT_NO_THROW(deliver = split.bindAtClock(StreamValue{"", 0.0, 0, 7}));
   EXPECT_FALSE(deliver);
+}
+
+// ─── ENC-1854: a window's output BESIDE a current value in a join ──────────
+//
+// A window hands bar N on at a later clock than the one that sampled it (the
+// next bucket's first value). A join input that is not under a window is
+// read at the clock delivering it, so it can only offer a value from that
+// clock — after N. Found by the ENC-1852 review: in the ticket's shape the
+// store read is clocked by the join BEFORE the timer hands bar N out, so the
+// record for bar 0 read 1035004 (px 103 with qty 5004) where it is 1035003.
+//
+// In the other order of the fields this replay happens to pair right, but the
+// join is refused all the same: the pairing is right only because the join's
+// inputs are clocked in declared order and the store read arrives after the
+// bar. A BucketTime that re-fires a closed bucket for a straggler hands the
+// bar on BEFORE the sibling's sample of that clock, which then pairs it with
+// the previous tick's — any tick after the bucket. A Listener sibling's field
+// may tick inside bucket N+1 before the window's own field closes N. No
+// order of a join's inputs makes a current input safe beside a window.
+
+namespace {
+
+double barAt(std::int64_t t) { return pxAt(t) * 10000.0 + qtyAt(t); }
+
+void expectRefused1854(const Replay& r) {
+  if (r.buildError.empty()) {
+    std::string seen;
+    for (std::size_t i = 0; i < r.out.size() && i < 4; ++i)
+      seen += " " + std::to_string(static_cast<long long>(r.out[i].value));
+    FAIL() << "built, and would read ahead; first outputs:" << seen;
+  }
+  EXPECT_NE(r.buildError.find("look-ahead"), std::string::npos) << r.buildError;
+  EXPECT_NE(r.buildError.find("ENC-1854"), std::string::npos) << r.buildError;
+  EXPECT_EQ(r.listenersAfterRefusal, 0u) << "a refused build left a Listener subscribed";
+}
+
+constexpr const char* kBarExpr =
+  R"("pipeline":[{"type":"Expr","expr":{"op":"add","args":[)"
+  R"({"op":"mul","args":[{"ref":"a"},10000]},{"ref":"b"}]}}])";
+
+// `request` is a whole request; the bar expression is added as its pipeline.
+std::string withBar(const std::string& request) {
+  const auto close = request.find_last_of('}');
+  return request.substr(0, close) + "," + kBarExpr + "}";
+}
+
+} // namespace
+
+// The ticket's repro, verbatim.
+TEST(TimerBesideJoinInput, TheTicketShapeIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()));
+}
+
+TEST(TimerBesideJoinInput, TheOtherFieldOrderIsRefusedToo) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}})").c_str()));
+}
+
+// The ticket's Let/Ref form: the store read is a binding, joined through a Ref.
+TEST(TimerBesideJoinInput, AStoreReadThroughALetBindingIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{
+      "q":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+      "body":{"type":"Pack","fields":{
+        "b":{"type":"Ref","name":"q"},
+        "a":{"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}}})").c_str()));
+}
+
+// The timer is the binding: its Ref is known late only once the producer is
+// built, after the body that holds the join.
+TEST(TimerBesideJoinInput, ATimerBindingBesideAStoreReadIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Let","bindings":{
+      "bar":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      "body":{"type":"Pack","fields":{
+        "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+        "a":{"type":"Ref","name":"bar"}}}}})").c_str()));
+}
+
+// A Listener of its own is current too: its field can tick in bucket N+1
+// before the window's clock field closes N.
+TEST(TimerBesideJoinInput, AListenerBesideATimerIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}})").c_str()));
+}
+
+// The window first and the Listener second, and still ahead: qty ticks alone
+// at 60 s, inside minute 1, before px at 75 s closes minute 0. Before ENC-1854
+// bar 0 read 1035004 (qty from 60 s), where it is 1035003.
+TEST(TimerBesideJoinInput, AListenerTickingIntoTheNextBucketIsRefused) {
+  const std::vector<Tick> ticks = {
+    {0}, {15'000}, {30'000}, {45'000},
+    {60'000, /*px=*/false, /*qty=*/true},
+    {75'000}, {90'000}, {105'000}, {120'000}};
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}})").c_str(),
+    &ticks));
+}
+
+// The clock value itself, pushed through a stage, is current.
+TEST(TimerBesideJoinInput, TheClockValueBesideATimerIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+      "b":{"type":"Expr","expr":{"ref":"value"}}}}})").c_str()));
+}
+
+TEST(TimerBesideJoinInput, AnAggregateMixingATimerAndAStoreReadIsRefused) {
+  expectRefused1854(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+      {"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}})"));
+}
+
+TEST(TimerBesideJoinInput, AnIntervalBesideAStoreReadIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+      "a":{"type":"Interval","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()));
+}
+
+TEST(TimerBesideJoinInput, ATumblingWindowBesideAStoreReadIsRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"TumblingWindow","ms":60000},
+        {"type":"VectorReducer","fn":"last"}]},
+      "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}})").c_str()));
+}
+
+// Wrappers on either side change nothing: a stage after the timer keeps its
+// output late, a hop before the reader keeps its read current.
+TEST(TimerBesideJoinInput, WrappedInputsAreRefused) {
+  expectRefused1854(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"Chain","stages":[
+        {"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+        {"type":"Expr","expr":{"ref":"value"}}]},
+      "b":{"type":"Tee","outputs":[
+        {"type":"Switch","select":0,"cases":[
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}]}]}}}})").c_str()));
+}
+
+// A join over timers is late as a whole: beside a store read it is refused.
+TEST(TimerBesideJoinInput, AJoinOfTimersBesideAStoreReadIsRefused) {
+  expectRefused1854(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "x":{"type":"Pack","fields":{
+        "a":{"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
+        "b":{"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}},
+      "y":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}})"));
+}
+
+// A GroupSplit builds its child per key at run time; the probe build reports
+// the join at build time.
+TEST(TimerBesideJoinInput, ASplitChildJoinIsRefusedAtBuild) {
+  expectRefused1854(replay(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"GroupSplit","child":{"type":"Pack","fields":{
+      "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}}})"));
+}
+
+// Built without `buildForRequest` (no build-wide census): the fan-in, or the
+// outermost Let, checks itself.
+TEST(TimerBesideJoinInput, ADirectBuildIsRefusedToo) {
+  for (const char* spec : {
+         R"({"type":"Pack","fields":{
+           "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+           "a":{"type":"BucketTime","ms":60000,"child":
+             {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}})",
+         R"({"type":"Let","bindings":{
+           "bar":{"type":"BucketTime","ms":60000,"child":
+             {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+           "body":{"type":"Pack","fields":{
+             "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"},
+             "a":{"type":"Ref","name":"bar"}}}})"}) {
+    AtomicStore store;
+    Dispatcher disp(/*threadPool=*/nullptr, &store);
+    tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = &disp;
+    rapidjson::Document d;
+    d.Parse(spec);
+    ASSERT_FALSE(d.HasParseError()) << spec;
+    try {
+      tree::buildOne(d, "BTC", deps, std::make_shared<Sink>());
+      ADD_FAILURE() << "built: " << spec;
+    } catch (const std::exception& ex) {
+      EXPECT_NE(std::string(ex.what()).find("ENC-1854"), std::string::npos) << ex.what();
+    }
+    EXPECT_EQ(disp.subscriptionCount(), 0u);
+  }
+}
+
+// ─── ENC-1854 controls ─────────────────────────────────────────────────────
+
+// The canonical form: every input under its own window. One record per bar,
+// each reading both fields as of the bar's last tick.
+TEST(TimerBesideJoinInput, EveryInputUnderItsOwnTimerBuildsAndReadsItsBucket) {
+  expectNoLookAhead(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"Pack","fields":{
+      "b":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}},
+      "a":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}}}})").c_str()),
+    1, {barAt}, true);
+}
+
+// The join inside one window's child: both inputs read at the pulse.
+TEST(TimerBesideJoinInput, AJoinInsideATimersChildBuildsAndReadsItsBucket) {
+  expectNoLookAhead(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{
+      "a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "b":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}})").c_str()),
+    1, {barAt}, true);
+}
+
+// No window at all: every input is current, nothing to pair with an old bar.
+TEST(TimerBesideJoinInput, AJoinOfCurrentInputsStillBuilds) {
+  expectBuildsAndEmits(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"Pack","fields":{
+      "a":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"},
+      "b":{"type":"Listener","streamKey":"BTC","field":"qty"}}}})").c_str()));
+}
+
+// A timer binding used by a join of timers and, elsewhere, on its own.
+TEST(TimerBesideJoinInput, ATimerBindingJoinedOnlyWithTimersStillBuilds) {
+  expectBuildsAndEmits(replay(withBar(R"({"key":1,"streamKey":"BTC","field":"px",
+    "emit":"onBucketClose",
+    "node":{"type":"Let","bindings":{
+      "bar":{"type":"BucketTime","ms":60000,"child":
+        {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}},
+      "body":{"type":"Pack","fields":{
+        "a":{"type":"Ref","name":"bar"},
+        "b":{"type":"BucketTime","ms":60000,"child":
+          {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}}}})").c_str()));
 }

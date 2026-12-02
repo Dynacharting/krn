@@ -951,13 +951,19 @@ TEST_F(ComposedChain, LetBoundPullOnlyJoinIsClocked) {
 // This pins both halves: the timer branch fires (5.0, the accessor's value,
 // reaches the join once the data's time passes a period boundary) and the
 // clock's own value never enters the join (no 99.0).
+//
+// ENC-1854: the other input was a bare `Listener`, which a window's output
+// may no longer sit beside (look-ahead); it is a Listener feeding a timer now.
 TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Aggregate","arity":2,"inputs":[
       {"type":"Interval","ms":1000,
        "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"}},
-      {"type":"Listener","streamKey":"AAPL","field":"ask"}]},
+      {"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"AAPL","field":"ask"},
+        {"type":"Interval","ms":1000,
+         "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"ask"}}]}]},
     "pipeline":[{"type":"Worker","fn":"last"}]
   })";
   store_.set("AAPL", "aa", 5.0);
@@ -993,6 +999,9 @@ TEST_F(ComposedChain, TimerHeadedInputIsClockedByTheData) {
 // still be clocked. The walk used to descend into the child, find the Listener
 // and call the whole input self-clocked — leaving the timer with no clock at
 // all, so it never fired (measured: 0 outputs over 10 one-second ticks).
+//
+// ENC-1854: the other input was a bare store read, which a window's output may
+// no longer sit beside (look-ahead); it is read under a timer of its own now.
 TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
   const char* kRequest = R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
@@ -1001,7 +1010,8 @@ TEST_F(ComposedChain, TimerInputWithANestedListenerIsStillClocked) {
        "child":{"type":"Aggregate","arity":2,"inputs":[
          {"type":"AtomicAccessor","streamKey":"AAPL","field":"aa"},
          {"type":"Listener","streamKey":"AAPL","field":"bb"}]}},
-      {"type":"AtomicAccessor","streamKey":"AAPL","field":"cc"}]}
+      {"type":"Interval","ms":1000,
+       "child":{"type":"AtomicAccessor","streamKey":"AAPL","field":"cc"}}]}
   })";
   store_.set("AAPL", "aa", 5.0);
   store_.set("AAPL", "cc", 7.0);

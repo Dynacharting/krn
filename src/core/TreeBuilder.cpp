@@ -1330,6 +1330,13 @@ bool requestDeclaresPack(const rapidjson::Value& v, int depth) {
 // ENC-1852 (chart-fill D-f) — the builder's view of what reads the store
 // AFTER a node. See `Deps::downstreamReads`.
 
+} // namespace krn::tree
+namespace {
+// ENC-1854: defined with the other look-ahead refusals below.
+void checkJoins(const krn::tree::JoinCensus& c);
+} // namespace
+namespace krn::tree {
+
 // A node that, handed a value, reads the store when it gets it: a reader
 // (`samplesAtClock`, which also covers a hop or a timer that binds one) or a
 // node holding a reader behind a stage (`readsBehindClock`).
@@ -1414,6 +1421,12 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // nodes declare, resolved and validated. STRUCTURAL like the checks around
   // it: a tree with two event-time keys is refused before any node is built.
   std::vector<krn::OutputKey> outputKeys = resolveOutputKeys(rq);
+
+  // ENC-1854: the request's own hand-out mark and its join census, checked
+  // once the whole tree (every Let producer included) is built.
+  if (!depsWithStrand.handOut)
+    depsWithStrand.handOut = std::make_shared<HandOut>();
+  depsWithStrand.joins = std::make_shared<JoinCensus>();
 
   const Deps& deps = depsWithStrand;   // everything below builds against this
 
@@ -1598,6 +1611,11 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   if (!deps.dispatcher)
     throw std::runtime_error("buildForRequest: missing dispatcher");
 
+  // ENC-1854: a join pairing a window's output with a current value reads
+  // ahead. Checked before the head Listener exists; `unwind` tears down every
+  // Listener the inputs subscribed.
+  checkJoins(*deps.joins);
+
   using krn::nodes::Listener;
   auto headRes = Listener::Create(streamKey,
                                   field,
@@ -1712,6 +1730,94 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
     "the next stage or any later one). The window hands each bucket on when a "
     "later bucket's first value arrives, already written to the store") +
     kLookAheadTail);
+}
+
+// ENC-1854 (chart-fill D-f) — a window's output BESIDE a current value in a
+// join. See `tree::HandOut` for the rule; this is where it is enforced.
+//
+// HOW A STORE READ RELATES TO THE SAMPLING TIME. A reader samples the store
+// at the moment it is bound or handed a value, and the store then holds every
+// value up to that moment's tick. A window samples bucket N at N's last value
+// and hands N on at the clock of a LATER value (the next bucket's first), so
+// its output is older than the clock that delivers it. Three placements can
+// therefore meet a bar with something newer than it:
+//   * a reader INSIDE the window's child, behind a stage — refused (ENC-1850);
+//   * a reader AFTER the window, any number of stages on — refused (ENC-1852);
+//   * a value BESIDE the window in a join — this rule. The join's other input
+//     is read at a clock no earlier than the one that closed N: a store read
+//     clocked by the join (the same clock, which in a pool-less replay runs
+//     the inputs in declared order — the ticket's order dependence), the
+//     clock value itself, a `Listener`'s own value (its field may tick inside
+//     N+1 before the window's clock field does), or a `Let` binding reached
+//     through a `Ref`. Each of them pairs bar N with a value from after N in
+//     at least one ordering, and the join keeps no history to read one as of
+//     N's last value, so the join is refused.
+//
+// THE CENSUS — every node type the registry holds (`registerBuiltinNodeTypes`
+// below; the reference plugin registers none), by whether it hands a value
+// on at a later clock than the one that produced it:
+//
+//   BucketTime, Interval    LATE  — a bucket's pulse is handed on when a later
+//                                   value moves the clock (marks `handOut`)
+//   TumblingWindow          LATE  — bucket N is handed on at N+1's first value
+//   Listener                now   — the tick's own value, at the tick
+//   AtomicAccessor          now   — the store as of the clock that binds/hands it
+//   Worker, Expr, Filter,   now   — push: computed from the value handed in,
+//   Field, VectorReducer            handed on at once (a re-sent bucket keeps
+//                                   its own key and is handed on at once)
+//   Chain, Tee, Switch,     —     — pass-through: the value keeps its time;
+//   GroupSplit, SymbolSplit,        they copy `Deps`, so their subtree marks
+//   Ref                             the same `handOut` (a Ref: its consumer's)
+//   Aggregate, Pack         join  — the rule's subject; its output is late iff
+//                                   an input is (each input's mark feeds it)
+//   Let                     —     — joins nothing itself; a producer feeds the
+//                                   marks of its Refs
+//
+// Joins of LATE inputs only are untouched (the canonical form
+// `Pack{b: BucketTime{child AA qty}, a: BucketTime{child AA px}}`), as are
+// joins of CURRENT inputs only, and a join inside a window's child (its inputs
+// are all read at the pulse).
+void markHandsOutLate(const krn::tree::Deps& deps) {
+  if (deps.handOut) deps.handOut->markLate();
+}
+
+// The `Deps` for one input of a fan-in: a fresh mark that feeds the fan-in's.
+krn::tree::Deps joinInputDeps(const krn::tree::Deps& deps) {
+  krn::tree::Deps in = deps;
+  in.handOut = std::make_shared<krn::tree::HandOut>();
+  if (deps.handOut) in.handOut->feeds.push_back(deps.handOut);
+  return in;
+}
+
+void checkJoin(const krn::tree::JoinCensus::Join& j) {
+  const std::string* late = nullptr;
+  const std::string* now  = nullptr;
+  for (const auto& [name, mark] : j.inputs) {
+    if (mark && mark->late) { if (!late) late = &name; }
+    else if (!now) now = &name;
+  }
+  if (!late || !now) return;
+  throw LookAheadRefused(j.type + ": input '" + *late + "' is handed on by a "
+    "window ('BucketTime', 'Interval' or 'TumblingWindow'), which hands bucket "
+    "N on when a later value — the next bucket's first — moves its clock, but "
+    "input '" + *now + "' is not: it is read at the clock that delivers it (a "
+    "store read, the clock value, a Listener's own value or a Let binding). "
+    "The join would pair bar N with a value from after N, in at least one "
+    "order of its inputs (look-ahead, chart-fill D-f). Put every input of the "
+    "join under its own window of the same period — e.g. Pack{a: BucketTime"
+    "{child: AtomicAccessor px}, b: BucketTime{child: AtomicAccessor qty}} — "
+    "or put the whole join inside one window's child (ENC-1854).");
+}
+
+void checkJoins(const krn::tree::JoinCensus& c) {
+  for (const auto& j : c.joins) checkJoin(j);
+}
+
+// A fan-in's inputs are built: check it now, or once every `Let` producer is
+// built when a build-wide census is collecting.
+void recordJoin(const krn::tree::Deps& deps, krn::tree::JoinCensus::Join j) {
+  if (deps.joins) deps.joins->joins.push_back(std::move(j));
+  else            checkJoin(j);
 }
 
 // What a GroupSplit's probe child is built into. It answers the clock
@@ -1846,8 +1952,10 @@ void registerBuiltinNodeTypes() {
       // so tear it down before the refusal unwinds (ENC-1291).
       try {
         refuseReadBehindClock("Interval", child, downstream, deps);
-        return std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
+        auto node = std::make_shared<Interval>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream);
+        markHandsOutLate(deps);   // ENC-1854
+        return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
         throw;
@@ -1881,9 +1989,11 @@ void registerBuiltinNodeTypes() {
       // so tear it down before the refusal unwinds (ENC-1291).
       try {
         refuseReadBehindClock("BucketTime", child, downstream, deps);
-        return std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
+        auto node = std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
             std::chrono::milliseconds(latenessMs));
+        markHandsOutLate(deps);   // ENC-1854
+        return node;
       } catch (...) {
         if (child && child != downstream) child->shutdown();
         throw;
@@ -1907,6 +2017,7 @@ void registerBuiltinNodeTypes() {
       if (ms > MAX_TUMBLING_MS)
         throw std::runtime_error("TumblingWindow: 'periodMs' exceeds maximum (3600000)");
       refuseReadAfterWindow(downstream, deps);   // ENC-1852
+      markHandsOutLate(deps);                    // ENC-1854
 
       return std::make_shared<TumblingWindow>(std::chrono::milliseconds(ms),
           downstream,
@@ -2250,15 +2361,20 @@ void registerBuiltinNodeTypes() {
       std::vector<std::weak_ptr<INode>>   clockTargets;   // ENC-1290 (D5/Q1)
       roots.reserve(inputCount + 1);
       std::size_t idx = 0;
+      tree::JoinCensus::Join join{"Aggregate", {}};   // ENC-1854
       for (auto& it : inputArr.GetArray()) {
         // ENC-1291 / SPEC D2: each declared input terminates in its OWN
         // indexed port, so the join knows which input a value came from
         // without anything being added to StreamValue. `agg` owns the port;
         // the port holds only a weak_ptr back (include/krn/nodes/InputPort.hpp
         // documents why that direction is forced).
-        auto port = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(agg), idx++);
+        auto port = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(agg), idx);
         agg->addPort(port);
-        auto inHead = tree::buildOne(it, defaultStreamKey, deps, port);
+        // ENC-1854: each input gets its own hand-out mark, feeding this one's.
+        const tree::Deps inDeps = joinInputDeps(deps);
+        join.inputs.emplace_back("inputs[" + std::to_string(idx++) + "]",
+                                 inDeps.handOut);
+        auto inHead = tree::buildOne(it, defaultStreamKey, inDeps, port);
         // A declared input with no Listener anywhere in it (AtomicAccessor and
         // friends) has no clock of its own; the request's head Listener is it.
         // An input that carries a Listener is already Dispatcher-driven and
@@ -2276,6 +2392,7 @@ void registerBuiltinNodeTypes() {
       // CompositeRoot comment.
       roots.push_back(agg);
 
+      recordJoin(deps, std::move(join));   // ENC-1854; may refuse (unwinds)
       unwind.disarm();
       return std::make_shared<CompositeRoot>(std::move(roots),
                                              std::move(clockTargets));
@@ -2314,6 +2431,10 @@ void registerBuiltinNodeTypes() {
       // No binding scope outlives this builder (see the refusal above).
       tree::Deps lazyDeps = deps;
       lazyDeps.bindingScope = nullptr;
+      // ENC-1854: a per-key build happens after this build's census was
+      // checked; the probe below stands in for every key's child there.
+      lazyDeps.handOut = nullptr;
+      lazyDeps.joins   = nullptr;
 
       GroupSplit::Factory f =
         [childDoc, defaultStreamKey, lazyDeps, downstream](const std::string& sym) {
@@ -2434,16 +2555,22 @@ void registerBuiltinNodeTypes() {
       std::vector<std::weak_ptr<INode>>   clockTargets;   // ENC-1290 (D5/Q1)
       roots.reserve(fobj.MemberCount() + 1);
       std::size_t idx = 0;
+      tree::JoinCensus::Join join{"Pack", {}};   // ENC-1854
       for (auto it = fobj.MemberBegin(); it != fobj.MemberEnd(); ++it, ++idx) {
         auto port = std::make_shared<InputPort>(std::weak_ptr<IFanIn>(pack), idx);
         pack->addPort(port);
-        auto inHead = tree::buildOne(it->value, defaultStreamKey, deps, port);
+        // ENC-1854: each field gets its own hand-out mark, feeding this one's.
+        const tree::Deps inDeps = joinInputDeps(deps);
+        join.inputs.emplace_back(std::string("fields.") + it->name.GetString(),
+                                 inDeps.handOut);
+        auto inHead = tree::buildOne(it->value, defaultStreamKey, inDeps, port);
         if (!declaredInputIsSelfClocked(it->value)) clockTargets.emplace_back(inHead);
         unwind.keep(inHead);
         roots.push_back(std::move(inHead));
       }
       roots.push_back(pack);   // lifecycle, NOT a clock target (ENC-1290)
 
+      recordJoin(deps, std::move(join));   // ENC-1854; may refuse (unwinds)
       unwind.disarm();
       return std::make_shared<CompositeRoot>(std::move(roots),
                                              std::move(clockTargets));
@@ -2556,6 +2683,8 @@ void registerBuiltinNodeTypes() {
       s->consumerReads[name].push_back(
         {tree::readsWhenHanded(downstream) || deps.downstreamReads,
          deps.afterDownstreamReads});
+      // ENC-1854: and is joined where this Ref's downstream is.
+      s->consumerHandOut[name].push_back(deps.handOut);
       return std::make_shared<RefStub>();
     });
 
@@ -2579,10 +2708,20 @@ void registerBuiltinNodeTypes() {
       const auto& bindings = v["bindings"];
 
       // Pass 1: build the body under a fresh scope; Refs register consumers.
+      // ENC-1854: an input that is a `Ref` is known late only once its
+      // producer is built, after the body. With no build-wide census, this Let
+      // collects its own and checks it at its end.
+      std::shared_ptr<tree::JoinCensus> ownCensus;
+      tree::Deps letDeps = deps;
+      if (!letDeps.joins) {
+        ownCensus = std::make_shared<tree::JoinCensus>();
+        letDeps.joins = ownCensus;
+      }
+
       tree::BindingScope scope;
       scope.bindings = &bindings;
       scope.parent   = deps.bindingScope;
-      tree::Deps bodyDeps = deps;
+      tree::Deps bodyDeps = letDeps;
       bodyDeps.bindingScope = &scope;
       SubBuildUnwind unwind;          // ENC-1291, same hole as Aggregate's
       auto bodyHead = tree::buildOne(v["body"], defaultStreamKey, bodyDeps, downstream);
@@ -2607,7 +2746,11 @@ void registerBuiltinNodeTypes() {
         // its consumers. Through the Tee, a consumer that samples is bound
         // at the clock, so for it only what follows it counts; any other is
         // handed the value, so it and what follows it count.
-        tree::Deps prodDeps = deps;
+        tree::Deps prodDeps = letDeps;
+        // ENC-1854: the producer's values are joined wherever its Refs are.
+        prodDeps.handOut = std::make_shared<tree::HandOut>();
+        for (const auto& h : scope.consumerHandOut[name])
+          if (h) prodDeps.handOut->feeds.push_back(h);
         prodDeps.downstreamReads      = false;
         prodDeps.afterDownstreamReads = false;
         const auto& reads = scope.consumerReads[name];
@@ -2632,6 +2775,7 @@ void registerBuiltinNodeTypes() {
       if (!declaredInputIsSelfClocked(v["body"])) clockTargets.emplace_back(bodyHead);
       roots.push_back(bodyHead);
 
+      if (ownCensus) checkJoins(*ownCensus);   // ENC-1854; may refuse (unwinds)
       unwind.disarm();
       return std::make_shared<CompositeRoot>(std::move(roots),
                                              std::move(clockTargets));

@@ -331,6 +331,10 @@ TEST(EventTimeWindowReplay, TeardownUnsubscribesAListenerUnderATimer) {
 // must still be clocked by the data. The clock walk used to see the sibling
 // Listener, call the whole input self-clocked and leave the timer dead (0
 // outputs; on master its wall-clock thread drove it).
+//
+// ENC-1854: a bare Listener beside the timer is now refused (it pairs a bar
+// with a value from after it), so each sibling is a Listener feeding a timer
+// of its own — it still holds the Listener the clock walk used to trip on.
 TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
   constexpr const char* kNested = R"({
     "key":1,"streamKey":"BTC","field":"px",
@@ -338,8 +342,14 @@ TEST(EventTimeWindowReplay, ATimerBesideAListenerInANestedJoinIsClocked) {
       {"type":"Aggregate","arity":2,"inputs":[
         {"type":"BucketTime","ms":60000,
          "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
-        {"type":"Listener","streamKey":"BTC","field":"px"}]},
-      {"type":"Listener","streamKey":"BTC","field":"px"}]}})";
+        {"type":"Chain","stages":[
+          {"type":"Listener","streamKey":"BTC","field":"px"},
+          {"type":"BucketTime","ms":60000,
+           "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}]},
+      {"type":"Chain","stages":[
+        {"type":"Listener","streamKey":"BTC","field":"px"},
+        {"type":"BucketTime","ms":60000,
+         "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}}]}]}})";
   const auto out = replay(kNested, 0, 60 * kMinMs);
   EXPECT_FALSE(out.empty()) << "the nested BucketTime was never clocked";
 }
