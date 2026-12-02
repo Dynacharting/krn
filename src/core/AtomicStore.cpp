@@ -520,9 +520,11 @@ std::int64_t AtomicStore::asOfChangedUntil(const std::string& streamKey,
   // too (a builtin over the history carries it forward). That includes a
   // change older than its oldest kept version: the recompute then started at
   // the base it keeps below the lookback, with no version at `sinceNs`.
-  if (it->second.derived &&
-      ((lo != v.end() && lo->first == sinceNs) || (!v.empty() && sinceNs < v.front().first)))
-    return kForever;
+  // ENC-1882: and a change that REMOVED the version at `sinceNs` (every write
+  // there threw, so the fill wrote none): the answer as of `sinceNs` and
+  // every later time may still have moved. A derived write is reported only
+  // at a time it rewrote, so for a derived key a report always means this.
+  if (it->second.derived) return kForever;
   if (lo == v.end() || lo->first != sinceNs) return sinceNs;   // nothing changed at it
   auto hi = std::upper_bound(lo, v.end(), sinceNs,
                              [](std::int64_t t, const auto& x) { return t < x.first; });
