@@ -196,7 +196,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   an `Event` — a record overload would be a second copy of every connector's field
   extraction, free to drift; read inputs with `fields.tryGetNumber(name, out)` and a
   computer works on both paths. `computeEvent(const Event&)` is a non-virtual DOM shim for
-  direct callers (connector unit tests), not what the Dispatcher calls. **(2)** `onRecord`
+  direct callers (connector unit tests), not what the Dispatcher calls. A computer writes
+  the store through `ctx.setAt` / `ctx.setVersions` (timed; ENC-1843), never
+  `ctx.store->set`, and declares `FillDeclaration::asOfWrites`; one that does not is
+  refused for fill and for a live as-of clock (the contract is in `IEventComputer.hpp`).
+  Registering one in a test? Hold a `testsupport::ScopedComputerRegistrations`, or every
+  later as-of tree in the binary is refused. **(2)** `onRecord`
   needs `setSymbolTable()`; without a table, or for an id the table never issued, it is a
   **no-op** — a record names only an interned `symbolId`, and routing under `""` would be a
   silent wrong answer. The `symbolId` → ticker resolution is a deliberate heap copy per
