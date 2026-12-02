@@ -31,6 +31,8 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <algorithm>
+#include <atomic>
+#include <stdexcept>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -247,4 +249,49 @@ TEST(AsOfSharedBuiltin, EveryRegisteredFunctionEqualsTheFillAfterALateTick) {
     }
   }
   EXPECT_EQ(checked, names.size() * 5);
+}
+
+// Review: a function that throws on some windows. In the fill a write that
+// throws leaves the time's earlier write in force — this field's own earlier
+// tick at that time, or another field's — so a recompute must fall back to
+// the newest write there that does not throw, never erase it.
+TEST(AsOfSharedBuiltin, AWriteThatThrowsLeavesTheTimesEarlierWriteAsInTheFill) {
+  static std::atomic<int> n{0};
+  const std::string fn = "enc1882_throws999_" + std::to_string(n++);   // ENC-1102
+  FunctionMap::instance().registerFunction(fn, [](const std::vector<double>& w) {
+    if (!w.empty() && w.back() == 999) throw std::runtime_error("999");
+    double s = 0;
+    for (double x : w) s += x;
+    return s;
+  });
+  util::Config flat;
+  util::Config byField;
+  byField.atomicKeyNamespaceByField = true;
+  struct Case { const char* what; std::vector<Tick> ticks; std::string key;
+                const util::Config* cfg; double minute1; };
+  const Case cases[] = {
+    // qty arrives last at 60s but throws: px's own write at 60s stands, and
+    // px's straggler at 45s changes it.
+    {"the other field's later write threw",
+     {{0, {{"px", 10}, {"qty", 1}}}, {60'000, {{"px", 20}}}, {60'000, {{"qty", 999}}},
+      {130'000, {{"px", 40}}}, {45'000, {{"px", 5}}}, {190'000, {{"px", 50}}}},
+     fn, &flat, 10.0 + 5 + 20},
+    // px's own later write at 60s threw: qty's earlier write stands.
+    {"this field's later write threw, another field's stands",
+     {{0, {{"px", 10}, {"qty", 1}}}, {60'000, {{"qty", 3}}}, {60'000, {{"px", 999}}},
+      {130'000, {{"px", 40}}}, {45'000, {{"px", 5}}}, {190'000, {{"px", 50}}}},
+     fn, &flat, 1.0 + 3},
+    // One field: the earlier tick at 60s stands.
+    {"one field, its later write threw",
+     {{0, {{"px", 10}}}, {60'000, {{"px", 20}}}, {60'000, {{"px", 999}}},
+      {130'000, {{"px", 40}}}, {45'000, {{"px", 5}}}, {190'000, {{"px", 50}}}},
+     "px." + fn, &byField, 10.0 + 5 + 20},
+  };
+  for (const Case& c : cases) {
+    const Bars live = run(c.key, {"qty", fn}, c.ticks, *c.cfg);
+    const Bars fill = run(c.key, {"qty", fn}, fillOrder(c.ticks), *c.cfg);
+    ASSERT_TRUE(fill.count(kT0Ms + 60'000)) << c.what;
+    EXPECT_EQ(fill.at(kT0Ms + 60'000).value, c.minute1) << c.what;
+    EXPECT_EQ(compare(live, fill), "") << c.what;
+  }
 }

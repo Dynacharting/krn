@@ -751,7 +751,7 @@ void Dispatcher::writeBuiltinVersions(const std::string& symbol,
       versions.emplace_back(t, value(v));
     }
   }
-  (void)current;   // the newest time's first write is recomputed like the rest
+
   if (!versions.empty())
     _store->setDerivedAt(symbol, storedKey, versions, view.changedAtNs, deferred);
 }
@@ -845,7 +845,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       const std::string& key = nsByField ? nsKey : fnName;
       if (_store && view.timed && view.fromIdx != static_cast<std::size_t>(-1) &&
           (!elide || (readKeys && readKeys->contains(key))))
-        writeBuiltinVersions(symbol, key, fn, view, std::nullopt, deferred);
+        writeBuiltinVersions(symbol, field, key, fn, view, std::nullopt, deferred);
       return;
     }
     if (results) (*results)[fnName] = result;
@@ -870,7 +870,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       if (!view.timed || view.entries.empty()) {
         _store->set(symbol, storedKey, result);
       } else {
-        writeBuiltinVersions(symbol, storedKey, fn, view, result, deferred);
+        writeBuiltinVersions(symbol, field, storedKey, fn, view, result, deferred);
       }
     }
 
