@@ -25,6 +25,8 @@ class Dispatcher;
 
 namespace tree {
 
+  struct HandOut;   // ENC-1854, below
+
   // Build-time scope for let-bindings (ENC-647). A `Let` node installs a scope
   // while building its body; each `Ref` resolves the binding name against the
   // scope chain and registers its downstream as a consumer. After the body is
@@ -45,6 +47,61 @@ namespace tree {
     // is built with them, since its value travels to those consumers.
     struct ConsumerReads { bool reads{false}; bool afterReads{false}; };
     std::map<std::string, std::vector<ConsumerReads>> consumerReads;
+    // ENC-1854: for each consumer above, in the same order, the `Deps::handOut`
+    // its `Ref` was built with. The binding's producer feeds them all.
+    std::map<std::string, std::vector<std::shared_ptr<HandOut>>> consumerHandOut;
+  };
+
+  // ENC-1854 / chart-fill SPEC D-f (no look-ahead) — WHEN the values that
+  // reach a downstream belong, relative to the clock that delivers them.
+  //
+  // A window node (`BucketTime`, `Interval`, `TumblingWindow`) samples bucket
+  // N as of N's last value and hands it on only when a LATER value — the next
+  // bucket's first — moves its clock: its output is LATE. A value that reaches
+  // a downstream without passing through a window is CURRENT: it belongs to
+  // the clock delivering it (a store read taken now, the clock value, a
+  // Listener's own value). One downstream can receive both (a `Switch` with a
+  // window in one branch, a `Listener` or a `Ref` inside a window's child).
+  //
+  // A join that receives late and current values pairs bucket N with a value
+  // from after N, whatever its inputs' order, so `buildForRequest` refuses it.
+  // The census of every registered type is in TreeBuilder.cpp.
+  //
+  // Who marks: a window marks its `Deps::handOut` late; a `Listener` marks
+  // its own current (its values are its own clock's); a fan-in (or `Let`)
+  // marks each input its clock drives current — late under a window's pulse
+  // (`Deps::underPulse`) — unless the input's head withholds the value
+  // (`INode::withholdsValue`). A fan-in gives each input a fresh mark feeding
+  // its own; a `Let` gives each producer one feeding its `Ref`s'; a stage
+  // feeding a node that withholds the value gets a mark that feeds nothing.
+  // Every other builder copies `Deps`, so a new pass-through or push type
+  // needs no change. A new type that DELAYS its output must mark late and
+  // answer `withholdsValue`.
+  struct HandOut {
+    bool late{false};
+    bool current{false};
+    std::vector<std::shared_ptr<HandOut>> feeds;   // reached by this one's values
+    void markLate() {
+      if (late) return;
+      late = true;
+      for (auto& f : feeds) if (f) f->markLate();
+    }
+    void markCurrent() {
+      if (current) return;
+      current = true;
+      for (auto& f : feeds) if (f) f->markCurrent();
+    }
+  };
+
+  // ENC-1854: the fan-ins of one build, checked once every `Let` producer is
+  // built (a producer is built after the body holding its `Ref`s, so an input
+  // that is only a `Ref` is not known to be late until then).
+  struct JoinCensus {
+    struct Join {
+      std::string type;
+      std::vector<std::pair<std::string, std::shared_ptr<HandOut>>> inputs;
+    };
+    std::vector<Join> joins;
   };
 
   // ENC-1851 — the bucket keys each history-keeping node (`Pack`, `Aggregate`,
@@ -135,6 +192,16 @@ namespace tree {
     // waiting after it. Callers leave both false.
     bool downstreamReads      { false };
     bool afterDownstreamReads { false };
+
+    // ENC-1854 — see `HandOut` and `JoinCensus` above. `handOut` describes
+    // the downstream this node is built into; `joins` collects the fan-ins
+    // for one check at the end of the build (`buildForRequest`, or the
+    // outermost `Let` when a caller builds without one). Both may be null.
+    std::shared_ptr<HandOut>    handOut;
+    std::shared_ptr<JoinCensus> joins;
+    // ENC-1854: inside a window's child, the clock that drives a node is the
+    // window's pulse (bucket N's last value), so a value it makes is late.
+    bool underPulse { false };
   };
 
   // ENC-1851: the bound recorded for `spec`, or the default (cap only).
