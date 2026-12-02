@@ -82,10 +82,9 @@ public:
 private:
   // ENC-1869: the store's handle on this clock (held weakly there). It
   // outlives nothing: the destructor detaches it before the sampler goes.
-  class Watcher;
   void onSampledWrite(std::int64_t eventTimeNs);
   void countLateDrop(const std::string& symbol, std::int64_t eventTimeNs);
-  std::shared_ptr<Watcher> watcher_;
+  std::shared_ptr<eventtime::SampledWriteWatcher> watcher_;
 
   const std::int64_t periodMs_;
   const std::shared_ptr<INode> child_;

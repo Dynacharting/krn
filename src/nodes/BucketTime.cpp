@@ -8,25 +8,8 @@
 
 namespace krn {
 
-// ENC-1869. The store calls it on the writer's thread with its own lock
-// released. `owner_` is cleared under `mx_` by the destructor, which therefore
-// waits out a call in flight.
-class BucketTime::Watcher final : public AsOfWatcher {
-public:
-  explicit Watcher(BucketTime* owner) : owner_(owner) {}
-  void onVersionWritten(std::int64_t eventTimeNs) override {
-    std::lock_guard<std::mutex> lk(mx_);
-    if (owner_) owner_->onSampledWrite(eventTimeNs);
-  }
-  void detach() noexcept {
-    std::lock_guard<std::mutex> lk(mx_);
-    owner_ = nullptr;
-  }
-private:
-  std::mutex mx_;
-  BucketTime* owner_;
-};
-
+// ENC-1869. The watcher (`eventtime::SampledWriteWatcher`) is detached by the
+// destructor, which therefore waits out a call in flight.
 BucketTime::~BucketTime() {
   if (watcher_) watcher_->detach();
 }
@@ -81,7 +64,8 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
   // of the oldest bar it may still re-send), not from the read key's own
   // newest version, which may run ahead of the clock by any amount.
   if (childSamplesAtClock_) {
-    watcher_ = std::make_shared<Watcher>(this);
+    watcher_ = std::make_shared<eventtime::SampledWriteWatcher>(
+        [this](std::int64_t eventTimeNs) { onSampledWrite(eventTimeNs); });
     auto floor = std::make_shared<AsOfFloor>();
     sampler_.setFloor(floor);
     try {
