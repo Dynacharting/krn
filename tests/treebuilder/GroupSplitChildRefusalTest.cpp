@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <variant>
 #include <vector>
@@ -243,7 +244,7 @@ TEST_P(GroupSplitChildRefusal, RefusedAtBuildWithTheSameMessageAsOutside) {
       << c.name << ": " << outside.error;
 
   const Built inside = build(request(inGroupSplit(c.node)));
-  EXPECT_EQ(inside.error, outside.error)
+  EXPECT_EQ(withoutSplitPath(inside.error), outside.error)
       << c.name << ": inside a GroupSplit child the shape "
       << (inside.error.empty() ? "BUILT (no error; " +
                                      std::to_string(inside.sinkValues) +

@@ -1741,8 +1741,9 @@ namespace {
 // ingress thread — the inline-the-DAG design `INode::samplesAtClock`'s
 // adjacency rule exists to refuse — so the tree is refused instead.
 //
-// The refusal has its own type so the GroupSplit probe, which swallows a
-// child that does not build, can still surface it at build time.
+// The refusal has its own type so it reads as one at the throw sites. (The
+// GroupSplit probe used to re-throw only this type; since ENC-1863 it
+// re-throws every build error — see `probeChildClock`.)
 class LookAheadRefused final : public std::invalid_argument {
 public:
   using std::invalid_argument::invalid_argument;
@@ -2036,13 +2037,31 @@ private:
 // built from the same JSON and has the same shape, so build ONE in a sandbox —
 // its own store, a pool-less Dispatcher of its own, no strand — ask it, and
 // shut it down. Nothing it builds touches the request's store, Dispatcher or
-// downstream (`ProbeDownstream`). A child that does not build probes as "not a
-// hop", which is what it was before; the real build for a key then throws
-// where it always did.
+// downstream (`ProbeDownstream`).
+//
+// ENC-1863 (chart-fill SPEC §2.7 B, D-o): A CHILD THAT DOES NOT BUILD REFUSES
+// THE SPLIT, WITH THE CHILD'S OWN MESSAGE. The per-key build runs later, at
+// the clock, where a throw is logged and binds nothing
+// (`src/nodes/GroupSplit.cpp`): the client gets no error and the key emits
+// nothing. The probe used to re-throw only the look-ahead refusals and
+// swallow the rest, so a bad `latenessMs` (B1, B2), a timer on a timer's bind
+// path (B3), a bad `by`, a wrong arity or an unknown node type in a child all
+// built silently. Every key's child is built from the same JSON, so a child
+// that cannot build here cannot build for any key — the only input the probe
+// does not share with a per-key build is the key itself, and the probe stands
+// a placeholder in for a blank one (below) so a child that reads its key from
+// the split is not refused for having none. The sandbox (its own store, a
+// pool-less Dispatcher, no strand) is not an input any builder refuses on.
 krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpec,
                                             const std::string&          defaultStreamKey,
                                             const krn::tree::Deps&      deps,
                                             std::shared_ptr<krn::INode> downstream) {
+  // A per-key build uses the arriving value's symbol, falling back to the
+  // default only for an empty one. With no default in scope (a `buildOne` with
+  // an empty key) the probe still needs a key, or a child `Listener` with no
+  // `streamKey` would refuse here and build fine for every real key.
+  const std::string probeKey =
+    blank(defaultStreamKey) ? std::string("<GroupSplit probe>") : defaultStreamKey;
   krn::AtomicStore probeStore;
   krn::Dispatcher  probeDisp(/*threadPool=*/nullptr, &probeStore);
   krn::tree::Deps probeDeps = deps;
@@ -2061,16 +2080,13 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
 
   krn::GroupSplit::ChildClock out;
   std::shared_ptr<krn::INode> probe;
-  try {
-    probe = krn::tree::buildOne(childSpec, defaultStreamKey, probeDeps,
-                                std::make_shared<ProbeDownstream>(downstream));
-  } catch (const LookAheadRefused&) {
-    // ENC-1852: every key's child would be refused the same way, at run time,
-    // where nothing reports it. Refuse the split at build instead.
-    throw;
-  } catch (...) {
-    return out;
-  }
+  // ENC-1852, ENC-1863: every key's child would be refused the same way, at
+  // run time, where nothing reports it. Refuse the split at build instead —
+  // any error, not only a look-ahead one. A failed probe leaves nothing in the
+  // request's census or hand-out marks (they are merged only below), and what
+  // it subscribed is on its own Dispatcher, gone with this frame.
+  probe = krn::tree::buildOne(childSpec, probeKey, probeDeps,
+                              std::make_shared<ProbeDownstream>(downstream));
   if (probe) {
     out.samplesAtClock    = probe->samplesAtClock();
     out.bindAdvancesClock = probe->bindAdvancesClock();
