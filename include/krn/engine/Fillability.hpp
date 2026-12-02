@@ -29,8 +29,11 @@ namespace krn::engine {
 //      reads more than one stream depends on multi-symbol interleaving and is
 //      refused (D-o). A tree that reads any key under a namespace a plugin
 //      marked not replayable (`AtomicProviderRegistry::markNotReplayable`,
-//      ENC-1865) is refused, naming that key prefix. Each refusal names its
-//      culprit.
+//      ENC-1865) is refused, naming that key prefix. An atomic provider counts
+//      as replayable only when it is declared replayable AND registered an
+//      as-of lookup (`AtomicProviderRegistry::AsOfProviderFn`, ENC-1892);
+//      without one a bar reads its newest state, which is look-ahead. Each
+//      refusal names its culprit.
 //   2. How much warm-up does it need? The declared depths, summed (D-p).
 //
 // It walks the request's JSON generically: every object with a string `type`
