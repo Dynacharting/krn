@@ -1246,12 +1246,12 @@ std::shared_ptr<krn::INode> buildOne(const rapidjson::Value&      spec,
 // -------- Public API: buildNode / buildSimple / buildForRequest --------
 //
 
-std::size_t historyKeysFor(const Deps& deps, const rapidjson::Value& spec) {
+HistoryBound historyBoundFor(const Deps& deps, const rapidjson::Value& spec) {
   if (deps.historyBounds) {
     auto it = deps.historyBounds->find(&spec);
     if (it != deps.historyBounds->end()) return it->second;
   }
-  return krn::kMaxHistoryKeys;
+  return {};
 }
 
 // ENC-1851: `copy` is a deep copy of `orig` (rapidjson keeps member order), so
@@ -1782,6 +1782,8 @@ void registerBuiltinNodeTypes() {
         out.mayKeys      = in.mayKeys;
         out.reach        = in.reach;          // ENC-1851, with mayKeys
         out.reachUnknown = in.reachUnknown;
+        out.reachFrom    = in.reachFrom;
+        out.skewed       = in.skewed;
         out.refTags      = in.refTags;
         return out;
       });
@@ -1827,9 +1829,13 @@ void registerBuiltinNodeTypes() {
     // keeping one value per key refuses it. A keyed branch beside a keyless
     // one is SOMETIMES keyed, which is enough. A Switch routes each value to
     // one case, so it passes null.
-    auto arrayBranches = [](const char* member, const char* memberwiseType) {
-      return [member, memberwiseType](const rapidjson::Value& v, const KeyFlowState& in,
-                                      KeyFlowContext& ctx, const std::string& path) {
+    // ENC-1851: `boundType` names a join that keeps per-bucket history over
+    // these branches (its inputs), bounded by their reach.
+    auto arrayBranches = [](const char* member, const char* memberwiseType,
+                            const char* boundType = nullptr) {
+      return [member, memberwiseType, boundType](
+                 const rapidjson::Value& v, const KeyFlowState& in,
+                 KeyFlowContext& ctx, const std::string& path) {
         Branches b;
         auto m = v.FindMember(member);
         if (m != v.MemberEnd() && m->value.IsArray()) {
@@ -1845,6 +1851,11 @@ void registerBuiltinNodeTypes() {
             b.emplace_back(path + ".default", ctx.flow(d->value, in, path + ".default"));
         }
         KeyFlowState out = ctx.merge(b);
+        if (boundType) {
+          std::vector<KeyFlowState> inputs;
+          for (const auto& br : b) inputs.push_back(br.second);
+          ctx.boundHistory(v, out, inputs, boundType, path);
+        }
         if (memberwiseType && b.size() >= 2) {
           bool keyed = false;
           for (const auto& br : b) keyed = keyed || !br.second.mayKeys.empty();
@@ -1874,16 +1885,10 @@ void registerBuiltinNodeTypes() {
     };
     NodeTypeRegistry::declareKeyFlow("Tee", arrayBranches("outputs", "Tee"));
     NodeTypeRegistry::declareKeyFlow("Switch", arrayBranches("cases", nullptr));
-    // ENC-1851: an Aggregate keeps one tuple per bucket key for re-sends, so
-    // its kept keys are bounded by the lateness its inputs reach it with.
+    // ENC-1851: an Aggregate keeps one tuple per bucket key for re-sends,
+    // bounded by the lateness its inputs reach it with.
     NodeTypeRegistry::declareKeyFlow("Aggregate",
-      [inner = arrayBranches("inputs", "Aggregate")](
-          const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
-          const std::string& path) {
-        KeyFlowState out = inner(v, in, ctx, path);
-        ctx.boundHistory(v, out, /*keyedOnly=*/true, "Aggregate", path);
-        return out;
-      });
+                                     arrayBranches("inputs", "Aggregate", "Aggregate"));
 
     // ENC-1840 — the nodes that keep ONE contribution per bucket key (chart-
     // fill D-g: a re-sent bucket replaces its earlier view) refuse member-wise
@@ -1901,7 +1906,7 @@ void registerBuiltinNodeTypes() {
       [](const rapidjson::Value& v, const KeyFlowState& in, KeyFlowContext& ctx,
          const std::string& path) {
         KeyFlowContext::refuseMemberwise(in, "Worker", path);
-        ctx.boundHistory(v, in, /*keyedOnly=*/false, "Worker", path);   // ENC-1851
+        ctx.boundHistory(v, in, {}, "Worker", path);   // ENC-1851
         return in;
       });
 
@@ -1920,7 +1925,9 @@ void registerBuiltinNodeTypes() {
         // false). A field that is ITSELF member-wise still is: the Pack emits
         // one record per member, all under one key, so the mark is kept.
         KeyFlowState out = ctx.merge(b, /*refsMeet=*/false);
-        ctx.boundHistory(v, out, /*keyedOnly=*/true, "Pack", path);   // ENC-1851
+        std::vector<KeyFlowState> inputs;                              // ENC-1851
+        for (const auto& br : b) inputs.push_back(br.second);
+        ctx.boundHistory(v, out, inputs, "Pack", path);
         return out;
       });
 
@@ -2008,7 +2015,7 @@ void registerBuiltinNodeTypes() {
         -> std::shared_ptr<INode> {
       auto fn = fnFromName(v);
       return std::make_shared<Worker>(std::move(fn), downstream,
-                                      tree::historyKeysFor(deps, v));   // ENC-1851
+                                      tree::historyBoundFor(deps, v).maxKeys);   // ENC-1851
     });
 
   NodeTypeRegistry::registerNodeType("Aggregate",
@@ -2082,7 +2089,7 @@ void registerBuiltinNodeTypes() {
       // include/krn/nodes/JoinBy.hpp.
       auto agg = std::make_shared<Aggregate>(arity, downstream, by,
                                              defaultStreamKey,
-                                             tree::historyKeysFor(deps, v));   // ENC-1851
+                                             tree::historyBoundFor(deps, v).inputReachMs);   // ENC-1851
 
       // ENC-1291: a throw on input N must not strand inputs 0..N-1. See
       // SubBuildUnwind above.
@@ -2272,7 +2279,7 @@ void registerBuiltinNodeTypes() {
       // ENC-1720 (D13): the request's declared emit policy, carried in Deps.
       auto pack = std::make_shared<Pack>(names, downstream, by,
                                          defaultStreamKey, deps.emit,
-                                         tree::historyKeysFor(deps, v));   // ENC-1851
+                                         tree::historyBoundFor(deps, v).inputReachMs);   // ENC-1851
 
       SubBuildUnwind unwind;          // ENC-1291, same hole as Aggregate's
       unwind.keep(pack);

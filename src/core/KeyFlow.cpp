@@ -175,6 +175,7 @@ KeyFlowState KeyFlowContext::declared(const rapidjson::Value& spec,
     }
     addReach(out.reach, {{k.grid->i64, declaredLatenessNs(spec, k.grid->i64)}});
   }
+  if (!out.reach.empty() || out.reachUnknown) out.reachFrom = {path};
   return out;
 }
 
@@ -248,12 +249,18 @@ KeyFlowState KeyFlowContext::merge(
   std::vector<OutputKey> mayKeys;
   std::vector<KeyFlowState::Reach> reach;
   bool reachUnknown = false;
+  bool skewed = false;
+  std::vector<std::string> reachFrom;
   std::vector<std::string> refTags;
   for (const auto& b : branches) {
     if (memberwiseAt.empty()) memberwiseAt = b.second.memberwiseAt;
     addUnique(mayKeys, b.second.mayKeys);
     addReach(reach, b.second.reach);             // ENC-1851
     reachUnknown = reachUnknown || b.second.reachUnknown;
+    skewed       = skewed || b.second.skewed;
+    for (const auto& f : b.second.reachFrom)
+      if (std::find(reachFrom.begin(), reachFrom.end(), f) == reachFrom.end())
+        reachFrom.push_back(f);
     for (const auto& t : b.second.refTags) {
       if (std::find(refTags.begin(), refTags.end(), t) == refTags.end()) {
         refTags.push_back(t);
@@ -267,45 +274,78 @@ KeyFlowState KeyFlowContext::merge(
   out.mayKeys      = std::move(mayKeys);
   out.reach        = std::move(reach);
   out.reachUnknown = reachUnknown;
+  // Two different bucketing nodes reach one output: they advance separately.
+  out.skewed       = skewed || reachFrom.size() > 1;
+  out.reachFrom    = std::move(reachFrom);
   out.refTags      = std::move(refTags);
   return out;
 }
 
-std::size_t KeyFlowContext::boundHistory(const rapidjson::Value& spec,
-                                         const KeyFlowState& in, bool keyedOnly,
-                                         const std::string& type,
-                                         const std::string& path) {
+namespace {
+
+// ENC-1851: one input's reach in ms of event time (lateness + period, the
+// widest over its grids), or kNeverKeyed / kReachUnknown.
+std::int64_t inputReachMs(const KeyFlowState& in) {
+  if (in.reachUnknown || in.skewed) return kReachUnknown;
+  if (in.reach.empty()) return in.mayKeys.empty() ? kNeverKeyed : kReachUnknown;
+  std::int64_t ms = 0;
+  for (const auto& r : in.reach)
+    ms = std::max(ms, (r.latenessNs + r.gridNs + 999'999) / 1'000'000);
+  return ms;
+}
+
+} // namespace
+
+void KeyFlowContext::boundHistory(const rapidjson::Value& spec,
+                                  const KeyFlowState& in,
+                                  const std::vector<KeyFlowState>& inputs,
+                                  const std::string& type,
+                                  const std::string& path) {
+  // The refusal: what the declared lateness alone needs, in buckets.
   std::size_t keys = 0;
-  if (in.reachUnknown || (!keyedOnly && in.keys.empty() && !in.mayKeys.empty())) {
-    // Not computable in keys: a gridless event-time key, or a Worker whose
-    // input is only sometimes keyed (its unkeyed entries sit between the keyed
-    // ones). Such an output reports no keys and is unfillable (ENC-1763), so
-    // there is no fill to diverge from: it keeps the cap, as before ENC-1851.
-    keys = kMaxHistoryKeys;
+  for (const auto& r : in.reach) {
+    // The grid slots from the bucket of (latest - lateness) to the bucket of
+    // the latest event time, inclusive: at most ceil(lateness/period) + 1.
+    const std::int64_t slots = (r.latenessNs + r.gridNs - 1) / r.gridNs + 1;
+    if (slots > static_cast<std::int64_t>(kMaxHistoryKeys - keys))
+      throw std::runtime_error(
+        "buildForRequest: " + type + " at " + path + " keeps per-bucket history "
+        "for re-sent buckets, and the declared lateness upstream of it (" +
+        std::to_string(r.latenessNs / 1'000'000) + " ms on a " +
+        std::to_string(r.gridNs / 1'000'000) + " ms grid" +
+        (keys ? ", plus the other grids reaching it" : "") +
+        ") needs more than " + std::to_string(kMaxHistoryKeys) + " buckets of it "
+        "(ceil(latenessMs / period) + 1 per grid). Live would have to drop late "
+        "values a history fill keeps (chart-fill SPEC: history = live), so the "
+        "tree is refused rather than approximated (ENC-1851): declare a smaller "
+        "'latenessMs' or a longer period");
+    keys += static_cast<std::size_t>(slots);
+  }
+
+  HistoryBound b;
+  if (inputs.empty()) {
+    // A Worker: a bound in keyed entries exists only for an input that is
+    // reliably keyed, of known reach, and from inputs that move together.
+    const bool sometimesKeyed = in.keys.empty() && !in.mayKeys.empty();
+    b.maxKeys = (in.reachUnknown || in.skewed || sometimesKeyed)
+                  ? kMaxHistoryKeys : std::max<std::size_t>(keys, 1);
   } else {
-    for (const auto& r : in.reach) {
-      // The grid slots from the bucket of (latest - lateness) to the bucket of
-      // the latest event time, inclusive: at most ceil(lateness/period) + 1.
-      const std::int64_t slots = (r.latenessNs + r.gridNs - 1) / r.gridNs + 1;
-      if (slots > static_cast<std::int64_t>(kMaxHistoryKeys - keys))
-        throw std::runtime_error(
-          "buildForRequest: " + type + " at " + path + " keeps per-bucket history "
-          "for re-sent buckets, and the declared lateness upstream of it (" +
-          std::to_string(r.latenessNs / 1'000'000) + " ms on a " +
-          std::to_string(r.gridNs / 1'000'000) + " ms grid" +
-          (keys ? ", plus the other grids reaching it" : "") +
-          ") needs more than " + std::to_string(kMaxHistoryKeys) + " buckets of it "
-          "(ceil(latenessMs / period) + 1 per grid). Live would have to drop late "
-          "values a history fill keeps (chart-fill SPEC: history = live), so the "
-          "tree is refused rather than approximated (ENC-1851): declare a smaller "
-          "'latenessMs' or a longer period");
-      keys += static_cast<std::size_t>(slots);
+    b.maxKeys = std::max<std::size_t>(keys, 1);
+    b.inputReachMs.reserve(inputs.size());
+    for (const auto& i : inputs) b.inputReachMs.push_back(inputReachMs(i));
+  }
+
+  auto [it, inserted] = bounds_.try_emplace(&spec, b);
+  if (!inserted) {   // flowed twice: keep the wider of each
+    auto& h = it->second;
+    h.maxKeys = std::max(h.maxKeys, b.maxKeys);
+    if (h.inputReachMs.size() != b.inputReachMs.size()) {
+      h.inputReachMs.assign(b.inputReachMs.size(), kReachUnknown);
+    } else {
+      for (std::size_t i = 0; i < b.inputReachMs.size(); ++i)
+        h.inputReachMs[i] = std::max(h.inputReachMs[i], b.inputReachMs[i]);
     }
   }
-  if (keys == 0) keys = 1;   // nothing keyed reaches it: the bound never binds
-  auto& b = bounds_[&spec];
-  b = std::max(b, keys);
-  return keys;
 }
 
 void KeyFlowContext::enterScope(const rapidjson::Value& bindings,
