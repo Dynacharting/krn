@@ -1148,6 +1148,9 @@ class RefStub final : public krn::INode {
 public:
   void onValue(const krn::StreamValue&) override {}
   void shutdown() noexcept override {}
+  // ENC-1854: a value handed to the stub is dropped; the producer marks what
+  // the binding hands on.
+  bool withholdsValue() const noexcept override { return true; }
 };
 
 } // namespace
@@ -1356,6 +1359,9 @@ Deps feeding(const Deps& d, const std::shared_ptr<krn::INode>& next) {
   Deps out = d;
   out.afterDownstreamReads = d.downstreamReads;
   out.downstreamReads      = d.downstreamReads || readsWhenHanded(next);
+  // ENC-1854: what the earlier stage hands `next` reaches the downstream only
+  // through `next`; when `next` withholds it (a window), not as itself.
+  if (next && next->withholdsValue()) out.handOut = std::make_shared<HandOut>();
   return out;
 }
 
@@ -1759,31 +1765,62 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
 //     N's last value, so the join is refused.
 //
 // THE CENSUS — every node type the registry holds (`registerBuiltinNodeTypes`
-// below; the reference plugin registers none), by whether it hands a value
-// on at a later clock than the one that produced it:
+// below; the reference plugin registers none). For each: does it make a
+// value LATE, does it ORIGINATE current values, and does it withhold a value
+// handed to it (`INode::withholdsValue`)?
 //
-//   BucketTime, Interval    LATE  — a bucket's pulse is handed on when a later
-//                                   value moves the clock (marks `handOut`)
-//   TumblingWindow          LATE  — bucket N is handed on at N+1's first value
-//   Listener                now   — the tick's own value, at the tick
-//   AtomicAccessor          now   — the store as of the clock that binds/hands it
-//   Worker, Expr, Filter,   now   — push: computed from the value handed in,
-//   Field, VectorReducer            handed on at once (a re-sent bucket keeps
-//                                   its own key and is handed on at once)
-//   Chain, Tee, Switch,     —     — pass-through: the value keeps its time;
-//   GroupSplit, SymbolSplit,        they copy `Deps`, so their subtree marks
-//   Ref                             the same `handOut` (a Ref: its consumer's)
-//   Aggregate, Pack         join  — the rule's subject; its output is late iff
-//                                   an input is (each input's mark feeds it)
-//   Let                     —     — joins nothing itself; a producer feeds the
-//                                   marks of its Refs
+//   BucketTime, Interval  LATE: marks its handOut. Withholds (the value only
+//                         moves its clock). Its child is driven by its pulse:
+//                         built `underPulse`.
+//   TumblingWindow        LATE: marks its handOut. Withholds (bucket N waits
+//                         for N+1's first value).
+//   Listener              ORIGINATES current values (its own clock's ticks):
+//                         marks its handOut current, even inside a window's
+//                         child, where its values bypass the pulse.
+//   AtomicAccessor        current at the clock that binds or hands it; marked
+//                         by whichever fan-in/Let clocks it (or by being after
+//                         a Listener stage, which marks that stage's handOut).
+//   Worker, Expr, Filter, push: hand on, at once, what they are handed (a
+//   Field, VectorReducer  re-sent bucket keeps its own key); no mark, no
+//                         withholding — the conservative default.
+//   Chain                 pass-through; withholds iff its head does; a stage
+//                         feeding a withholding stage gets a dead handOut.
+//   Tee, Switch           pass-through; withhold iff every branch does.
+//   GroupSplit,           pass-through; withholds iff the probed child does
+//   SymbolSplit           (or the value is never delivered to it).
+//   Ref                   its stub drops the value (withholds); its consumer
+//                         is fed by the producer, whose handOut feeds the
+//                         consumer's.
+//   Aggregate, Pack       JOIN — this rule's subject. Each input gets a mark
+//                         feeding the join's (a join over a late input hands on
+//                         late); each input its clock drives is marked current
+//                         (late under a pulse) unless its head withholds.
+//                         Their clock fan-out withholds.
+//   Let                   joins nothing itself; marks each producer and the
+//                         body the way a fan-in marks a clocked input.
 //
-// Joins of LATE inputs only are untouched (the canonical form
-// `Pack{b: BucketTime{child AA qty}, a: BucketTime{child AA px}}`), as are
-// joins of CURRENT inputs only, and a join inside a window's child (its inputs
-// are all read at the pulse).
+// A join over late inputs only is untouched (the canonical form
+// `Pack{b: BucketTime{child AA qty}, a: BucketTime{child AA px}}`), as is one
+// over current inputs only, and a join inside a window's child whose inputs are
+// all read at the pulse. Not this rule: two windows of different grids in one
+// tree (`resolveOutputKeys`), and a window re-firing a closed bucket for a
+// straggler, which samples the store as it is at the straggler.
 void markHandsOutLate(const krn::tree::Deps& deps) {
   if (deps.handOut) deps.handOut->markLate();
+}
+
+void markHandsOutCurrent(const krn::tree::Deps& deps) {
+  if (deps.handOut) deps.handOut->markCurrent();
+}
+
+// `head` was built with `deps` and is driven by a fan-in's (or a Let's)
+// clock: unless it withholds the clock value, it hands something on at that
+// clock — current, or late under a window's pulse.
+void markClockDriven(const krn::tree::Deps& deps,
+                     const std::shared_ptr<krn::INode>& head) {
+  if (!head || head->withholdsValue()) return;
+  if (deps.underPulse) markHandsOutLate(deps);
+  else                 markHandsOutCurrent(deps);
 }
 
 // The `Deps` for one input of a fan-in: a fresh mark that feeds the fan-in's.
@@ -1795,23 +1832,31 @@ krn::tree::Deps joinInputDeps(const krn::tree::Deps& deps) {
 }
 
 void checkJoin(const krn::tree::JoinCensus::Join& j) {
+  if (j.inputs.size() < 2) return;   // one input: nothing to pair
   const std::string* late = nullptr;
   const std::string* now  = nullptr;
   for (const auto& [name, mark] : j.inputs) {
-    if (mark && mark->late) { if (!late) late = &name; }
-    else if (!now) now = &name;
+    if (!mark) continue;
+    if (mark->late && !late)    late = &name;
+    if (mark->current && !now)  now  = &name;
   }
   if (!late || !now) return;
-  throw LookAheadRefused(j.type + ": input '" + *late + "' is handed on by a "
-    "window ('BucketTime', 'Interval' or 'TumblingWindow'), which hands bucket "
-    "N on when a later value — the next bucket's first — moves its clock, but "
-    "input '" + *now + "' is not: it is read at the clock that delivers it (a "
-    "store read, the clock value, a Listener's own value or a Let binding). "
-    "The join would pair bar N with a value from after N, in at least one "
-    "order of its inputs (look-ahead, chart-fill D-f). Put every input of the "
-    "join under its own window of the same period — e.g. Pack{a: BucketTime"
-    "{child: AtomicAccessor px}, b: BucketTime{child: AtomicAccessor qty}} — "
-    "or put the whole join inside one window's child (ENC-1854).");
+  const std::string where = (late == now)
+    ? "input '" + *late + "' receives both"
+    : "input '" + *late + "' is handed on by a window and input '" + *now +
+      "' is not";
+  throw LookAheadRefused(j.type + ": " + where + ". A window ('BucketTime', "
+    "'Interval' or 'TumblingWindow') hands bucket N on when a later value — "
+    "the next bucket's first — moves its clock; a value that reaches the join "
+    "without passing through a window (a store read, the clock value, a "
+    "Listener's own value, a Let binding, including one inside a window's "
+    "child) belongs to the clock that delivers it. The join would pair bar N "
+    "with a value from after N, in at least one order of its inputs "
+    "(look-ahead, chart-fill D-f). Put every input of the join under its own "
+    "window of the same period — e.g. Pack{a: BucketTime{child: "
+    "AtomicAccessor px}, b: BucketTime{child: AtomicAccessor qty}} — or put "
+    "the whole join inside one window's child with store reads only "
+    "(ENC-1854).");
 }
 
 void checkJoins(const krn::tree::JoinCensus& c) {
@@ -1926,6 +1971,9 @@ void registerBuiltinNodeTypes() {
                                            deps.pool, deps.dispatcher,
                                            deps.strand);
       sp->start();
+      // ENC-1854: its values are its own clock's, current wherever it sits —
+      // inside a window's child too, where they bypass the pulse.
+      markHandsOutCurrent(deps);
       return sp;
     });
 
@@ -1946,8 +1994,11 @@ void registerBuiltinNodeTypes() {
         throw std::runtime_error("Interval: 'ms' exceeds maximum (3600000)");
 
       auto child = downstream;
-      if (v.HasMember("child"))
-        child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
+      if (v.HasMember("child")) {
+        tree::Deps childDeps = deps;
+        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
+        child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
+      }
 
       // ENC-1761 (chart-fill D-f): no timer thread and no pool. The upstream's
       // values carry the event time that moves this Interval's clock.
@@ -1985,8 +2036,11 @@ void registerBuiltinNodeTypes() {
       const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
 
       auto child = downstream;
-      if (v.HasMember("child"))
-        child = tree::buildOne(v["child"], defaultStreamKey, deps, downstream);
+      if (v.HasMember("child")) {
+        tree::Deps childDeps = deps;
+        childDeps.underPulse = true;   // ENC-1854: driven by this timer's pulse
+        child = tree::buildOne(v["child"], defaultStreamKey, childDeps, downstream);
+      }
 
       // The constructor refuses a timer on its bind path (ENC-1761), and a
       // reader behind its clock is refused here (ENC-1850). The child is
@@ -2384,7 +2438,10 @@ void registerBuiltinNodeTypes() {
         // friends) has no clock of its own; the request's head Listener is it.
         // An input that carries a Listener is already Dispatcher-driven and
         // must NOT be driven a second time.
-        if (!declaredInputIsSelfClocked(it)) clockTargets.emplace_back(inHead);
+        if (!declaredInputIsSelfClocked(it)) {
+          clockTargets.emplace_back(inHead);
+          markClockDriven(inDeps, inHead);   // ENC-1854
+        }
         unwind.keep(inHead);
         roots.push_back(std::move(inHead));
       }
@@ -2569,7 +2626,10 @@ void registerBuiltinNodeTypes() {
         join.inputs.emplace_back(std::string("fields.") + it->name.GetString(),
                                  inDeps.handOut);
         auto inHead = tree::buildOne(it->value, defaultStreamKey, inDeps, port);
-        if (!declaredInputIsSelfClocked(it->value)) clockTargets.emplace_back(inHead);
+        if (!declaredInputIsSelfClocked(it->value)) {
+          clockTargets.emplace_back(inHead);
+          markClockDriven(inDeps, inHead);   // ENC-1854
+        }
         unwind.keep(inHead);
         roots.push_back(std::move(inHead));
       }
@@ -2768,8 +2828,10 @@ void registerBuiltinNodeTypes() {
 
         auto prodHead =
           tree::buildOne(bindings[name.c_str()], defaultStreamKey, prodDeps, sink);
-        if (!declaredInputIsSelfClocked(bindings[name.c_str()]))
+        if (!declaredInputIsSelfClocked(bindings[name.c_str()])) {
           clockTargets.emplace_back(prodHead);
+          markClockDriven(prodDeps, prodHead);   // ENC-1854
+        }
         unwind.keep(prodHead);
         roots.push_back(prodHead);
       }
@@ -2777,7 +2839,10 @@ void registerBuiltinNodeTypes() {
       // The body is a declared input head too — it is the branch that reaches
       // `downstream`, so a body with no Listener of its own is exactly what the
       // head Listener is there to drive.
-      if (!declaredInputIsSelfClocked(v["body"])) clockTargets.emplace_back(bodyHead);
+      if (!declaredInputIsSelfClocked(v["body"])) {
+        clockTargets.emplace_back(bodyHead);
+        markClockDriven(bodyDeps, bodyHead);   // ENC-1854
+      }
       roots.push_back(bodyHead);
 
       if (ownCensus) checkJoins(*ownCensus);   // ENC-1854; may refuse (unwinds)
