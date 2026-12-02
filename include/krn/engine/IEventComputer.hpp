@@ -7,13 +7,12 @@
 #include <utility>
 #include <vector>
 
+#include "krn/AtomicStore.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/engine/FieldSource.hpp"
 
 namespace krn {
 struct Event;         // krn/Event.hpp
-class AtomicStore;    // krn/AtomicStore.hpp
-class AsOfWatcher;    // krn/AtomicStore.hpp
 class Dispatcher;     // krn/Dispatcher.hpp
 namespace rt { class ThreadPool; }
 }
@@ -47,7 +46,7 @@ namespace krn::engine {
 //     tick changes the value as of its own time AND every later one. Keep the
 //     inputs in event-time order (a late tick is inserted at its own time,
 //     after equal times), recompute, and write every changed later version
-//     with `setVersions`, back as far as `lookbackNs` says a reader keeps
+//     with `setVersions`, back as far as `retention` says a reader keeps
 //     (see `krn::synthetic::ReferenceComputer`).
 //
 // Event time 0 (the ingress supplied none) makes both untimed, as for raw
