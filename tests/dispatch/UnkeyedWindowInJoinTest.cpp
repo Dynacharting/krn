@@ -358,3 +358,19 @@ TEST(ReviewProbe, All) {
   // 20 Interval in Worker? Worker after Interval
   dump("int->worker", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"Worker","fn":"mean","period":3}]})")));
 }
+TEST(ReviewProbe, More) {
+  const std::string RED = R"(,{"type":"VectorReducer","fn":"last"})";
+  dump("int->TW->last", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"TumblingWindow","periodMs":60000})" + RED + "]}")));
+  dump("TWqty->last", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"TumblingWindow","periodMs":60000})" + RED + "]}")));
+  dump("switch-sel0", request(packAB(R"({"type":"Switch","select":0,"cases":[{"type":"BucketTime","ms":60000,"child":)" + AAqty + "}," + intervalOnRequestClock(60000) + "]}")));
+  dump("let-int-tee-notjoined", request(R"({"type":"Let","bindings":{"q":)" + intervalOnRequestClock(60000) + R"(},"body":{"type":"Tee","outputs":[{"type":"Ref","name":"q"},)" + packAB(R"({"type":"BucketTime","ms":60000,"child":)" + AAqty + "}") + "]}}"));
+  dump("int-child-tw", request(R"({"type":"Interval","ms":60000,"child":{"type":"Pack","fields":{"a":)" + AApx + R"(,"b":{"type":"Chain","stages":[)" + AAqty + R"(,{"type":"TumblingWindow","periodMs":60000})" + RED + "]}}}}"));
+  // two Intervals same clock, different period
+  dump("2int-sameclock-1s60s", request(packAB(intervalOnRequestClock(1000), R"({"type":"Interval","ms":60000,"child":)" + AApx + "}")));
+  // Interval inside Pack inside Interval-of-same? join of Interval output with its own pulse read? via Tee of Interval child
+  dump("aggr-1input-int", R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Aggregate","arity":1,"inputs":[)" + intervalOnQtyClock(1000) + "]}}");
+  // join of a BT and a Pack-inside-Interval (inner join one origin only)
+  dump("bt-beside-int-of-pack", request(packAB(R"({"type":"Interval","ms":60000,"child":{"type":"Pack","fields":{"x":)" + AAqty + "}}}")));
+  // Two Refs to one Interval binding where the Interval is on qty clock and request on px clock
+  dump("2ref-qtyclock", request(R"({"type":"Let","bindings":{"q":)" + intervalOnQtyClock(60000) + R"(},"body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"q"},"b":{"type":"Ref","name":"q"}}}})"));
+}
