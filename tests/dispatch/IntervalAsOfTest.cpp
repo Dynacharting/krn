@@ -200,7 +200,9 @@ TEST(IntervalAsOf, TheFloorBoundsTheHistoryKept) {
   for (std::size_t i = 0; i < l.pulses.size(); ++i)
     EXPECT_EQ(l.pulses[i], (Pulse{std::int64_t(i) * 60'000 + 59'000,
                                   double(std::int64_t(i) * 60'000 + 59'000)}));
-  EXPECT_LE(l.versionsKept, 2u) << "kept back to the clock's floor only";
+  // 3601 versions were written. A write prunes against the floor as it stands
+  // then (one clock value behind), so a handful are kept, never the run.
+  EXPECT_LE(l.versionsKept, 3u) << "kept back to the clock's floor only";
   EXPECT_EQ(l.capDrops, 0u);
 }
 
