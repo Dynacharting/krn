@@ -29,9 +29,12 @@ public:
   // keeps this key's versions back as far as the clock asks.
   // Only an accessor a clock declared to reads as of a time; any other reads
   // the latest arrival, as before. Called at build, before any value.
-  void declareAsOfLookback(std::int64_t lookbackNs) override {
-    if (!store_ || lookbackNs < 0) return;
-    store_->declareLookback(symbol_, field_, lookbackNs);
+  // ENC-1869: and the clock watches the key, so a timed write it never sees
+  // as a clock value still re-samples the bars it changes.
+  void declareAsOfLookback(const AsOfDemand& demand) override {
+    if (!store_ || demand.lookbackNs < 0) return;
+    store_->declareLookback(symbol_, field_, demand.lookbackNs);
+    if (demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
     asOf_.store(true, std::memory_order_release);
   }
   std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {

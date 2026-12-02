@@ -4,8 +4,56 @@
 #include "krn/util/Metrics.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace krn {
+
+// ENC-1869. The store calls it on the writer's thread with its own lock
+// released. `owner_` is cleared under `mx_` by the destructor, which therefore
+// waits out a call in flight.
+class BucketTime::Watcher final : public AsOfWatcher {
+public:
+  explicit Watcher(BucketTime* owner) : owner_(owner) {}
+  void onVersionWritten(std::int64_t eventTimeNs) override {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (owner_) owner_->onSampledWrite(eventTimeNs);
+  }
+  void detach() noexcept {
+    std::lock_guard<std::mutex> lk(mx_);
+    owner_ = nullptr;
+  }
+private:
+  std::mutex mx_;
+  BucketTime* owner_;
+};
+
+BucketTime::~BucketTime() {
+  if (watcher_) watcher_->detach();
+}
+
+// One counter and one warning for every late drop, whichever path found it.
+void BucketTime::countLateDrop(const std::string& symbol, std::int64_t eventTimeNs) {
+  lateDropped_.fetch_add(1, std::memory_order_relaxed);
+  krn::util::MetricRegistry::instance().increment("window.late_dropped");
+  if (!warnedLate_.exchange(true, std::memory_order_relaxed))
+    krn::util::logger().log(krn::util::LogLevel::Warn,
+      "BucketTime: dropping a value older than the declared lateness "
+      "(latenessMs); counted in window.late_dropped",
+      {{"symbol", symbol}, {"eventTimeNs", std::to_string(eventTimeNs)}});
+}
+
+void BucketTime::onSampledWrite(std::int64_t eventTimeNs) {
+  if (stopping_.load(std::memory_order_acquire)) return;
+  std::string err;
+  bool dropped = false;
+  sampler_.onSampledWrite(child_, eventTimeNs, err, &dropped);
+  // ENC-1872: a write whose own bar is no longer kept — the same drop, the
+  // same counter, as a clock value past the bound.
+  if (dropped) countLateDrop("(sampled write)", eventTimeNs);
+  if (!err.empty())
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "BucketTime: child exception re-sampling for a late write", {{"err", err}});
+}
 
 BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
                        bool ownsChild, std::chrono::milliseconds lateness)
@@ -27,9 +75,22 @@ BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> 
   // older than the newest seen minus the lateness (an accepted straggler's
   // own time, or the open bucket's last event), so the pull child must keep
   // that much history to answer as of it.
-  if (childSamplesAtClock_)
-    child_->declareAsOfLookback(
-        (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000);
+  // ENC-1869: and watch what it reads, so a late write the clock never sees
+  // (a quote-only straggler, another symbol's key) still re-samples bars.
+  if (childSamplesAtClock_) {
+    watcher_ = std::make_shared<Watcher>(this);
+    try {
+      child_->declareAsOfLookback(AsOfDemand{
+          (lateness.count() < 0 ? period.count() : lateness.count()) * 1'000'000,
+          watcher_});
+    } catch (...) {
+      // A partial declaration may have handed the watcher to someone who keeps
+      // it strongly (GroupSplit, for children built later). This object never
+      // finishes constructing, so its destructor will not detach: do it here.
+      watcher_->detach();
+      throw;
+    }
+  }
 }
 
 // Same driver as `Interval::bindAtClock`; the one difference is the bucket
@@ -53,17 +114,9 @@ std::function<void()> BucketTime::bindAtClock(const StreamValue& clock) {
   bool dropped = false;
   auto closed = sampler_.onClock(child_, childSamplesAtClock_, clock.eventTimeNs, err,
                                  &dropped);
-  if (dropped) {
-    // ENC-1823: older than the declared lateness — it can no longer be placed
-    // in its own bucket, and it must never be counted in the open one.
-    lateDropped_.fetch_add(1, std::memory_order_relaxed);
-    krn::util::MetricRegistry::instance().increment("window.late_dropped");
-    if (!warnedLate_.exchange(true, std::memory_order_relaxed))
-      krn::util::logger().log(krn::util::LogLevel::Warn,
-        "BucketTime: dropping a value older than the declared lateness "
-        "(latenessMs); counted in window.late_dropped",
-        {{"symbol", clock.symbol}});
-  }
+  // ENC-1823: older than the declared lateness — it can no longer be placed
+  // in its own bucket, and it must never be counted in the open one.
+  if (dropped) countLateDrop(clock.symbol, clock.eventTimeNs);
   if (!err.empty())
     krn::util::logger().log(krn::util::LogLevel::Error,
       "BucketTime::bindAtClock: child exception", {{"err", err}});

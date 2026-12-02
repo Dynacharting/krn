@@ -13,8 +13,9 @@
 // bucket key, the higher watermark winning (DynaCharting's merge, ENC-1784).
 // Live must equal the fill, key for key.
 //
-// Slice 1 covers RAW fields. Builtin atomics, computer writes and providers
-// are ENC-1842, ENC-1843 and ENC-1844; the end-to-end gate is ENC-1845.
+// Slice 1 covers RAW fields. Builtin atomics are ENC-1842
+// (tests/dispatch/AsOfBuiltinTest.cpp); computer writes and providers are
+// ENC-1843 and ENC-1844; the end-to-end gate is ENC-1845.
 
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"

@@ -510,13 +510,13 @@ void Dispatcher::ingest(const std::string& symbol,
 
     passes.push_back(FieldPass{&field, &nodes, raw, std::move(view), {}});
     FieldPass& p = passes.back();
-    if (false) storeAndDeliverBuiltins(symbol, field, p.view, elide, readKeys, eventTimeNs,
+    storeAndDeliverBuiltins(symbol, field, p.view, elide, readKeys, eventTimeNs,
                             BuiltinPhase::Store, &p.results);
   }
 
   for (FieldPass& p : passes) {
     storeAndDeliverBuiltins(symbol, *p.field, p.view, elide, readKeys, eventTimeNs,
-                            BuiltinPhase::Both, nullptr);
+                            BuiltinPhase::Deliver, &p.results);
     const StreamValue out{ symbol, p.raw, 0, eventTimeNs };
     for (auto& node : *p.nodes) {
       deliver(node, out);
