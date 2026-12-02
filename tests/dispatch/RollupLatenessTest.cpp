@@ -274,11 +274,12 @@ TEST(RollupLateness, RawSourceMergedBesideTheReSendsIsRefused) {
   expectRefusedNotDroppedLive(json, skewTicks("ETH", "BTC"), "a raw source merged beside it");
 }
 
-// KNOWN LIMIT (see refuseShortLateness): a rollup below a JOIN of windows is not
-// refused — ENC-1847 builds Pack -> Field -> TumblingWindow on purpose. Its
-// inputs advance separately by a gap nothing declares; pinned so a change to
-// that ruling is deliberate.
-TEST(RollupLateness, RollupBelowAJoinOfWindowsStillBuilds) {
+// ENC-1855 (was the KNOWN LIMIT "RollupBelowAJoinOfWindowsStillBuilds", which
+// ENC-1847 built on purpose): a rollup below a JOIN of windows is refused. The
+// join's inputs advance separately, so the rollup's clock can run ahead of a
+// re-sending input by a gap nothing declares. The live-vs-fill reproduction is
+// JoinReSentBucket.ARollupBelowAJoinOfWindowsDropsLiveWhatAFillKeeps.
+TEST(RollupLateness, RollupBelowAJoinOfWindowsIsRefused) {
   auto windowed = [](const char* field) {
     return std::string(R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":")") +
            field + R"("},{"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
@@ -290,7 +291,9 @@ TEST(RollupLateness, RollupBelowAJoinOfWindowsStillBuilds) {
       R"(}},{"type":"Field","name":"p"},)"
       R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":60000},)"
       R"({"type":"VectorReducer","fn":"sum"}]}})";
-  EXPECT_TRUE(run(json, {}).has_value());
+  std::string why;
+  EXPECT_FALSE(run(json, {}, &why).has_value());
+  EXPECT_NE(why.find("another bucketing node merged with it"), std::string::npos) << why;
 }
 
 // The single-symbol rollup at equal lateness still builds: live == fill.

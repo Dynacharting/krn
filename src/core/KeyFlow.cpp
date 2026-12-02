@@ -205,7 +205,8 @@ void KeyFlowContext::refuseMemberwise(const KeyFlowState& in, const std::string&
     "it when the bucket is re-sent (chart-fill SPEC D-g), so it cannot tell those "
     "values from a re-send and would drop all but the last. Refused rather than "
     "approximated (ENC-1840): join with Pack (one record per bucket) instead, or "
-    "move the bucketing below the join. Liftable once join-correctness SPEC Q5 "
+    "roll up inside each input, before the join (a window below a join of "
+    "windows is refused too, ENC-1855). Liftable once join-correctness SPEC Q5 "
     "delivers a tuple as one unit");
 }
 
@@ -403,15 +404,24 @@ void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
   // nothing declares. Then no lateness here provably accepts the re-send
   // (ENC-1853 review): refuse.
   //
-  // KNOWN LIMIT, not refused here: a rollup below a JOIN of windows (`skewed`,
-  // e.g. Pack -> Field -> TumblingWindow, a shape ENC-1847 builds on purpose).
-  // Its inputs advance separately by the same undeclared gap ENC-1851 names;
-  // whether to refuse it or declare a maximum gap is a follow-up decision.
+  // A rollup below a JOIN of windows (`skewed`, e.g. Pack -> Field ->
+  // TumblingWindow) is refused the same way (ENC-1855): the join's inputs
+  // advance separately, so one input's clock carries this window ahead of the
+  // other's re-sends by a gap nothing declares. Reproduced: a sparse field's
+  // straggler, inside its own window's lateness, is dropped here live while a
+  // fill keeps it. A declared maximum gap between join inputs could lift this
+  // later; until then, refused. Structural, so it also refuses a Pack of two
+  // windows over ONE stream (no real gap): window once in a Let and read it
+  // through Refs instead, which is one origin and builds.
   if (!in.reach.empty()) {
     const char* why = in.perSymbolClocks
         ? "a GroupSplit whose child buckets, one window and one event-time clock per symbol"
         : in.keys.empty()
         ? "a raw source merged beside it (a mid-chain Listener or a keyless branch)"
+        : in.skewed
+        ? "another bucketing node merged with it (a join such as Pack or Aggregate "
+          "of separately-windowed inputs, or branches with windows of their own), "
+          "whose event-time clock advances separately"
         : nullptr;
     if (why)
       throw std::runtime_error(
@@ -421,7 +431,7 @@ void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
         "window by a gap nothing declares, and no 'latenessMs' here is shown to "
         "accept the re-send. Live would drop it (window.late_dropped) while a history "
         "fill, which has no stragglers, keeps it (chart-fill SPEC: history = live). "
-        "Refused rather than approximated (ENC-1853): roll up inside each branch "
+        "Refused rather than approximated (ENC-1853, ENC-1855): roll up inside each branch "
         "(e.g. inside the GroupSplit's child), before the merge, or merge the "
         "source upstream of the first window");
   }

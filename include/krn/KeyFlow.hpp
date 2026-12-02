@@ -101,8 +101,9 @@ struct KeyFlowState {
   // whether values here may come from inputs that advance SEPARATELY in event
   // time: two different bucketing nodes merged (a join's inputs, or branches
   // with windows of their own). Below such a merge a re-send is bounded by the
-  // lateness PLUS the gap between the inputs, which nothing declares; a
-  // bucketing node bounds it again (it drops what is past its own lateness).
+  // lateness PLUS the gap between the inputs, which nothing declares. A
+  // TumblingWindow or BucketTime refuses such an input (ENC-1855: it would
+  // drop live a re-send a fill keeps), so a window never bounds it again.
   std::vector<std::string> reachFrom;
   bool skewed { false };
   // ENC-1851 — values here come from a GroupSplit whose child buckets: ONE
@@ -170,8 +171,8 @@ public:
   // keeps. Refused rather than approximated. The argument needs every value
   // reaching the window to come through that one clock, so it also refuses
   // re-sends arriving beside a GroupSplit's per-symbol windows or a raw source
-  // (`perSymbolClocks`, or reach with no reliable key). A rollup below a join
-  // of windows (`skewed`) is a known limit, not refused (see KeyFlow.cpp).
+  // (`perSymbolClocks`, or reach with no reliable key), and below a join of
+  // windows (`skewed`, ENC-1855): their clocks advance separately too.
   static void refuseShortLateness(const KeyFlowState& in, const rapidjson::Value& spec,
                                   std::int64_t periodNs, const std::string& type,
                                   const std::string& path);
