@@ -125,6 +125,35 @@ public:
     return out;
   }
 
+  // ENC-1843: `createAll`, with each instance's `FillDeclaration::asOfWrites`
+  // (false when undeclared, or when the declaration throws for `cfg`).
+  struct Created {
+    std::unique_ptr<IEventComputer> computer;
+    bool                            asOfWrites { false };
+  };
+  static std::vector<Created>
+  createAllDeclared(std::string_view eventType, const util::Config& cfg) {
+    std::vector<Entry> entries;
+    {
+      std::lock_guard lk(mx());
+      auto it = map().find(std::string(eventType));
+      if (it == map().end()) return {};
+      entries = it->second;
+    }
+    std::vector<Created> out;
+    out.reserve(entries.size());
+    for (auto& e : entries) {
+      auto c = e.factory(cfg);
+      if (!c) continue;
+      bool asOf = false;
+      if (e.fill) {
+        try { asOf = e.fill(cfg).asOfWrites; } catch (...) { asOf = false; }
+      }
+      out.push_back(Created{std::move(c), asOf});
+    }
+    return out;
+  }
+
   static std::size_t factoryCount(std::string_view eventType) {
     std::lock_guard lk(mx());
     auto it = map().find(std::string(eventType));

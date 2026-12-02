@@ -61,7 +61,8 @@ public:
   // ENC-1843: `asOfWrites` is this computer's `FillDeclaration::asOfWrites`
   // (it writes only through `ComputeContext::setAt` / `setVersions`). A
   // computer added without it makes this Dispatcher refuse every as-of
-  // lookback (see `refuseNotAsOfComputers`).
+  // lookback (see `refuseNotAsOfComputers`); added while a lookback is
+  // live, it is refused itself (throws std::logic_error).
   void addComputer(std::unique_ptr<engine::IEventComputer> computer,
                    bool asOfWrites = false);
 
@@ -75,6 +76,12 @@ public:
   // may write any field of any stream, as the fill walk also assumes) and
   // every `addComputer` one — does not declare `asOfWrites`. Undeclared counts
   // as not. The message names each culprit. Refused, never approximated.
+  // The other direction is refused too: while a lookback is live, a computer
+  // that does not declare it is not instantiated for a newly seen event type
+  // (a factory registered after the build; logged at Error) and is refused
+  // by `addComputer`. A `GroupSplit` under the clock builds its per-key
+  // children later, so there the refusal is per key at run time (logged; the
+  // key binds nothing), not at build.
   void refuseNotAsOfComputers(const std::string& streamKey,
                               const std::string& field) const;
 
