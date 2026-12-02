@@ -209,6 +209,19 @@ struct Walk {
           "resolves nothing");
       return;
     }
+    // ENC-1892: declared replayable, but registered with no as-of resolve
+    // (`AtomicProviderRegistry::AsOfProviderFn`). A bar would read its newest
+    // state, not its state as of the bar's event time: look-ahead. The
+    // declaration alone is a convention; the as-of lookup is what makes it
+    // exact. Refused, never approximated (chart-fill SPEC D-p, M6).
+    if (!view.hasAsOf) {
+      refuseComponentOnce(culprit, path,
+          "it is read as '" + key + "' and declares itself replayable but "
+          "implements no as-of lookup (AsOfProviderFn), so a replayed bar "
+          "would read its newest value, not its value as of the bar's event "
+          "time (look-ahead)");
+      return;
+    }
     if (!addL1Sources(d, culprit, path)) return;
     planned += d.depth;
   }
