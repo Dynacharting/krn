@@ -1942,7 +1942,16 @@ void checkJoin(const krn::tree::JoinCensus::Join& j) {
 //
 // What is NOT refused: values from ONE unkeyed window only — a join inside an
 // Interval's child whose inputs all read at its pulse, or two Refs to one
-// Interval binding. They are that window's bucket, together.
+// Interval binding. They are that window's bucket, together. (Pack's
+// combineLatest can still emit one record pairing a field's bucket N with
+// another's N-1 before the second field lands; that is Pack's unkeyed
+// behaviour, not a clock skew, and not this rule.)
+//
+// ACCEPTED OVER-REFUSAL: two Intervals of one period on ONE clock emit what the
+// single-Interval forms above emit, but the check is structural and cannot
+// see that two windows share a clock — on different clocks the same shape
+// reads ahead. Refused all the same; one Interval around the join, or
+// BucketTime for each input, builds.
 [[noreturn]] void throwUnkeyedWindowInJoin(const std::string& type,
                                            const std::string& unkeyed,
                                            const std::string& other) {
