@@ -1,10 +1,16 @@
 #include "krn/nodes/Responder.hpp"
 #include "krn/nodes/InputPort.hpp"
 #include "krn/nodes/Pack.hpp"
+#include "krn/nodes/Field.hpp"
+#include "krn/nodes/VectorReducer.hpp"
+#include "krn/OutputKey.hpp"
 #include "krn/server/RequestKey.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/util/Metrics.hpp"
 #include <gtest/gtest.h>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -225,4 +231,139 @@ TEST(ResponderTest, StragglerReEmitsItsBucketWithAHigherWatermark) {
     EXPECT_DOUBLE_EQ(recField(c.out[5], "c"), 8.0);
     EXPECT_GT(c.out[5].watermarkNs, c.out[1].watermarkNs);
     EXPECT_GT(c.out[5].watermarkNs, c.out[4].watermarkNs);
+}
+
+// ---------------------------------------------------------------------------
+// ENC-1834 (chart-fill SPEC D-m, M8) — the Responder puts every declared
+// key's value on each output, in the declared order and the key's own units,
+// or none at all.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+OutputKey priceKey() {
+    OutputKey k;
+    k.name  = "price";
+    k.dtype = OutputKey::Dtype::Float64;
+    return k;
+}
+
+struct Sink {
+    std::vector<StreamValue> out;
+    Responder::SendFn fn() {
+        return [this](const RequestKey&, const StreamValue& sv) { out.push_back(sv); };
+    }
+};
+
+double missingCount() {
+    auto c = krn::util::MetricRegistry::instance().snapshotCounters();
+    auto it = c.find("responder.key_missing");
+    return it == c.end() ? 0.0 : it->second;
+}
+
+constexpr std::int64_t kT0Ms = 1'789'862'400'000LL;
+
+} // namespace
+
+TEST(ResponderTest, EventTimeKeyValueIsBucketStartInNanoseconds) {
+    Sink s;
+    Responder r(s.fn(), requestKeyInt(1));
+    r.setOutputKeys({OutputKey::eventTimeBucket(60'000)});
+    StreamValue sv{"S", 1.0, kT0Ms, kT0Ms * 1'000'000 + 5};
+    r.onValue(sv);
+    ASSERT_EQ(s.out.size(), 1u);
+    ASSERT_EQ(s.out[0].keys.size(), 1u);
+    EXPECT_EQ(s.out[0].keys[0].name, "time");
+    EXPECT_EQ(s.out[0].keys[0].value, OutputKeyScalar::ofInt64(kT0Ms * 1'000'000));
+}
+
+TEST(ResponderTest, EveryDeclaredKeyIsStampedInDeclaredOrder) {
+    Sink s;
+    Responder r(s.fn(), requestKeyInt(1));
+    // Declared price first: the tuple follows the declaration, not the
+    // order the node stamped them in.
+    r.setOutputKeys({priceKey(), OutputKey::eventTimeBucket(100)});
+    StreamValue sv{"S", 1.0, kT0Ms, 0, 0, {KeyValue{"price", OutputKeyScalar::ofFloat64(101.25)}}};
+    r.onValue(sv);
+    ASSERT_EQ(s.out.size(), 1u);
+    ASSERT_EQ(s.out[0].keys.size(), 2u);
+    EXPECT_EQ(s.out[0].keys[0], (KeyValue{"price", OutputKeyScalar::ofFloat64(101.25)}));
+    EXPECT_EQ(s.out[0].keys[1], (KeyValue{"time", OutputKeyScalar::ofInt64(kT0Ms * 1'000'000)}));
+}
+
+// A node that stamps the event-time key itself is taken at its word.
+TEST(ResponderTest, AStampedEventTimeKeyWinsOverBucketStartMs) {
+    Sink s;
+    Responder r(s.fn(), requestKeyInt(1));
+    r.setOutputKeys({OutputKey::eventTimeBucket(100)});
+    StreamValue sv{"S", 1.0, kT0Ms, 0, 0, {KeyValue{"time", OutputKeyScalar::ofInt64(42)}}};
+    r.onValue(sv);
+    ASSERT_EQ(s.out[0].keys.size(), 1u);
+    EXPECT_EQ(s.out[0].keys[0].value, OutputKeyScalar::ofInt64(42));
+}
+
+// A declared key with no valid value sends NO tuple (never a partial or a
+// made-up one), and counts it. Each case is its own negative control for the
+// tuple the test above proves is sent.
+TEST(ResponderTest, AKeyWithNoValidValueSendsNoKeyValuesAndCounts) {
+    struct Case { const char* what; StreamValue sv; };
+    const Case cases[] = {
+        {"price absent", StreamValue{"S", 1.0, kT0Ms}},
+        {"time absent (no bucket)",
+         StreamValue{"S", 1.0, 0, 0, 0, {KeyValue{"price", OutputKeyScalar::ofFloat64(1.0)}}}},
+        {"price has the wrong dtype",
+         StreamValue{"S", 1.0, kT0Ms, 0, 0, {KeyValue{"price", OutputKeyScalar::ofInt64(1)}}}},
+        {"price is NaN",
+         StreamValue{"S", 1.0, kT0Ms, 0, 0,
+                     {KeyValue{"price", OutputKeyScalar::ofFloat64(std::nan(""))}}}},
+        {"bucketStartMs overflows ns",
+         StreamValue{"S", 1.0, std::numeric_limits<std::int64_t>::max() / 1000, 0, 0,
+                     {KeyValue{"price", OutputKeyScalar::ofFloat64(1.0)}}}},
+    };
+    for (const auto& c : cases) {
+        Sink s;
+        Responder r(s.fn(), requestKeyInt(1));
+        r.setOutputKeys({OutputKey::eventTimeBucket(100), priceKey()});
+        const double before = missingCount();
+        r.onValue(c.sv);
+        ASSERT_EQ(s.out.size(), 1u) << c.what << ": the value itself must still go out";
+        EXPECT_TRUE(s.out[0].keys.empty()) << c.what;
+        EXPECT_EQ(missingCount(), before + 1) << c.what;
+    }
+}
+
+// A tree that declares no keys sends none, even if a node stamped some.
+TEST(ResponderTest, NoDeclaredKeysMeansNoKeyValues) {
+    Sink s;
+    Responder r(s.fn(), requestKeyInt(1));
+    StreamValue sv{"S", 1.0, kT0Ms, 0, 0, {KeyValue{"price", OutputKeyScalar::ofFloat64(1.0)}}};
+    r.onValue(sv);
+    ASSERT_EQ(s.out.size(), 1u);
+    EXPECT_TRUE(s.out[0].keys.empty());
+}
+
+// The one-value transforms carry their input's keys on (SPEC M2: a node that
+// neither buckets nor combines passes its input's keys on).
+TEST(ResponderTest, OneValueTransformsCarryKeysToTheResponder) {
+    const std::vector<KeyValue> keys{KeyValue{"price", OutputKeyScalar::ofFloat64(9.5)}};
+    {
+        Sink s;
+        auto resp = std::make_shared<Responder>(s.fn(), requestKeyInt(1));
+        resp->setOutputKeys({priceKey()});
+        Field f("o", resp);
+        Record rec;
+        recordSet(rec, "o", 1.0);
+        f.onValue(StreamValue{"S", ArgType{rec}, kT0Ms, 0, 0, keys});
+        ASSERT_EQ(s.out.size(), 1u);
+        EXPECT_EQ(s.out[0].keys, keys) << "Field dropped the key";
+    }
+    {
+        Sink s;
+        auto resp = std::make_shared<Responder>(s.fn(), requestKeyInt(1));
+        resp->setOutputKeys({priceKey()});
+        VectorReducer vr([](const std::vector<double>& v) { return v.front(); }, resp);
+        vr.onValue(StreamValue{"S", ArgType{std::vector<double>{3.0}}, kT0Ms, 0, 0, keys});
+        ASSERT_EQ(s.out.size(), 1u);
+        EXPECT_EQ(s.out[0].keys, keys) << "VectorReducer dropped the key";
+    }
 }

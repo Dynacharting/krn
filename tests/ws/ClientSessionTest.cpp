@@ -9,6 +9,9 @@
 #include "krn/ExecutionContext.hpp"
 #include "krn/FunctionRegistry.hpp"
 #include "krn/NodeRegistry.hpp"
+#include "krn/OutputKey.hpp"
+#include "krn/TreeBuilder.hpp"
+#include "krn/engine/NodeTypeRegistry.hpp"
 #include "krn/rt/ThreadPool.hpp"
 #include "krn/server/WebSocketServer.hpp"
 #include "../support/ScopedPipelineOnly.hpp"
@@ -770,6 +773,161 @@ TEST(ClientSessionTest, BucketedSubscriptionAckReportsItsOneEventTimeKey) {
   for (const auto& k : d["keys"].GetArray())
     if (k.HasMember("eventTime") && k["eventTime"].GetBool()) ++eventTimeKeys;
   EXPECT_EQ(eventTimeKeys, 1) << ack;
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// ---------------------------------------------------------------------------
+// ENC-1834 / chart-fill SPEC D-m, M8 — every declared key's VALUE on the
+// update frame, in the ack's key order and the key's own units, as exact JSON
+// integers / full-precision doubles. The whole frame is pinned byte for byte.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A plugin's bucketing node, registered from the test (P0: one builder and
+// one key declaration, nothing else). It buckets each value on a 100 ms
+// event-time grid and on a `price` key, stamping both, as a depth heat map's
+// node would: `price` is the value itself, so the test can choose it.
+class Enc1834DepthNode : public krn::INode {
+public:
+  explicit Enc1834DepthNode(std::shared_ptr<krn::INode> ds) : ds_(std::move(ds)) {}
+  void onValue(const krn::StreamValue& sv) override {
+    krn::StreamValue out = sv;
+    const std::int64_t ms = sv.eventTimeNs / kMsNs;
+    out.bucketStartMs = ms - ms % 100;
+    out.keys = {krn::KeyValue{"price", krn::OutputKeyScalar::ofFloat64(std::get<double>(sv.value))}};
+    if (ds_) ds_->onValue(out);
+  }
+  void shutdown() noexcept override { ds_.reset(); }
+private:
+  std::shared_ptr<krn::INode> ds_;
+};
+
+std::string registerEnc1834Depth() {
+  static std::atomic<int> n{0};
+  const std::string t = "Enc1834Depth" + std::to_string(n.fetch_add(1));
+  krn::engine::NodeTypeRegistry::registerNodeType(t,
+    [](const rapidjson::Value&, const std::string&, const krn::tree::Deps&,
+       std::shared_ptr<krn::INode> downstream) -> std::shared_ptr<krn::INode> {
+      return std::make_shared<Enc1834DepthNode>(std::move(downstream));
+    });
+  krn::engine::NodeTypeRegistry::declareOutputKeys(t, [](const rapidjson::Value&) {
+    krn::OutputKey price;
+    price.name  = "price";
+    price.dtype = krn::OutputKey::Dtype::Float64;
+    price.grid  = krn::OutputKeyScalar::ofFloat64(0.25);
+    return std::vector<krn::OutputKey>{krn::OutputKey::eventTimeBucket(100), price};
+  });
+  return t;
+}
+
+} // namespace
+
+// ACCEPTANCE: a TumblingWindow tree's update frame carries the `time` key's
+// value in ns, equal to the bucket start, as an exact integer.
+TEST(ClientSessionTest, KeyedUpdateFrameCarriesEventTimeKeyInNanoseconds) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"id":"r-kv","streamKey":"KVLIVE","field":"px",)"
+    R"("pipeline":[{"type":"TumblingWindow","periodMs":100},)"
+    R"({"type":"VectorReducer","fn":"max"}]}]})")));
+  ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty());
+
+  sendTick(*srv.dispatcher, "KVLIVE", 7.5, kGridT0Ms + 342);
+  sendTick(*srv.dispatcher, "KVLIVE", 1.0, kGridT0Ms + 401);
+
+  const std::string upd = readUntilType(stream, "update", std::chrono::seconds(3));
+  const std::int64_t startMs = kGridT0Ms + 300;
+  EXPECT_EQ(upd,
+    R"({"type":"update","requestId":"r-kv","streamKey":"KVLIVE","value":7.5,)"
+    R"("bucketStartMs":)" + std::to_string(startMs) +
+    R"(,"watermarkNs":)" + std::to_string((kGridT0Ms + 342) * kMsNs) +
+    R"(,"keyValues":[)" + std::to_string(startMs * kMsNs) + "]}");
+
+  rapidjson::Document d;
+  d.Parse(upd.c_str());
+  ASSERT_FALSE(d.HasParseError()) << upd;
+  ASSERT_TRUE(d["keyValues"].IsArray() && d["keyValues"].Size() == 1u) << upd;
+  ASSERT_TRUE(d["keyValues"][0].IsInt64()) << "the ns key must be an exact integer: " << upd;
+  EXPECT_EQ(d["keyValues"][0].GetInt64(), startMs * kMsNs);
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// ACCEPTANCE: a tree declaring two keys carries both, in the ack's order, each
+// in its own dtype: `time` as INT64 ns, `price` as a full-precision double.
+TEST(ClientSessionTest, KeyedUpdateFrameCarriesEveryDeclaredKeyInAckOrder) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+  const std::string depth = registerEnc1834Depth();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  stream.write(asio::buffer(
+    R"({"type":"subscribe","requests":[{"id":"r-kv2","streamKey":"KV2LIVE","field":"px",)"
+    R"("pipeline":[{"type":")" + depth + R"("}]}]})"));
+  const std::string ack = readUntilType(stream, "subscribed", std::chrono::seconds(2));
+  rapidjson::Document a;
+  a.Parse(ack.c_str());
+  ASSERT_FALSE(a.HasParseError()) << ack;
+  ASSERT_TRUE(a.HasMember("keys") && a["keys"].Size() == 2u) << ack;
+  EXPECT_STREQ(a["keys"][0]["name"].GetString(), "time") << ack;
+  EXPECT_STREQ(a["keys"][1]["name"].GetString(), "price") << ack;
+
+  // A price no float32 (and no short decimal) holds exactly.
+  const double price = 0.1 + 0.2;
+  sendTick(*srv.dispatcher, "KV2LIVE", price, kGridT0Ms + 1'234);
+
+  const std::string upd = readUntilType(stream, "update", std::chrono::seconds(3));
+  const std::int64_t startMs = kGridT0Ms + 1'200;
+  EXPECT_EQ(upd,
+    R"({"type":"update","requestId":"r-kv2","streamKey":"KV2LIVE","value":0.30000000000000004,)"
+    R"("bucketStartMs":)" + std::to_string(startMs) +
+    R"(,"watermarkNs":)" + std::to_string((kGridT0Ms + 1'234) * kMsNs) +
+    R"(,"keyValues":[)" + std::to_string(startMs * kMsNs) + R"(,0.30000000000000004]})");
+
+  rapidjson::Document d;
+  d.Parse(upd.c_str());
+  ASSERT_FALSE(d.HasParseError()) << upd;
+  ASSERT_TRUE(d["keyValues"].IsArray() && d["keyValues"].Size() == 2u) << upd;
+  EXPECT_TRUE(d["keyValues"][0].IsInt64()) << upd;
+  ASSERT_TRUE(d["keyValues"][1].IsDouble()) << upd;
+  EXPECT_EQ(d["keyValues"][1].GetDouble(), price) << "the double lost precision: " << upd;
+
+  beast::error_code ec;
+  stream.close(ws::close_code::normal, ec);
+}
+
+// An unkeyed tree's frame keeps its exact shape: no `keyValues`.
+TEST(ClientSessionTest, UnkeyedUpdateFrameCarriesNoKeyValues) {
+  krn::registerBuiltinFunctions();
+  krn::registerBuiltinNodeTypes();
+
+  ServerHarness srv;
+  asio::io_context clientIoc;
+  auto stream = connect(clientIoc, srv.port());
+
+  stream.write(asio::buffer(std::string(
+    R"({"type":"subscribe","requests":[{"id":"r-raw","streamKey":"RAWKV","field":"px"}]})")));
+  ASSERT_FALSE(readUntilType(stream, "subscribed", std::chrono::seconds(2)).empty());
+
+  sendTick(*srv.dispatcher, "RAWKV", 2.5, kGridT0Ms + 7);
+
+  const std::string upd = readUntilType(stream, "update", std::chrono::seconds(3));
+  EXPECT_EQ(upd,
+    R"({"type":"update","requestId":"r-raw","streamKey":"RAWKV","value":2.5,"watermarkNs":)" +
+    std::to_string((kGridT0Ms + 7) * kMsNs) + "}");
 
   beast::error_code ec;
   stream.close(ws::close_code::normal, ec);

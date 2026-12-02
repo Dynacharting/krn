@@ -91,8 +91,9 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   // has been shut down.
   return [ds = std::move(ds),
           // ENC-1760: sampled at the clock's event, so dated by it.
+          // ENC-1834: and for the clock's keys, as for its bucket.
           out = StreamValue{ symbol_, opt.value(), clock.bucketStartMs,
-                             clock.eventTimeNs }]() {
+                             clock.eventTimeNs, 0, clock.keys }]() {
     ds->onValue(out);
   };
 }
