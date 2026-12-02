@@ -51,8 +51,8 @@ namespace krn::eventtime {
 // for every bar whose last event is at or after it. So its own bucket and
 // every later kept closed bucket fire again, oldest first, each sampled as of
 // its own last event, and the open bucket's pending sample is re-taken as of
-// its own (see `onLate`). Raw fields only so far; builtin, computer and
-// provider keys follow in ENC-1842..1844.
+// its own (see `onLate`). Raw fields and builtin atomics so far (ENC-1841,
+// ENC-1842); computer and provider keys follow in ENC-1843, ENC-1844.
 // A value older than the bound is
 // dropped and counted. Without a bound (`Interval`, which stamps no bucket and
 // so has no key to re-emit under) a late value joins the open bucket, as

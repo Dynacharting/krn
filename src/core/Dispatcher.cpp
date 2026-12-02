@@ -414,6 +414,23 @@ void Dispatcher::ingest(const std::string& symbol,
       const auto inserted = e.insert(pos, {t, raw});
       std::size_t idx = static_cast<std::size_t>(inserted - e.begin());
 
+      // The new entry ends its time's group. An entry with `_maxHistory`
+      // later ones at its own time is in no window ever again (a window ends
+      // at a group's end, and a later entry at that time lands after it), so
+      // a group never holds more than `_maxHistory`. This is what bounds an
+      // untimed stream (every tick joins the newest group) and a stream that
+      // repeats one event time.
+      {
+        const auto groupFirst = std::lower_bound(
+            e.begin(), e.end(), t,
+            [](const auto& v, std::int64_t x) { return v.first < x; });
+        const std::size_t g0 = static_cast<std::size_t>(groupFirst - e.begin());
+        if (idx + 1 - g0 > _maxHistory) {
+          e.erase(groupFirst);
+          --idx;
+        }
+      }
+
       // Trim: the last `_maxHistory` entries, and with a lookback the
       // `_maxHistory` entries before the first one inside it.
       std::int64_t cutoff = 0;
