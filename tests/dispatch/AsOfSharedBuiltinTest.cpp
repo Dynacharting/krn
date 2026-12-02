@@ -141,9 +141,10 @@ std::string compare(const Bars& live, const Bars& fill) {
   return {};
 }
 
-// Two fields, px (the clock) and qty. Stragglers of px alone, of qty alone
-// (the clock never sees it: ENC-1869's path), of both, and a later arrival
-// at an existing time that hands that time to the other field.
+// Two fields, px (the clock) and qty. Stragglers of qty alone (the clock
+// never sees it: ENC-1869's path), of both, a later arrival at an existing
+// time that hands that time to qty, and LAST a px straggler, so no later qty
+// write can paper over what it did to qty's versions.
 const std::vector<Tick>& sharedTicks() {
   static const std::vector<Tick> t = {
     {0,       {{"px", 10}, {"qty", 1}}},
@@ -152,11 +153,11 @@ const std::vector<Tick>& sharedTicks() {
     {75'000,  {{"qty", 4}}},
     {100'000, {{"px", 35}, {"qty", 7}}},   // qty last at 100s (minute 1's bar)
     {130'000, {{"px", 40}}},
-    {20'000,  {{"px", 100}}},              // px straggler: 100s stays qty's
     {45'000,  {{"qty", 50}}},              // qty straggler, no clock field
     {65'000,  {{"px", 33}, {"qty", 9}}},   // both
     {190'000, {{"px", 50}}},
     {130'000, {{"qty", 11}}},              // a later arrival at 130s: qty's now
+    {20'000,  {{"px", 100}}},              // px straggler: 60s, 100s, 130s stay qty's
     {250'000, {{"px", 60}}},
   };
   return t;
