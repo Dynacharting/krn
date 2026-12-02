@@ -1714,6 +1714,94 @@ void refuseReadAfterWindow(const std::shared_ptr<krn::INode>& downstream,
     kLookAheadTail);
 }
 
+// ENC-1854 (chart-fill D-f) — a window's output BESIDE a current value in a
+// join. See `tree::HandOut` for the rule; this is where it is enforced.
+//
+// HOW A STORE READ RELATES TO THE SAMPLING TIME. A reader samples the store
+// at the moment it is bound or handed a value, and the store then holds every
+// value up to that moment's tick. A window samples bucket N at N's last value
+// and hands N on at the clock of a LATER value (the next bucket's first), so
+// its output is older than the clock that delivers it. Three placements can
+// therefore meet a bar with something newer than it:
+//   * a reader INSIDE the window's child, behind a stage — refused (ENC-1850);
+//   * a reader AFTER the window, any number of stages on — refused (ENC-1852);
+//   * a value BESIDE the window in a join — this rule. The join's other input
+//     is read at a clock no earlier than the one that closed N: a store read
+//     clocked by the join (the same clock, which in a pool-less replay runs
+//     the inputs in declared order — the ticket's order dependence), the
+//     clock value itself, a `Listener`'s own value (its field may tick inside
+//     N+1 before the window's clock field does), or a `Let` binding reached
+//     through a `Ref`. Each of them pairs bar N with a value from after N in
+//     at least one ordering, and the join keeps no history to read one as of
+//     N's last value, so the join is refused.
+//
+// THE CENSUS — every node type the registry holds (`registerBuiltinNodeTypes`
+// below; the reference plugin registers none), by whether it hands a value
+// on at a later clock than the one that produced it:
+//
+//   BucketTime, Interval    LATE  — a bucket's pulse is handed on when a later
+//                                   value moves the clock (marks `handOut`)
+//   TumblingWindow          LATE  — bucket N is handed on at N+1's first value
+//   Listener                now   — the tick's own value, at the tick
+//   AtomicAccessor          now   — the store as of the clock that binds/hands it
+//   Worker, Expr, Filter,   now   — push: computed from the value handed in,
+//   Field, VectorReducer            handed on at once (a re-sent bucket keeps
+//                                   its own key and is handed on at once)
+//   Chain, Tee, Switch,     —     — pass-through: the value keeps its time;
+//   GroupSplit, SymbolSplit,        they copy `Deps`, so their subtree marks
+//   Ref                             the same `handOut` (a Ref: its consumer's)
+//   Aggregate, Pack         join  — the rule's subject; its output is late iff
+//                                   an input is (each input's mark feeds it)
+//   Let                     —     — joins nothing itself; a producer feeds the
+//                                   marks of its Refs
+//
+// Joins of LATE inputs only are untouched (the canonical form
+// `Pack{b: BucketTime{child AA qty}, a: BucketTime{child AA px}}`), as are
+// joins of CURRENT inputs only, and a join inside a window's child (its inputs
+// are all read at the pulse).
+void markHandsOutLate(const krn::tree::Deps& deps) {
+  if (deps.handOut) deps.handOut->markLate();
+}
+
+// The `Deps` for one input of a fan-in: a fresh mark that feeds the fan-in's.
+krn::tree::Deps joinInputDeps(const krn::tree::Deps& deps) {
+  krn::tree::Deps in = deps;
+  in.handOut = std::make_shared<krn::tree::HandOut>();
+  if (deps.handOut) in.handOut->feeds.push_back(deps.handOut);
+  return in;
+}
+
+void checkJoin(const krn::tree::JoinCensus::Join& j) {
+  const std::string* late = nullptr;
+  const std::string* now  = nullptr;
+  for (const auto& [name, mark] : j.inputs) {
+    if (mark && mark->late) { if (!late) late = &name; }
+    else if (!now) now = &name;
+  }
+  if (!late || !now) return;
+  throw LookAheadRefused(j.type + ": input '" + *late + "' is handed on by a "
+    "window ('BucketTime', 'Interval' or 'TumblingWindow'), which hands bucket "
+    "N on when a later value — the next bucket's first — moves its clock, but "
+    "input '" + *now + "' is not: it is read at the clock that delivers it (a "
+    "store read, the clock value, a Listener's own value or a Let binding). "
+    "The join would pair bar N with a value from after N, in at least one "
+    "order of its inputs (look-ahead, chart-fill D-f). Put every input of the "
+    "join under its own window of the same period — e.g. Pack{a: BucketTime"
+    "{child: AtomicAccessor px}, b: BucketTime{child: AtomicAccessor qty}} — "
+    "or put the whole join inside one window's child (ENC-1854).");
+}
+
+void checkJoins(const krn::tree::JoinCensus& c) {
+  for (const auto& j : c.joins) checkJoin(j);
+}
+
+// A fan-in's inputs are built: check it now, or once every `Let` producer is
+// built when a build-wide census is collecting.
+void recordJoin(const krn::tree::Deps& deps, krn::tree::JoinCensus::Join j) {
+  if (deps.joins) deps.joins->joins.push_back(std::move(j));
+  else            checkJoin(j);
+}
+
 // What a GroupSplit's probe child is built into. It answers the clock
 // predicates exactly as the real downstream does — so the probe's own answers
 // (a childless timer binds its downstream) are the real child's — and does
