@@ -169,7 +169,10 @@ struct Walk {
     }
 
     const auto dot = key.find('.');
-    if (dot == std::string::npos || dot == 0) return;
+    // ENC-1892: a leading '.' is the EMPTY namespace, which a provider can be
+    // registered under and `resolve` reads (`.x` → ns ""). It goes through the
+    // same checks; with no provider ever and no declaration it is raw, below.
+    if (dot == std::string::npos) return;
     const std::string ns = key.substr(0, dot);
 
     // ENC-1874: the provider's registration, not its presence right now,

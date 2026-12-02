@@ -20,7 +20,8 @@ public:
   // resolve: the provider's answer as of event time `asOfEventTimeNs` (ns
   // since the epoch, always > 0). Optional; a namespace registered without
   // one is read through its `ProviderFn` exactly as before, whatever the
-  // clock.
+  // clock — and (ENC-1892) the fill walk refuses every tree that reads it,
+  // whatever it declares: fillable needs both the declaration and this.
   //
   // WHEN IT IS CALLED. `AtomicAccessor` falls back to a provider when the
   // store has no value for the key. It asks as of a time only when it reads
