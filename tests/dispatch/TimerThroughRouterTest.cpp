@@ -1258,6 +1258,30 @@ TEST(TimerBesideJoinInput, AListenerFeedingAWindowBesideAWindowStillBuilds) {
     1, {barAt}, true);
 }
 
+// PROBE-1857
+TEST(Probe1857, Variants) {
+  const std::vector<Tick> ticks = {
+    {0}, {15'000}, {30'000}, {45'000},
+    {60'000, false, true}, {61'000, false, true},
+    {75'000}, {90'000}, {105'000}, {120'000}};
+  const char* bs[] = {
+    R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},{"type":"Interval","ms":1000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]})",
+    R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},{"type":"BucketTime","ms":1000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]})",
+    R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]})",
+    R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":"qty"},{"type":"Interval","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}]})",
+    R"({"type":"Interval","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}})",
+    R"({"type":"Interval","ms":1000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}})",
+  };
+  for (const char* emit : {"", R"("emit":"onBucketClose",)"}) for (const char* b : bs) {
+    std::string req = std::string(R"({"key":1,"streamKey":"BTC","field":"px",)") + emit +
+      R"("node":{"type":"Pack","fields":{"a":{"type":"BucketTime","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},"b":)" + b + "}}}";
+    auto r = replay(withBar(req).c_str(), &ticks);
+    std::string seen;
+    for (auto& o : r.out) seen += " " + std::to_string((long long)o.value) + "@" + std::to_string((o.bucketStartMs ? o.bucketStartMs - kT0Ms : -1));
+    printf("emit=%s b=%s\n  err=%s\n  out=%s\n", emit, b, r.buildError.substr(0, 160).c_str(), seen.c_str());
+  }
+}
+
 // Review round 2: a push stage BEFORE the window, as a join input. The clock
 // value reaches the input's downstream only through the window.
 TEST(TimerBesideJoinInput, APushStageBeforeAWindowBesideAWindowStillBuilds) {
