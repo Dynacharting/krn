@@ -237,7 +237,7 @@ struct Reader {
   std::vector<Read>              pulses;  // every value sent, in delivery order
 };
 
-struct Run {
+struct Result {
   std::vector<Reader> readers;
   const Reader& reader(const std::string& key) const {
     for (const Reader& r : readers) if (r.key == key) return r;
@@ -252,7 +252,7 @@ std::vector<std::string> readKeys(const BookProvider& book) {
           std::string(ReferenceComputer::kSumKey), book.key()};
 }
 
-Run run(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenessMs = 180'000) {
+Result runGate(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenessMs = 180'000) {
   testsupport::ScopedComputerRegistrations scope;
   RestorePipelineOnly restorePipelineOnly;
   BookProvider book;
@@ -271,7 +271,7 @@ Run run(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenessMs = 1
   deps.store      = &store;
   deps.dispatcher = &disp;
 
-  Run out;
+  Result out;
   for (const std::string& k : readKeys(book)) out.readers.push_back(Reader{k, {}, {}});
 
   std::vector<tree::BuiltChain> chains;
@@ -399,7 +399,7 @@ std::map<std::int64_t, std::int64_t> closedBarLastMs(const std::vector<Tick>& ti
 }
 
 // The fill is the oracle, bar for bar and key for key.
-void expectFillIsTheOracle(const Run& fill, const std::vector<Tick>& ticks, Clock clock) {
+void expectFillIsTheOracle(const Result& fill, const std::vector<Tick>& ticks, Clock clock) {
   const auto bars = closedBarLastMs(ticks);
   ASSERT_GE(bars.size(), 3u);
   for (const Reader& r : fill.readers) {
@@ -445,7 +445,7 @@ void expectFillIsTheOracle(const Run& fill, const std::vector<Tick>& ticks, Cloc
 
 // BucketTime: the merged live bars equal the fill's, exactly (bit for bit:
 // both are the engine's own arithmetic over the same values in the same order).
-void expectMergedLiveEqualsFill(const Run& live, const Run& fill) {
+void expectMergedLiveEqualsFill(const Result& live, const Result& fill) {
   for (const Reader& f : fill.readers) {
     const Reader& l = live.reader(f.key);
     EXPECT_EQ(l.bars.size(), f.bars.size()) << f.key;
@@ -462,7 +462,7 @@ void expectMergedLiveEqualsFill(const Run& live, const Run& fill) {
 
 // Interval: unkeyed, sent once per bar and never re-sent, so the live pulses
 // in order are the fill's.
-void expectPulsesLiveEqualsFill(const Run& live, const Run& fill) {
+void expectPulsesLiveEqualsFill(const Result& live, const Result& fill) {
   for (const Reader& f : fill.readers) {
     const Reader& l = live.reader(f.key);
     ASSERT_EQ(l.pulses.size(), f.pulses.size()) << f.key;
@@ -477,7 +477,7 @@ void expectPulsesLiveEqualsFill(const Run& live, const Run& fill) {
 
 // The live run re-sent bars (the stragglers really were stragglers): without
 // that the gate would compare two in-order runs.
-std::size_t resends(const Run& live) {
+std::size_t resends(const Result& live) {
   std::size_t n = 0;
   for (const Reader& r : live.readers) n += r.pulses.size() - r.bars.size();
   return n;
@@ -530,8 +530,8 @@ std::vector<Tick> oneFeedWithStragglers() {
 // the fill's, and the fill is the oracle.
 TEST(LiveEqualsFillGate, BucketTimeOneFeed) {
   const auto ticks = oneFeedWithStragglers();
-  const Run live = run(Clock::BucketTime, ticks);
-  const Run fill = run(Clock::BucketTime, inEventTimeOrder(ticks));
+  const Result live = runGate(Clock::BucketTime, ticks);
+  const Result fill = runGate(Clock::BucketTime, inEventTimeOrder(ticks));
   expectFillIsTheOracle(fill, ticks, Clock::BucketTime);
   expectMergedLiveEqualsFill(live, fill);
   EXPECT_GT(resends(live), 0u) << "the live run re-sent no bar: the stragglers did nothing";
@@ -560,8 +560,8 @@ TEST(LiveEqualsFillGate, BucketTimeTwoFeedConnections) {
   ASSERT_TRUE(live.back().isTrade()) << "the last delivery must be a clock value";
   std::vector<Tick> all = trades;
   all.insert(all.end(), quotes.begin(), quotes.end());
-  const Run l = run(Clock::BucketTime, live);
-  const Run f = run(Clock::BucketTime, inEventTimeOrder(all));
+  const Result l = runGate(Clock::BucketTime, live);
+  const Result f = runGate(Clock::BucketTime, inEventTimeOrder(all));
   expectFillIsTheOracle(f, all, Clock::BucketTime);
   expectMergedLiveEqualsFill(l, f);
   EXPECT_GT(l.reader("bid").pulses.size(), l.reader("bid").bars.size())
@@ -590,8 +590,8 @@ TEST(LiveEqualsFillGate, BucketTimeTwoFeedConnectionsWithTradeStragglers) {
   ASSERT_TRUE(live.back().isTrade());
   std::vector<Tick> all = trades;
   all.insert(all.end(), quotes.begin(), quotes.end());
-  const Run l = run(Clock::BucketTime, live);
-  const Run f = run(Clock::BucketTime, inEventTimeOrder(all));
+  const Result l = runGate(Clock::BucketTime, live);
+  const Result f = runGate(Clock::BucketTime, inEventTimeOrder(all));
   expectFillIsTheOracle(f, all, Clock::BucketTime);
   expectMergedLiveEqualsFill(l, f);
   EXPECT_GT(resends(l), 0u);
@@ -621,8 +621,8 @@ TEST(LiveEqualsFillGate, IntervalStragglersInsideTheOpenBar) {
     trade(245'000, 500, 95),             // minute 4: behind the 250s trade
     trade(300'000, 19, 11),
   };
-  const Run l = run(Clock::Interval, live);
-  const Run f = run(Clock::Interval, inEventTimeOrder(live));
+  const Result l = runGate(Clock::Interval, live);
+  const Result f = runGate(Clock::Interval, inEventTimeOrder(live));
   expectFillIsTheOracle(f, live, Clock::Interval);
   expectPulsesLiveEqualsFill(l, f);
 }
