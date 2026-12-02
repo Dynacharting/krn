@@ -160,36 +160,24 @@ TEST(BranchBuildUnwind, AFailedSwitchCaseLeavesNoSubscription) {
 // --- A lazily built GroupSplit child ---------------------------------------
 
 // A GroupSplit builds its child per key, at tick time, so a half-built Tee
-// there leaked one subscription per tick rather than per subscribe.
-TEST(BranchBuildUnwind, AFailedTeeInAGroupSplitChildLeavesNoSubscriptionPerKey) {
-  constexpr const char* kBad = R"({
-    "key":1,"streamKey":"BTC","field":"px",
-    "node":{"type":"GroupSplit","child":{"type":"Tee","outputs":[
-      {"type":"Listener","field":"qty"},
-      {"type":"Worker","fn":"no_such_fn"}]}}})";
-  AtomicStore store;
-  Dispatcher  disp(nullptr, &store);
-  tree::BuiltChain c;
-  const auto o = build(kBad, disp, store, &c);
-  ASSERT_FALSE(o.threw) << "the split's child is built lazily, not here";
-  ASSERT_EQ(o.subsAfterBuild, 1u) << "the head px Listener";
-
-  // A failed key is retried on its next value, so every tick is a fresh build.
-  for (int i = 0; i < 3; ++i) {
-    auto payload = std::make_shared<rapidjson::Document>();
-    payload->SetObject();
-    payload->AddMember("px",  100.0 + i, payload->GetAllocator());
-    payload->AddMember("qty", -1.0 - i,  payload->GetAllocator());
-    Event ev;
-    ev.symbol      = "BTC";
-    ev.payload     = payload;
-    ev.eventTimeNs = 1'000'000'000LL * (i + 1);
-    try { disp.onTick(ev); } catch (const std::exception&) {}
-  }
-  EXPECT_EQ(disp.subscriptionCount(), 1u)
-      << "each failed lazy child build left its qty Listener subscribed";
-  teardown(c);
-  EXPECT_EQ(disp.subscriptionCount(), 0u);
+// there leaked one subscription per tick rather than per subscribe. Since
+// ENC-1863 a child that cannot build refuses the split at build (the probe
+// re-throws it), so that per-tick path is no longer reachable from this shape:
+// the refusal leaves nothing subscribed on the request's Dispatcher — the
+// probe's own half-built Tee was on the probe's sandbox Dispatcher. The control
+// builds the same split with a good child: only the head Listener subscribes
+// at build, the child being built per key.
+TEST(BranchBuildUnwind, AFailedTeeInAGroupSplitChildIsRefusedAndLeavesNoSubscription) {
+  expectNoLeak(
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"GroupSplit","child":{"type":"Tee","outputs":[
+          {"type":"Listener","field":"qty"},
+          {"type":"Worker","fn":"no_such_fn"}]}}})",
+    R"({"key":1,"streamKey":"BTC","field":"px",
+        "node":{"type":"GroupSplit","child":{"type":"Tee","outputs":[
+          {"type":"Listener","field":"qty"},
+          {"type":"Worker","fn":"last"}]}}})",
+    1u);
 }
 
 } // namespace
