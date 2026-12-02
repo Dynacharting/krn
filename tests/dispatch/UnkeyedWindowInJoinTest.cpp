@@ -302,3 +302,59 @@ TEST(UnkeyedWindowInJoin, AnIntervalOutsideAJoinStillBuilds) {
   // A join inside the Interval's child reads both inputs at the one pulse.
   EXPECT_DOUBLE_EQ(r.out.front().value, 1035003.0) << firstOutputs(r);
 }
+// REVIEW-PROBE
+#include <cstdio>
+namespace {
+void dump(const char* name, const std::string& json) {
+  auto r = replay(json);
+  if (!r.buildError.empty()) { std::printf("[%s] REFUSED: %.160s\n", name, r.buildError.c_str()); return; }
+  std::printf("[%s] BUILT:", name);
+  for (auto& o : r.out) std::printf(" %.0f@%lld", o.value, (long long)((o.bucketStartMs? o.bucketStartMs - kT0Ms : -1)));
+  std::printf("\n");
+}
+const std::string qtyClock = R"({"type":"Listener","streamKey":"BTC","field":"qty"})";
+const std::string AAqty = R"({"type":"AtomicAccessor","streamKey":"BTC","field":"qty"})";
+const std::string AApx = R"({"type":"AtomicAccessor","streamKey":"BTC","field":"px"})";
+}
+TEST(ReviewProbe, All) {
+  // 1 Interval -> BucketTime (store read) on qty clock
+  dump("int->BT", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"BucketTime","ms":60000,"child":)" + AAqty + "}]}")));
+  // 2 Interval -> TumblingWindow
+  dump("int->TW", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"TumblingWindow","periodMs":60000}]})")));
+  // 3 Interval no child -> BT no child
+  dump("int->BTnochild", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"BucketTime","ms":60000}]})")));
+  // 4 Interval -> Interval -> join (unkeyed but first one swallowed)
+  dump("int->int", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"Interval","ms":60000}]})")));
+  // 5 two Intervals same clock same period
+  dump("2int-sameclock", request(packAB(R"({"type":"Interval","ms":60000,"child":)" + AAqty + "}", R"({"type":"Interval","ms":60000,"child":)" + AApx + "}")));
+  // 6 Aggregate by none
+  dump("agg-none", R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Aggregate","arity":2,"by":"none","inputs":[)" + kBarA + R"(,{"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + "}]}]}}");
+  // 7 nested Let shadowing: inner q is Interval, outer q is BT; join refs inner q beside kBarA
+  dump("let-shadow", request(R"({"type":"Let","bindings":{"q":)" + kBarA + R"(},"body":{"type":"Let","bindings":{"q":)" + intervalOnQtyClock(1000) + R"(},"body":)" + packAB(R"({"type":"Ref","name":"q"})") + "}}"));
+  // 8 Interval in pipeline after keyed Pack? control-ish
+  dump("pipe-int", R"({"key":1,"streamKey":"BTC","field":"px","node":)" + packAB(kBarA) + R"(,"pipeline":[{"type":"Interval","ms":60000}]})");
+  // 9 Interval at head of request; pipeline Pack?
+  dump("node-int-pipe-pack", R"({"key":1,"streamKey":"BTC","field":"px","node":)" + intervalOnRequestClock(60000) + R"(,"pipeline":[)" + packAB(kBarA) + "]}");
+  // 10 GroupSplit inside Interval child beside AA px
+  dump("int-child-gs", request(R"({"type":"Interval","ms":60000,"child":{"type":"Pack","fields":{"a":)" + AApx + R"(,"b":{"type":"GroupSplit","child":)" + AAqty + "}}}}"));
+  // 11 Interval child Pack: a pulse read, b BucketTime (keyed, under pulse)
+  dump("int-child-bt", request(R"({"type":"Interval","ms":60000,"child":{"type":"Pack","fields":{"a":)" + AApx + R"(,"b":{"type":"BucketTime","ms":60000,"child":)" + AAqty + "}}}}"));
+  // 12 BucketTime child Pack: pulse read beside Interval on qty clock (keyed pulse + unkeyed)
+  dump("bt-child-int", request(R"({"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{"a":)" + AApx + R"(,"b":)" + intervalOnQtyClock(1000) + "}}}"));
+  // 13 Tee with Interval output plus BT: input b receives both? (Tee outputs to same port)
+  dump("tee-mix", request(packAB(R"({"type":"Tee","outputs":[)" + intervalOnQtyClock(60000) + "," + R"({"type":"BucketTime","ms":60000,"child":)" + AAqty + "}]}")));
+  // 14 Let binding Interval used in join AND as pulse read of BT? Ref inside BT child
+  dump("ref-in-bt-child", request(R"({"type":"Let","bindings":{"q":)" + intervalOnQtyClock(1000) + R"(},"body":)" + packAB(R"({"type":"BucketTime","ms":60000,"child":{"type":"Ref","name":"q"}})") + "}"));
+  // 15 Over-refusal? one Interval on request clock, joined with a Field of itself via Let
+  dump("let-int-expr", request(R"({"type":"Let","bindings":{"q":)" + intervalOnRequestClock(60000) + R"(},"body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"q"},"b":{"type":"Chain","stages":[{"type":"Ref","name":"q"},{"type":"Expr","expr":{"op":"mul","args":[{"ref":"value"},2]}}]}}}})"));
+  // 16 control keyed-same clock
+  dump("bt-bt", request(packAB(R"({"type":"BucketTime","ms":60000,"child":)" + AAqty + "}")));
+  // 17 GroupSplit with Interval child, twice (two probes -> two origins of same?)
+  dump("gs-int-twice", request(R"({"type":"Let","bindings":{"q":{"type":"GroupSplit","child":)" + intervalOnRequestClock(60000) + R"(}},"body":{"type":"Pack","fields":{"a":{"type":"Ref","name":"q"},"b":{"type":"Ref","name":"q"}}}})"));
+  // 18 Interval + Interval in Pack inside a single Interval-of-int? join inside Interval child both pulse reads (control)
+  dump("int-child-2aa", request(R"({"type":"Interval","ms":60000,"child":{"type":"Pack","fields":{"a":)" + AApx + R"(,"b":)" + AAqty + "}}}"));
+  // 19 TumblingWindow on qty clock beside BT px (keyed, other clock)
+  dump("tw-qty", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"TumblingWindow","periodMs":60000}]})")));
+  // 20 Interval in Worker? Worker after Interval
+  dump("int->worker", request(packAB(R"({"type":"Chain","stages":[)" + qtyClock + R"(,{"type":"Interval","ms":1000,"child":)" + AAqty + R"(},{"type":"Worker","fn":"mean","period":3}]})")));
+}

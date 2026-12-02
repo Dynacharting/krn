@@ -256,6 +256,21 @@ grid is epoch-aligned too: a start-relative grid would move with wherever a
 replay began. The cost of no look-ahead is one store read per value rather than
 per period. Neither owns a thread or needs a pool.
 
+**An `Interval`'s output may not be joined with another window's (ENC-1857).**
+A join (`Pack`, `Aggregate`) pairs window outputs by bucket key. With no key it
+can take an `Interval`'s value only as its latest, and which bucket that is
+depends on when the Interval's clock last moved. On another clock (an `Interval`
+behind its own `Listener`) it may already have closed bucket N+1 when the other
+window hands N on: look-ahead. On the same clock it is N or N-1 by input order.
+The build refuses such a join wherever the values meet. That includes a store read
+at an `Interval`'s pulse (a join inside its child) beside another window. Use
+`BucketTime` for every window input of the join, on one period. Values from one
+`Interval` only still build: a join inside its child that reads only the
+store, or two `Ref`s to one `Interval` binding. Whether a window type is keyed
+is read from its output-key declaration, so a plugin window that declares an
+event-time key is paired by key, and one that declares none is treated as an
+`Interval`.
+
 ### Resource caps
 
 Per-symbol buffer growth is capped by `MAX_SYMBOLS = 10000` (same
