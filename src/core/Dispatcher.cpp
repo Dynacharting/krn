@@ -96,6 +96,15 @@ std::size_t Dispatcher::subscriptionCount() const {
   return n;
 }
 
+std::size_t Dispatcher::historyLength(const std::string& symbol,
+                                      const std::string& field) const {
+  std::shared_lock<std::shared_mutex> lock(_histMutex);
+  auto s = _histories.find(symbol);
+  if (s == _histories.end()) return 0;
+  auto f = s->second.find(field);
+  return f == s->second.end() ? 0 : f->second.entries.size();
+}
+
 void Dispatcher::unregisterListener(const std::string& symbol,
                                           const std::string& field,
                                           std::shared_ptr<INode> listener)
