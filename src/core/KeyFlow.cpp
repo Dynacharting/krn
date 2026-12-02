@@ -395,6 +395,32 @@ void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
       "an upstream bucketing node whose re-send reach is unknown (an event-time key "
       "with no int64 grid), so its own lateness (" + std::to_string(ownNs / 1'000'000) +
       " ms) cannot be shown to accept them." + fix);
+  // The bound above assumes every value reaching this window came through the
+  // re-sending window's own clock. A window keeps ONE event-time clock for all
+  // symbols, so values that advanced separately — a GroupSplit's per-symbol
+  // windows, two bucketing nodes merged (a join), or a raw source merged beside
+  // the re-sends (a mid-chain Listener, a keyless branch) — can carry it ahead
+  // of the re-sending window by a gap nothing declares. Then no lateness here
+  // provably accepts the re-send (ENC-1853 review): refuse.
+  if (!in.reach.empty()) {
+    const char* why = in.perSymbolClocks
+        ? "a GroupSplit whose child buckets, one window and one event-time clock per symbol"
+        : in.skewed
+        ? "two or more bucketing nodes that advance separately in event time (a join)"
+        : in.keys.empty()
+        ? "a raw source merged beside it (a mid-chain Listener or a keyless branch)"
+        : nullptr;
+    if (why)
+      throw std::runtime_error(
+        "buildForRequest: " + type + " at " + path + " receives re-sent buckets "
+        "together with values from " + why + ". This window keeps one event-time "
+        "clock for all of them, so the others can carry it ahead of the re-sending "
+        "window by a gap nothing declares, and no 'latenessMs' here is shown to "
+        "accept the re-send. Live would drop it (window.late_dropped) while a history "
+        "fill, which has no stragglers, keeps it (chart-fill SPEC: history = live). "
+        "Refused rather than approximated (ENC-1853): roll up inside each branch "
+        "(e.g. inside the GroupSplit's child), before the merge");
+  }
   for (const auto& r : in.reach) {
     if (r.latenessNs <= ownNs) continue;
     throw std::runtime_error(
