@@ -93,9 +93,9 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
       // fields arrive while the record is still incomplete.
       st.stamp[idx] = bucket;
       if (bucket == 0) {
-        st.unkeyed[idx] = ArgValue{sv.value};
+        st.unkeyed[idx] = Held{ArgValue{sv.value}, sv.warm};
       } else {
-        st.byKey[idx][bucket] = ArgValue{sv.value};
+        st.byKey[idx][bucket] = Held{ArgValue{sv.value}, sv.warm};
         st.keys.insert(bucket);
         if (!st.frontier[idx] || bucket > *st.frontier[idx]) st.frontier[idx] = bucket;
         auto& et = st.keyEventNs[bucket];
@@ -104,12 +104,15 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
 
       // The record under key `k` (nullopt: the latest record), or nothing if
       // some field has no value for it.
+      // ENC-1839: `warm` is set to whether every joined value is warm.
+      bool warm = true;
       auto recordAt = [&](std::optional<std::int64_t> k,
                           bool exact) -> std::optional<Record> {
         Record rec;
         rec.fields.reserve(n);
+        warm = true;
         for (std::size_t i = 0; i < n; ++i) {
-          const ArgValue* v = nullptr;
+          const Held* v = nullptr;
           if (exact) {
             auto f = st.byKey[i].find(*k);
             if (f != st.byKey[i].end()) v = &f->second;
@@ -117,7 +120,8 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
             v = asOf(st, i, k);
           }
           if (!v) return std::nullopt;
-          rec.fields.push_back(RecordField{names_[i], *v});
+          warm = warm && v->warm;
+          rec.fields.push_back(RecordField{names_[i], v->value});
         }
         return rec;
       };
@@ -148,13 +152,13 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
                 {{"symbol", sv.symbol}});
           } else if (auto rec = recordAt(bucket, /*exact=*/true)) {
             outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, bucket,
-                                       sv.eventTimeNs});
+                                       sv.eventTimeNs, 0, {}, warm});
           }
         } else if (bucket == 0) {
           // combineLatest (ENC-643): the latest record, under no key.
           if (auto rec = recordAt(std::nullopt, /*exact=*/false))
             outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, 0,
-                                       sv.eventTimeNs});
+                                       sv.eventTimeNs, 0, {}, warm});
         } else {
           // ENC-1847 — OnUpdate, keyed: the record for this key, and for every
           // later key whose record reads this field's value for it (up to the
@@ -170,7 +174,8 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
             if (auto rec = recordAt(*k, /*exact=*/false))
               outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, *k,
                                          *k == bucket ? sv.eventTimeNs
-                                                      : st.keyEventNs[*k]});
+                                                      : st.keyEventNs[*k],
+                                         0, {}, warm});
           }
         }
         if (!outs.empty()) ds = downstream_;
@@ -228,7 +233,7 @@ bool Pack::everyFieldIsPast(const SymState& st, std::int64_t k) const {
   return anyKeyed;
 }
 
-const ArgValue* Pack::asOf(const SymState& st, std::size_t f,
+const Pack::Held* Pack::asOf(const SymState& st, std::size_t f,
                            std::optional<std::int64_t> k) {
   const auto& m = st.byKey[f];
   if (!k) {
@@ -260,12 +265,21 @@ void Pack::shutdown() noexcept {
     if (p) p->shutdown();
 }
 
-// ENC-1764: see Pack.hpp.
+// ENC-1764, ENC-1839: see Pack.hpp.
 std::optional<bool> Pack::warmupSatisfied() const noexcept {
+  // onBucketClose joins the values FOR a key only: no state carries from one
+  // bucket to the next, so each record's own bit says everything.
+  if (emit_ == EmitPolicy::OnBucketClose) return true;
   std::lock_guard<std::mutex> lk(mx_);
   if (state_.empty()) return false;
-  for (const auto& [key, st] : state_)
+  for (const auto& [key, st] : state_) {
     if (st.filled < names_.size()) return false;
+    // A later record reads each field's latest value as of its key.
+    for (std::size_t f = 0; f < names_.size(); ++f) {
+      const Held* h = asOf(st, f, std::nullopt);
+      if (!h || !h->warm) return false;
+    }
+  }
   return true;
 }
 

@@ -119,12 +119,21 @@ public:
   // upstream Listener's weak_ptr to it.
   void addPort(std::shared_ptr<INode> port);
 
-  // ENC-1764: warmed up once every field has a latest value for every key it
-  // holds. A field's latest value may be arbitrarily old, so no span or count
-  // can plan it.
+  // ENC-1764, ENC-1839: onUpdate is warmed up once every field has a latest
+  // value for every key it holds AND that value is warm (a field's latest
+  // value may be arbitrarily old, so no span or count can plan it).
+  // onBucketClose carries nothing from one bucket to the next, so it always
+  // answers true: each record's own warm bit (every joined value warm) is the
+  // whole answer.
   std::optional<bool> warmupSatisfied() const noexcept override;
 
 private:
+  // ENC-1839 (chart-fill D-p, M4): a field's value with its warm bit. A record
+  // is warm only when every value joined into it is.
+  struct Held {
+    ArgValue value;
+    bool     warm{false};
+  };
   struct SymState {
     // Per field: whether it has produced any value yet, and the bucket key of
     // its most recent value (0 = none). There is deliberately no "last
@@ -134,9 +143,9 @@ private:
     // Per field (ENC-1847): its latest value with no bucket key, its values by
     // bucket key, and its value for the greatest key already evicted (the
     // as-of value of a later key that it holds nothing for).
-    std::vector<std::optional<ArgValue>> unkeyed;
-    std::vector<std::map<std::int64_t, ArgValue>> byKey;
-    std::vector<std::optional<ArgValue>> floor;
+    std::vector<std::optional<Held>> unkeyed;
+    std::vector<std::map<std::int64_t, Held>> byKey;
+    std::vector<std::optional<Held>> floor;
     // Every bucket key any field holds, and the newest key evicted (a value
     // at or before it is too late).
     std::set<std::int64_t> keys;
@@ -150,7 +159,7 @@ private:
 
   // The field's value for the join's record under key `k` (OnUpdate's as-of
   // rule); `k` = nullopt is the latest record (an unkeyed arrival).
-  static const ArgValue* asOf(const SymState& st, std::size_t f,
+  static const Held* asOf(const SymState& st, std::size_t f,
                               std::optional<std::int64_t> k);
   // ENC-1851: no field can still send key `k` (see HistoryBound.hpp).
   bool everyFieldIsPast(const SymState& st, std::int64_t k) const;
