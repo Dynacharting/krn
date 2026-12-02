@@ -34,8 +34,8 @@ void SyntheticEventComputer::compute(const std::string& symbol,
   // time and changes no later value).
   static const std::string kSin = "synthetic.sin";
   static const std::string kCos = "synthetic.cos";
-  ctx.store->set(symbol, kSin, std::sin(n * 0.1));
-  ctx.store->set(symbol, kCos, std::cos(n * 0.1));
+  ctx.setAt(symbol, kSin, std::sin(n * 0.1));
+  ctx.setAt(symbol, kCos, std::cos(n * 0.1));
 }
 
 // ---------- SyntheticConnector ----------
