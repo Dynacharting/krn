@@ -158,6 +158,20 @@ public:
   static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
                                      const std::string& type, const std::string& path);
 
+  // ENC-1853. Throws if a window upstream of the window `spec` (period
+  // `periodNs`, of `type` at `path`) can re-send a bucket further back than
+  // `spec`'s own lateness accepts: some grid in `in.reach` declares a lateness
+  // longer than `spec`'s (its `latenessMs`, default one period), or the reach
+  // is unknown. An upstream window accepts a straggler at event time
+  // t >= latest_up - lateness_up and re-sends its bucket at an event time
+  // >= t; the downstream window has seen no event time past latest_up, so it
+  // accepts that re-send whenever lateness_down >= lateness_up. Shorter, live
+  // drops the re-send (window.late_dropped) a fill — which has no stragglers —
+  // keeps. Refused rather than approximated.
+  static void refuseShortLateness(const KeyFlowState& in, const rapidjson::Value& spec,
+                                  std::int64_t periodNs, const std::string& type,
+                                  const std::string& path);
+
   // ENC-1851 (krn/nodes/HistoryBound.hpp). The history a node keeping
   // per-bucket values needs for every re-send `in` may carry: per grid, the
   // slots a window's lateness reaches — ceil(lateness / period) + 1 — summed

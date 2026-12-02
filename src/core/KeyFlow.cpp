@@ -377,6 +377,37 @@ void KeyFlowContext::refuseMisalignedRollup(const KeyFlowState& in, std::int64_t
   }
 }
 
+void KeyFlowContext::refuseShortLateness(const KeyFlowState& in,
+                                         const rapidjson::Value& spec,
+                                         std::int64_t periodNs,
+                                         const std::string& type,
+                                         const std::string& path) {
+  if (periodNs <= 0) return;   // the builder refuses a bad period itself
+  const std::int64_t ownNs = declaredLatenessNs(spec, periodNs);
+  const std::string fix =
+    " Live would drop that re-send (window.late_dropped) while a history fill, "
+    "which has no stragglers, keeps it (chart-fill SPEC: history = live). Refused "
+    "rather than approximated (ENC-1853): declare a 'latenessMs' on this window "
+    "at least as long as every window upstream of it, or shorten theirs";
+  if (in.reachUnknown)
+    throw std::runtime_error(
+      "buildForRequest: " + type + " at " + path + " receives re-sent buckets from "
+      "an upstream bucketing node whose re-send reach is unknown (an event-time key "
+      "with no int64 grid), so its own lateness (" + std::to_string(ownNs / 1'000'000) +
+      " ms) cannot be shown to accept them." + fix);
+  for (const auto& r : in.reach) {
+    if (r.latenessNs <= ownNs) continue;
+    throw std::runtime_error(
+      "buildForRequest: " + type + " at " + path + " declares a lateness of " +
+      std::to_string(ownNs / 1'000'000) + " ms, shorter than the " +
+      std::to_string(r.latenessNs / 1'000'000) + " ms a window upstream of it (on a " +
+      std::to_string(r.gridNs / 1'000'000) + " ms grid" +
+      (in.reachFrom.size() == 1 ? ", at " + in.reachFrom.front() : std::string()) +
+      ") declares: that window re-sends a bucket up to its lateness back in event "
+      "time, past what this one accepts." + fix);
+  }
+}
+
 void KeyFlowContext::leaveScope() {
   if (!scopes_.empty()) scopes_.pop_back();
 }
