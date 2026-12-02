@@ -154,11 +154,15 @@ public:
   // gate that throws (refusing the declaration, and with it the tree's build)
   // while a computer that does not declare it is registered. Refused, never
   // approximated. A store with no Dispatcher has no computer and no gate.
-  // Called outside the store's lock; keyed by `owner`, which removes it.
+  // Called outside the store's lock. Keyed by `owner`: adding again for the
+  // same owner replaces it. Gates are never removed (the Dispatcher's goes
+  // inert when it is destroyed).
   using LookbackGate =
       std::function<void(const std::string& streamKey, const std::string& field)>;
   void addLookbackGate(const void* owner, LookbackGate gate);
-  void removeLookbackGate(const void* owner) noexcept;
+
+  /// ENC-1843: true while any lookback declaration is live (on any key).
+  bool hasLookbacks() const;
 
   /// ENC-1870: drop ONE earlier `declareLookback(streamKey, field, lookbackNs)`.
   /// The key keeps the widest declaration still live (pruned to it now); with

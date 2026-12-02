@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -45,9 +46,15 @@ namespace krn::synthetic {
 // late event's time and every time after it. The events kept are those inside
 // the widest lookback a reader declared on either key, plus the newest one
 // before it (the version in force at the cutoff); older ones are folded into a
-// base, which is exact because a sum does not care where in the folded part a
-// late event falls. With no lookback declared only the newest event is kept
-// (a latest read needs no versions). This is the shape a history-dependent
+// base. Every version AFTER the folded events stays exact, because a sum does
+// not care where in the folded part a late event falls; the late event's own
+// value is not known when it falls below the newest folded event (the base
+// holds events from after it), so no version is written at its time rather
+// than an invented one. That happens only when a reader's lookback reaches
+// further back than what was kept before it was declared (a reader declared
+// mid-stream, or a wider second reader); the store then answers that time as
+// it answers any time older than its kept versions. With no lookback declared
+// only the newest event is kept (a latest read needs no versions). This is the shape a history-dependent
 // computer follows; it is declared `FillDeclaration::asOfWrites`.
 class ReferenceComputer final : public engine::IEventComputer {
 public:
@@ -80,6 +87,11 @@ private:
   };
   struct History {
     Totals             base {};   // events folded out of `kept`
+    // The newest event time among the folded events. An event kept at an
+    // older time (a late one inserted below what was folded) has totals that
+    // include folded events from AFTER it, so its own value is unknown: no
+    // version is written at such a time (later versions are exact).
+    std::int64_t       foldedMaxNs { std::numeric_limits<std::int64_t>::min() };
     std::deque<Entry>  kept;      // event-time order
     bool               written { false };   // a key was ever written
   };

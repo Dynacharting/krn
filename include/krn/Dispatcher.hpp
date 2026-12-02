@@ -505,7 +505,9 @@ private:
   mutable std::shared_mutex _computersMutex;
   // ENC-1843: the store's lookback gate holds this weakly, so a gate that
   // outlives this Dispatcher (the store usually does) does nothing, and the
-  // destructor never has to touch a store that may already be gone.
+  // destructor never has to touch a store that may already be gone. The gate
+  // is never removed: a dead one stays in the store, inert. Like every other
+  // use of a Dispatcher, a build must not overlap its destruction.
   struct GateSelf { const Dispatcher* d; };
   std::shared_ptr<GateSelf> _gateSelf;
 
