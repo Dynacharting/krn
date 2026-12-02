@@ -72,10 +72,16 @@ struct FillAnalysis {
   // ENC-1865 — the union of the L1 sources (`FillDeclaration::l1Sources`)
   // declared by every component the walk accepted: the nodes in the tree, the
   // atomic providers it reads, and every registered event computer. Sorted,
-  // each name once. Empty when no accepted component names one. What the
-  // planner does with the union — including refusing one that needs two
-  // sources for one symbol and window — is the planner's (SPEC D-i, ENC-1772);
-  // the walk only reports it. Meaningful only when `fillable()`.
+  // each name once. Computers run on every stream, so every registered
+  // computer's sources are in every tree's union.
+  //
+  // EMPTY means no accepted component named a source. It says nothing about
+  // which table to read: the engine does not know which L1 records feed a raw
+  // field, because the plugin's ingress decides that. What the planner does
+  // with any union is the planner's (ENC-1772), and so is D-i's rule: a tree
+  // that needs both trades and the book reads MBO only, and no tree reads both
+  // tables for one symbol and window. The walk only reports. Meaningful only
+  // when `fillable()`.
   std::set<std::string>     l1Sources;
 
   std::vector<FillRefusal>  refusals;

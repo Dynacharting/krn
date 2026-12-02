@@ -128,7 +128,7 @@ struct Walk {
                     const std::string& path) {
     for (const auto& s : d.l1Sources)
       if (s.empty()) {
-        refuse(culprit, path, "it declares an empty L1 source name");
+        refuseComponentOnce(culprit, path, "it declares an empty L1 source name");
         return false;
       }
     out.l1Sources.insert(d.l1Sources.begin(), d.l1Sources.end());

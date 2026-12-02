@@ -151,7 +151,12 @@ public:
   // providers does not make its state replayable.
   //
   // `ns` is a whole namespace (no '.'); returns false, and marks nothing, for
-  // an empty or dotted one. Marking again replaces the reason.
+  // an empty or dotted one. Marking again replaces the reason. Unlike
+  // `isPipelineOnlyKey`, the walk also counts the bare key `ns` (no '.') as
+  // under the namespace: that can only over-refuse, never miss a read.
+  //
+  // The mark must be made in `registerWith`, not `start()`, and whatever the
+  // plugin's runtime switches say: the fill process calls only `registerWith`.
   static bool markNotReplayable(const std::string& ns, std::string reason) {
     if (ns.empty() || ns.find('.') != std::string::npos) return false;
     std::lock_guard<std::mutex> lk(mx());
