@@ -182,6 +182,113 @@ TEST(AsOfEventTime, ALateButNewerFieldIsWhatTheFillShowsToo) {
   expectLiveEqualsFill(l, f);
 }
 
+// THE REVIEW'S CASES (ENC-1841 adversarial pass). A straggler changes the
+// as-of answer for EVERY bar whose last event is at or after it, so each of
+// those bars re-fires or is re-sampled, not only the straggler's own.
+
+// P1: the straggler (50s) is not minute 0's latest event (55s) but is newer
+// than its last vol (30s). Minute 0 re-fires as of 55s and reads it.
+TEST(AsOfEventTime, AStragglerReFiresItsBucketEvenWhenALaterEventSampledIt) {
+  const std::vector<Tick> live = {
+    {0, 10, 1.0}, {30'000, 11, 2.0}, {55'000, 12, std::nullopt},
+    {60'000, 20, std::nullopt},
+    {50'000, 14, 5.0},
+    {120'000, 30, std::nullopt}};
+  const auto l = run(kVolBars, live);
+  const auto f = run(kVolBars, inEventTimeOrder(live));
+  EXPECT_EQ(f.at(kT0Ms).value, 5.0);
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 5.0);
+  expectLiveEqualsFill(l, f);
+}
+
+// P2: no later in-order tick re-binds the open minute; the straggler must
+// re-take its pending sample itself.
+TEST(AsOfEventTime, AStragglerReSamplesTheOpenBar) {
+  const std::vector<Tick> live = {
+    {0, 10, 1.0}, {30'000, 11, 2.0},
+    {60'000, 20, std::nullopt},
+    {50'000, 14, 5.0},
+    {120'000, 30, std::nullopt}};
+  const auto l = run(kVolBars, live);
+  const auto f = run(kVolBars, inEventTimeOrder(live));
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 5.0);
+  expectLiveEqualsFill(l, f);
+}
+
+// P3: closed bars between the straggler's and the open one re-fire too.
+TEST(AsOfEventTime, AStragglerReFiresEveryLaterClosedBarWithinTheLateness) {
+  constexpr const char* kWide = R"({
+    "key":1,"streamKey":"BTC","field":"px",
+    "node":{"type":"BucketTime","ms":60000,"latenessMs":180000,
+            "child":{"type":"AtomicAccessor","streamKey":"BTC","field":"vol"}}
+  })";
+  const std::vector<Tick> live = {
+    {0, 10, 1.0}, {30'000, 11, 2.0},
+    {70'000, 20, std::nullopt}, {125'000, 30, std::nullopt},
+    {50'000, 14, 5.0},
+    {200'000, 40, std::nullopt}};
+  const auto l = run(kWide, live);
+  const auto f = run(kWide, inEventTimeOrder(live));
+  ASSERT_EQ(f.size(), 3u);
+  EXPECT_EQ(f.at(kT0Ms + kMinMs).value, 5.0);
+  EXPECT_EQ(f.at(kT0Ms + 2 * kMinMs).value, 5.0);
+  expectLiveEqualsFill(l, f);
+}
+
+// P7: a tree with NO bucketing clock reads the latest arrival, exactly as
+// before, even when a neighbour on the same store declared the key.
+TEST(AsOfEventTime, ANeighboursDeclarationDoesNotChangeAPlainTree) {
+  constexpr const char* kPlain = R"({
+    "key":2,"streamKey":"BTC","field":"px",
+    "node":{"type":"AtomicAccessor","streamKey":"BTC","field":"vol"}
+  })";
+  auto plainLastValues = [&](bool withNeighbour) {
+    AtomicStore store;
+    Dispatcher disp(nullptr, &store);
+    tree::Deps deps;
+    deps.store = &store;
+    deps.dispatcher = &disp;
+    std::vector<double> got;
+    auto responder = std::make_shared<nodes::Responder>(
+        [&got](const server::RequestKey&, const StreamValue& sv) {
+          if (auto d = std::get_if<double>(&sv.value)) got.push_back(*d);
+        },
+        server::RequestKey{2});
+    tree::BuiltChain neighbour;
+    if (withNeighbour) {
+      rapidjson::Document n;
+      n.Parse(kVolBars);
+      neighbour = tree::buildForRequest(
+          n, deps, std::make_shared<nodes::Responder>(
+                       [](const server::RequestKey&, const StreamValue&) {},
+                       server::RequestKey{1}));
+    }
+    rapidjson::Document d;
+    d.Parse(kPlain);
+    auto chain = tree::buildForRequest(d, deps, responder);
+    for (const Tick& t : std::vector<Tick>{{10'000, 10, 1.0}, {30'000, 11, 2.0},
+                                           {5'000, 12, std::nullopt}}) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      payload->AddMember("px", t.px, payload->GetAllocator());
+      if (t.vol) payload->AddMember("vol", *t.vol, payload->GetAllocator());
+      Event ev;
+      ev.symbol = "BTC";
+      ev.payload = payload;
+      ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+      disp.onTick(ev);
+    }
+    for (auto* c : {&chain, &neighbour}) {
+      for (auto& n : c->keepAlive) if (n) n->shutdown();
+      if (c->head) c->head->shutdown();
+    }
+    return got;
+  };
+  const auto alone = plainLastValues(false);
+  EXPECT_EQ(alone, (std::vector<double>{1.0, 2.0, 2.0}));
+  EXPECT_EQ(plainLastValues(true), alone);
+}
+
 // A key no clock declared a lookback on keeps the single latest-ARRIVAL slot,
 // exactly as before ENC-1841, and reports no versions.
 TEST(AsOfEventTime, AnUndeclaredKeyKeepsItsLatestArrivalSlot) {
@@ -198,7 +305,7 @@ TEST(AsOfEventTime, AnUndeclaredKeyKeepsItsLatestArrivalSlot) {
 // retains only the lookback span plus the newest version older than it.
 TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
   AtomicStore store;
-  store.declareLookback("BTC", "vol", 10 * kMsNs);
+  store.declareLookback("BTC", "vol", 1000 * kMsNs);
   store.setAt("BTC", "vol", 1.0, 100 * kMsNs);
   store.setAt("BTC", "vol", 3.0, 300 * kMsNs);
   store.setAt("BTC", "vol", 2.0, 200 * kMsNs);    // late
@@ -207,13 +314,20 @@ TEST(AsOfEventTime, ADeclaredKeyAnswersAsOfAndIsBounded) {
   EXPECT_FALSE(store.getAsOf("BTC", "vol", 50 * kMsNs, &known).has_value());
   EXPECT_TRUE(known) << "the key exists; it just had no value yet";
   EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 250 * kMsNs)), 2.5);
-  EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 3.0)
-      << "the latest by event time, not by arrival";
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 400 * kMsNs)), 3.0);
+  EXPECT_EQ(std::get<double>(*store.get("BTC", "vol")), 2.5)
+      << "get stays the latest arrival for every reader that asks no time";
 
-  // Far ahead: everything older than 1000ms - 10ms goes but the newest base.
-  store.setAt("BTC", "vol", 4.0, 1000 * kMsNs);
+  // Far ahead: everything older than 2000ms - 1000ms goes but the newest base.
+  store.setAt("BTC", "vol", 4.0, 2000 * kMsNs);
   EXPECT_EQ(store.versionCount("BTC", "vol"), 2u);
-  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 995 * kMsNs)), 3.0);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 1995 * kMsNs)), 3.0);
+  // A reader lagging by more than the lookback gets the oldest kept version
+  // (the documented limit), never silence.
+  known = false;
+  auto lag = store.getAsOf("BTC", "vol", 150 * kMsNs, &known);
+  ASSERT_TRUE(lag.has_value());
+  EXPECT_EQ(std::get<double>(*lag), 3.0);
 
   // An untimed write collapses the key to one version: today's behaviour.
   store.set("BTC", "vol", 8.0);
@@ -230,4 +344,13 @@ TEST(AsOfEventTime, BucketTimeDeclaresItsLookbackToItsPullChild) {
                 std::chrono::milliseconds(5'000));
   EXPECT_EQ(store.lookbackNs("BTC", "vol"), 5'000 * kMsNs);
   EXPECT_EQ(store.lookbackNs("BTC", "px"), -1) << "nobody declared px";
+}
+
+// A zero lookback still prunes: only the newest and the base survive.
+TEST(AsOfEventTime, AZeroLookbackKeepsOnlyTheNewestAndItsBase) {
+  AtomicStore store;
+  store.declareLookback("BTC", "vol", 0);
+  for (int i = 1; i <= 100; ++i) store.setAt("BTC", "vol", double(i), i * kMsNs);
+  EXPECT_LE(store.versionCount("BTC", "vol"), 2u);
+  EXPECT_EQ(std::get<double>(*store.getAsOf("BTC", "vol", 100 * kMsNs)), 100.0);
 }
