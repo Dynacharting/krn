@@ -11,6 +11,7 @@
 #include <memory>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -212,15 +213,34 @@ private:
     // identical overlap is harmless). The work is bounded by the closed
     // buckets kept, i.e. by the lateness span. Each bind is isolated: one
     // that throws is reported and the rest still run.
+    //
+    // ENC-1869: the re-samples join the queue a sampled write the clock never
+    // saw may have filled (a bar both re-sample is bound once, now, the newer
+    // sample replacing the queued one), and the whole queue is delivered with
+    // this clock value, oldest bucket first.
+    resample(child, eventTimeNs,
+             newestOfItsBucket ? std::optional<std::int64_t>(idx) : std::nullopt,
+             bindError);
+    return sequence(takeRefires());
+  }
+
+  // Under `mx_`. Re-sample, as of its own last event, each kept closed bar
+  // whose as-of answer a change at `sinceNs` may have moved — last event at
+  // or after `sinceNs` and before the child's `asOfChangedUntil(sinceNs)` —
+  // plus bucket `ownIdx` (a late clock value that is now that bucket's last
+  // event) whatever `until` says, and queue each in `refires_` (replacing an
+  // older queued sample of the same bar). Re-take the open bar's pending
+  // sample. Each bind is isolated.
+  void resample(const std::shared_ptr<INode>& child, std::int64_t sinceNs,
+                std::optional<std::int64_t> ownIdx, std::string& bindError) {
     std::int64_t until = std::numeric_limits<std::int64_t>::max();
     try {
-      until = child->asOfChangedUntil(eventTimeNs);
+      until = child->asOfChangedUntil(sinceNs);
     } catch (const std::exception& ex) {
       bindError = ex.what();
     } catch (...) {
       bindError = "unknown exception";
     }
-    std::vector<std::function<void()>> steps;
     auto bindOne = [&](const StreamValue& pulse) -> std::function<void()> {
       try {
         return child->bindAtClock(pulse);
@@ -231,14 +251,17 @@ private:
       }
       return {};
     };
-    for (auto it = closedLastNs_.find(idx); it != closedLastNs_.end(); ++it) {
+    // A bar whose last event is at or after `sinceNs` lies in its bucket or later.
+    for (auto it = closedLastNs_.lower_bound(bucketIndex(sinceNs, periodMs_));
+         it != closedLastNs_.end(); ++it) {
       const std::int64_t lastNs = it->second;
-      if (lastNs == 0 || lastNs < eventTimeNs) continue;
-      const bool changed = lastNs < until || (it->first == idx && newestOfItsBucket);
+      if (lastNs == 0 || lastNs < sinceNs) continue;
+      const bool changed = lastNs < until || (ownIdx && it->first == *ownIdx);
       if (!changed) continue;
       StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(it->first, periodMs_) : 0,
                         lastNs};
-      if (auto d = bindOne(pulse)) steps.push_back(std::move(d));
+      // An empty bind is an answer ("nothing then"): it replaces, too.
+      refires_[it->first] = bindOne(pulse);
     }
     if (clock_.started && bucketEventNs_ != 0) {
       StreamValue open{"", 0.0,
@@ -246,6 +269,19 @@ private:
                        bucketEventNs_};
       pending_ = bindOne(open);
     }
+  }
+
+  // Under `mx_`. The queued re-samples, oldest bucket first; empties dropped.
+  std::vector<std::function<void()>> takeRefires() {
+    std::vector<std::function<void()>> out;
+    out.reserve(refires_.size());
+    for (auto& [_, d] : refires_)
+      if (d) out.push_back(std::move(d));
+    refires_.clear();
+    return out;
+  }
+
+  static std::function<void()> sequence(std::vector<std::function<void()>> steps) {
     if (steps.empty()) return {};
     if (steps.size() == 1) return std::move(steps.front());
     return [steps = std::move(steps)]() { for (auto& s : steps) s(); };
@@ -260,6 +296,9 @@ private:
   // ENC-1823: per kept closed bucket, the event time its pulse sampled at
   // (0 for a closed bucket that had no data). Bounded by the lateness span.
   std::map<std::int64_t, std::int64_t> closedLastNs_;
+  // ENC-1869: closed bars re-sampled and not yet delivered, by bucket index.
+  // Delivered with the next clock value; bounded by the kept closed buckets.
+  std::map<std::int64_t, std::function<void()>> refires_;
   std::function<void()> pending_;   // the open bucket's latest sample
   std::int64_t bucketEventNs_{0};   // the open bucket's latest event time
   bool stopped_{false};
