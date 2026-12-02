@@ -146,3 +146,69 @@ TEST(ZZReview1851, RollupWithLongerUpstreamLateness) {
   diff(merged(*l), merged(*f));
   EXPECT_EQ(merged(*l), merged(*f));
 }
+
+// F3: a join over two DENSE, regular inputs on different grids (1 s and
+// 600 s, default lateness). The declared-lateness count is 2 + 2 = 4, so it
+// builds; but a 1 s key is kept until the 600 s input is past it by 1,200 s,
+// so ~1,800 keys are held and the safety cap evicts — taking the 600 s
+// input's own re-sendable bucket with it.
+namespace {
+struct PQ { std::int64_t ms; std::optional<double> px, qty; };
+std::optional<Log> runPQ(const std::string& json, const std::vector<PQ>& ticks, std::string* why) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store);
+  tree::Deps deps; deps.store = &store; deps.dispatcher = &disp;
+  Log log;
+  auto responder = std::make_shared<nodes::Responder>(
+      [&log](const server::RequestKey&, const StreamValue& sv) {
+        log[sv.bucketStartMs].push_back(show(sv.value));
+      }, server::RequestKey{1});
+  rapidjson::Document d; d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  tree::BuiltChain chain;
+  try { chain = tree::buildForRequest(d, deps, responder); }
+  catch (const std::exception& ex) { if (why) *why = ex.what(); return std::nullopt; }
+  for (const auto& t : ticks) {
+    auto p = std::make_shared<rapidjson::Document>(); p->SetObject();
+    if (t.px) p->AddMember("px", *t.px, p->GetAllocator());
+    if (t.qty) p->AddMember("qty", *t.qty, p->GetAllocator());
+    Event ev; ev.symbol = "BTC"; ev.payload = p; ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  return log;
+}
+std::string win(const char* f, int period, const char* fn) {
+  return std::string(R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":")") + f +
+         R"("},{"type":"TumblingWindow","periodMs":)" + std::to_string(period) +
+         R"(},{"type":"VectorReducer","fn":")" + fn + R"("}]})";
+}
+} // namespace
+
+TEST(ZZReview1851, MixedGridJoinCapEvictsAReSendableBucket) {
+  for (const char* type : {"Pack", "Aggregate"}) {
+    std::string json = std::string(type) == "Pack"
+      ? R"({"key":1,"streamKey":"BTC","field":"px","emit":"onBucketClose","node":{"type":"Pack","fields":{"p":)" +
+          win("px", 1000, "last") + R"(,"q":)" + win("qty", 600000, "sum") + "}}}"
+      : R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Aggregate","arity":2,"inputs":[)" +
+          win("px", 1000, "last") + "," + win("qty", 600000, "sum") + "]}}";
+    std::vector<PQ> live;
+    for (int s = 0; s < 1200; ++s) live.push_back({s * 1000LL + 500, double(s), 1.0});
+    live.push_back({599 * 1000LL + 900, std::nullopt, 1000.0});   // qty straggler, inside 600 s lateness
+    live.push_back({1200 * 1000LL + 500, 0.0, 0.0});
+    std::vector<PQ> fill = live;
+    std::stable_sort(fill.begin(), fill.end(), [](const PQ& a, const PQ& b) { return a.ms < b.ms; });
+    std::string why;
+    auto l = runPQ(json, live, &why);
+    auto f = runPQ(json, fill, &why);
+    ASSERT_TRUE(l && f) << type << ": " << why;
+    std::cout << type << " key0 live sends=" << l->count(kT0Ms) << "\n";
+    std::map<std::int64_t, std::string> lm, fm;
+    for (auto& [k, v] : *l) { std::string s; for (auto& x : v) s += x + "|"; lm[k] = v.back(); }
+    for (auto& [k, v] : *f) fm[k] = v.back();
+    std::cout << type << " key0: live=" << lm[kT0Ms] << " fill=" << fm[kT0Ms] << "\n";
+    diff(lm, fm);
+    EXPECT_EQ(lm, fm) << type;
+  }
+}
