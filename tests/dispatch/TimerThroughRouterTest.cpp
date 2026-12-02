@@ -927,3 +927,30 @@ TEST(ReviewProbe, All) {
   probe("packAfterTimerReaderInput", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,{"type":"Pack","fields":{"a":)" EXV R"(,"b":)" AAQ R"(}},{"type":"Field","name":"b"}]}})");
   probe("childlessTimerPackBoundAndPushInputs_shouldBuild", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},{"type":"Pack","fields":{"a":)" EXV R"(,"b":)" AAQ R"(}},{"type":"Field","name":"b"}]}})");
 }
+#define AB R"({"type":"Expr","expr":{"op":"add","args":[{"op":"mul","args":[{"ref":"a"},10000]},{"ref":"b"}]}})"
+TEST(ReviewProbe, Two) {
+  probe("packSibling_ba_combined", HDR R"("node":{"type":"Pack","fields":{"b":)" AAQ R"(,"a":)" BTP R"(}},"pipeline":[)" AB "]}");
+  probe("packSibling_ab_combined", HDR R"("node":{"type":"Pack","fields":{"a":)" BTP R"(,"b":)" AAQ R"(}},"pipeline":[)" AB "]}");
+  probe("packSiblingListener_ba_combined", HDR R"("node":{"type":"Pack","fields":{"b":{"type":"Listener","streamKey":"BTC","field":"qty"},"a":)" BTP R"(}},"pipeline":[)" AB "]}");
+  probe("packTwoTimers_canonical", HDR R"("node":{"type":"Pack","fields":{"b":{"type":"BucketTime","ms":60000,"child":)" AAQ R"(},"a":)" BTP R"(}},"pipeline":[)" AB "]}");
+  probe("timerChildPackListener_combined", HDR R"("node":{"type":"BucketTime","ms":60000,"child":{"type":"Pack","fields":{"b":{"type":"Listener","streamKey":"BTC","field":"qty"},"a":)" AAP R"(}}},"pipeline":[)" AB "]}");
+  probe("fanInNodeTimerPipelineReader", HDR R"("node":{"type":"Pack","fields":{"a":)" BTP R"(}},"pipeline":[{"type":"Field","name":"a"},)" AAQ "]}");
+  probe("fanInNodeChildlessTimerBoundReaderInField_ok", HDR R"("node":{"type":"Pack","fields":{"a":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},)" AAP R"(]}}},"pipeline":[{"type":"Field","name":"a"},)" EXV "]}");
+  probe("childlessTee2Readers_ok", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},{"type":"Tee","outputs":[)" AAP "," AAQ R"(]},)" EXV R"(]}})");
+  probe("childlessSwitch_ok", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},{"type":"Switch","select":0,"cases":[)" AAP R"(]},)" EXV R"(]}})");
+  probe("childlessSplit_ok", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},{"type":"GroupSplit","child":)" AAP R"(},)" EXV R"(]}})");
+  probe("childlessInnerChainHeadReader_ok", HDR R"("node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},{"type":"Chain","stages":[)" AAP "," EXV R"(]},)" EXV R"(]}})");
+  probe("letTwoBoundConsumers_ok", HDR R"("node":{"type":"Let","bindings":{"bar":{"type":"BucketTime","ms":60000}},
+     "body":{"type":"Tee","outputs":[{"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" AAP "," EXV R"(]},
+       {"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" AAQ "," EXV R"(]}]}}})");
+  probe("readerBeforeTimerViaLet_ok", HDR R"("node":{"type":"Let","bindings":{"q":)" AAQ R"(},
+     "body":{"type":"Chain","stages":[{"type":"Ref","name":"q"},)" BTP "," EXV R"(]}}})");
+  probe("timerChildSplitChainHeadReader_pipelinePush_ok", HDR R"("node":{"type":"BucketTime","ms":60000,"child":{"type":"GroupSplit","child":{"type":"Chain","stages":[)" AAP "," EXV R"(]}}},"pipeline":[)" EXV "]}");
+  probe("splitChildChildlessTimerBoundReader_ok", HDR R"("node":{"type":"GroupSplit","child":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000},)" AAP R"(]}}})");
+  probe("intervalChildlessThenReaderThenPush_ok", HDR R"("pipeline":[{"type":"Interval","ms":60000},)" AAP "," EXV "]}");
+  probe("tumblingInTeeSiblingReader_ok", HDR R"("node":{"type":"Tee","outputs":[{"type":"Chain","stages":[{"type":"TumblingWindow","ms":60000},{"type":"VectorReducer","fn":"last"}]},)" AAQ R"(]}})");
+  probe("teeAfterTimerOneOutputReader", HDR R"("node":{"type":"Chain","stages":[)" BTP R"(,{"type":"Tee","outputs":[)" EXV "," AAQ R"(]}]}})");
+  probe("letBindingUnrefTimer_ok", HDR R"("node":{"type":"Let","bindings":{"bar":)" BTP R"(},"body":)" AAQ R"(}})");
+  probe("letRefTwiceSameChain", HDR R"("node":{"type":"Let","bindings":{"bar":{"type":"BucketTime","ms":60000}},
+     "body":{"type":"Chain","stages":[{"type":"Ref","name":"bar"},)" AAP R"(,{"type":"Ref","name":"bar"},)" AAQ R"(]}}})");
+}
