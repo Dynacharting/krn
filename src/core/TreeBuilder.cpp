@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <set>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -2087,10 +2088,14 @@ private:
 // read — `AtomicAccessor`, a plugin node — declares it there. A split nested
 // in the child is caught by its own probe, because the sandbox Dispatcher
 // carries the request's elision setting (it never ticks, so the setting
-// changes nothing else). Refused even when every key the data will bring was
-// already declared: which keys arrive is the data's, not the build's, and a
-// tree that builds or not by what the feed sends first is not one build
-// (D-o: refuse, never approximate).
+// changes nothing else). Refused even when the read would happen to work: a
+// reader with a fixed `streamKey` that another branch already declared builds
+// per key and emits. That is a deliberate over-refusal: whether the child
+// works would depend on the rest of the tree, and for a reader keyed by the
+// split on which keys the data brings, so the split's own build could not
+// promise it (D-o: refuse, never approximate). Workaround: a `Listener`.
+// Not covered: a build with no Dispatcher in `deps` on a store an eliding
+// Dispatcher shares and has not yet sealed; no shipped builder does that.
 krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpec,
                                             const std::string&          defaultStreamKey,
                                             const krn::tree::Deps&      deps,
@@ -2143,18 +2148,21 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     if (elides) {
       const auto reads = probeStore.readKeys();
       if (!reads.empty()) {
+        std::set<std::string> names;
+        for (const auto& r : reads) names.insert(r.second);
         std::string fields;
-        for (const auto& r : reads) {
+        for (const auto& n : names) {
           if (!fields.empty()) fields += ", ";
-          fields += "'" + r.second + "'";
+          fields += "'" + n + "'";
         }
         throw std::runtime_error(
-          "GroupSplit: 'child' reads the store (" + fields + ") and storeWriteElision "
-          "is on. The child is built per key when that key's first value arrives, "
-          "after the first tick has sealed the store's read set, so its pull read "
-          "can never be declared and the key would emit nothing. Read the field "
-          "with a 'Listener' inside the child, or outside the split, or turn "
-          "storeWriteElision off (ENC-1867).");
+          "GroupSplit: 'child' pull-reads the store (field " + fields + ") and "
+          "storeWriteElision is on. The child is built per key when that key's "
+          "first value arrives, after the first tick has sealed the store's read "
+          "set, so the read is not declared at build and a key whose read was "
+          "never declared emits nothing. Read the field with a 'Listener' inside "
+          "the child, or outside the split, or turn storeWriteElision off "
+          "(ENC-1867).");
       }
     }
     if (deps.handOut) {
