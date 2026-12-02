@@ -491,6 +491,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/ReSentBucketReplayTest.cpp
     tests/dispatch/JoinReSentBucketTest.cpp
     tests/dispatch/HistoryBoundByLatenessTest.cpp
+    tests/dispatch/ZZReviewEnc1851Test.cpp
     tests/dispatch/TimerThroughTeeTest.cpp
     tests/dispatch/GroupSplitJoinTest.cpp
     tests/dispatch/WatermarkReplayTest.cpp
