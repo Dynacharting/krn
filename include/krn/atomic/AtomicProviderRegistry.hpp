@@ -64,6 +64,7 @@ public:
   // never approximate).
   static bool unregisterNamespace(const std::string& ns) {
     std::lock_guard<std::mutex> lk(mx());
+    fills().erase(ns);
     return map().erase(ns) > 0;
   }
 
@@ -72,6 +73,7 @@ public:
   static void clear() {
     std::lock_guard<std::mutex> lk(mx());
     map().clear();
+    fills().clear();
   }
 
   // TESTS ONLY (ENC-1874). Forget `ns` entirely: provider, fill declaration
