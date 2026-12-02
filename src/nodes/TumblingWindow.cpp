@@ -42,13 +42,15 @@ TumblingWindow::TumblingWindow(std::chrono::milliseconds period,
 // Event-time order, arrival order among equal times: insert after every value
 // whose time is <= this one. In-order data is a push_back. A keyed value first
 // removes the earlier view of its key (see `SymBucket`).
-void TumblingWindow::SymBucket::insert(double x, std::int64_t et, std::int64_t key) {
+void TumblingWindow::SymBucket::insert(double x, std::int64_t et, std::int64_t key,
+                                       bool w) {
   if (key != 0) {
     for (std::size_t i = 0; i < keys.size(); ++i) {
       if (keys[i] != key) continue;
       vals.erase(vals.begin() + i);
       ts.erase(ts.begin() + i);
       keys.erase(keys.begin() + i);
+      warm.erase(warm.begin() + i);
       break;
     }
   }
@@ -56,13 +58,28 @@ void TumblingWindow::SymBucket::insert(double x, std::int64_t et, std::int64_t k
     vals.push_back(x);
     ts.push_back(et);
     keys.push_back(key);
+    warm.push_back(w ? 1 : 0);
   } else {
     const auto pos = std::upper_bound(ts.begin(), ts.end(), et) - ts.begin();
     vals.insert(vals.begin() + pos, x);
     ts.insert(ts.begin() + pos, et);
     keys.insert(keys.begin() + pos, key);
+    warm.insert(warm.begin() + pos, static_cast<char>(w ? 1 : 0));
   }
   lastNs = ts.back();   // sorted by event time
+}
+
+bool TumblingWindow::SymBucket::allWarm() const {
+  for (char w : warm)
+    if (!w) return false;
+  return true;
+}
+
+// ENC-1839: a bucket at or before the first one this window saw may have
+// begun before the replay's first record, so its values may be a part of
+// live's: cold. Every later bucket lies wholly after that first value.
+bool TumblingWindow::bucketWarm(std::int64_t idx, const SymBucket& sb) const {
+  return firstIdx_ && idx > *firstIdx_ && sb.allWarm();
 }
 
 void TumblingWindow::onValue(const StreamValue& sv) {
@@ -73,6 +90,7 @@ void TumblingWindow::onValue(const StreamValue& sv) {
     std::vector<double> vec;
     std::int64_t        bucketStartMs;
     std::int64_t        eventTimeNs;
+    bool                warm;
   };
   std::vector<Emit> emits;
   std::shared_ptr<INode> ds;
@@ -97,6 +115,7 @@ void TumblingWindow::onValue(const StreamValue& sv) {
     if (!downstream_) return;   // shut down
 
     const std::int64_t idx = eventtime::bucketIndex(sv.eventTimeNs, periodMs_);
+    if (!firstIdx_) firstIdx_ = idx;   // ENC-1839: the first bucket is cold
     const bool inClosed = clock_.started && idx < clock_.bucket;
 
     if (inClosed) {
@@ -116,10 +135,11 @@ void TumblingWindow::onValue(const StreamValue& sv) {
             {{"symbol", sv.symbol}});
         } else {
           SymBucket& sb = (it == b.end()) ? b[sv.symbol] : it->second;
-          sb.insert(toDouble(sv.value), sv.eventTimeNs, sv.bucketStartMs);
+          sb.insert(toDouble(sv.value), sv.eventTimeNs, sv.bucketStartMs, sv.warm);
           ds = downstream_;
           emits.push_back(Emit{sv.symbol, sb.vals,
-                               eventtime::bucketStartMs(idx, periodMs_), sb.lastNs});
+                               eventtime::bucketStartMs(idx, periodMs_), sb.lastNs,
+                               bucketWarm(idx, sb)});
         }
       }
     } else {
@@ -137,7 +157,8 @@ void TumblingWindow::onValue(const StreamValue& sv) {
         emits.reserve(acc_.size());
         for (auto& kv : acc_) {
           if (kv.second.vals.empty()) continue;   // empty bucket: no emit
-          emits.push_back(Emit{kv.first, kv.second.vals, startMs, kv.second.lastNs});
+          emits.push_back(Emit{kv.first, kv.second.vals, startMs, kv.second.lastNs,
+                               bucketWarm(firstClosed, kv.second)});
         }
         // Keep the closed bucket only if a value can still reach it.
         if (firstClosed >= oldestKept) closed_[firstClosed] = std::move(acc_);
@@ -153,7 +174,8 @@ void TumblingWindow::onValue(const StreamValue& sv) {
           "TumblingWindow: max symbols reached, dropping",
           {{"symbol", sv.symbol}});
       } else {
-        acc_[sv.symbol].insert(toDouble(sv.value), sv.eventTimeNs, sv.bucketStartMs);
+        acc_[sv.symbol].insert(toDouble(sv.value), sv.eventTimeNs, sv.bucketStartMs,
+                               sv.warm);
       }
     }
   }
@@ -174,7 +196,7 @@ void TumblingWindow::onValue(const StreamValue& sv) {
   for (auto& e : emits) {
     try {
       ds->onValue(StreamValue{e.sym, ArgType{std::move(e.vec)}, e.bucketStartMs,
-                              e.eventTimeNs});
+                              e.eventTimeNs, 0, {}, e.warm});
     } catch (const std::exception& ex) {
       krn::util::logger().log(krn::util::LogLevel::Error,
         "TumblingWindow::onValue: downstream exception",

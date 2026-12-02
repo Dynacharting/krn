@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -103,9 +104,14 @@ private:
     std::vector<double>       vals;
     std::vector<std::int64_t> ts;
     std::vector<std::int64_t> keys;
+    std::vector<char>         warm;   // ENC-1839: each value's warm bit
     std::int64_t              lastNs{0};
-    void insert(double x, std::int64_t et, std::int64_t key);
+    void insert(double x, std::int64_t et, std::int64_t key, bool warm);
+    bool allWarm() const;
   };
+  // ENC-1839 (chart-fill D-p, M4): a bucket's emit is warm when it is later
+  // than the first bucket this window saw and every value in it is warm.
+  bool bucketWarm(std::int64_t idx, const SymBucket& sb) const;
   using Bucket = std::unordered_map<std::string, SymBucket>;
 
   const std::int64_t periodMs_;
@@ -127,6 +133,10 @@ private:
   // ENC-1823: the closed buckets that can still receive a late value, by
   // bucket index. Bounded by the lateness span; pruned as the data advances.
   std::map<std::int64_t, Bucket> closed_;
+  // ENC-1839: the bucket index of the first value this window received. It
+  // and every older bucket are cold: data before the replay's first record
+  // may have belonged to them.
+  std::optional<std::int64_t> firstIdx_;
 };
 
 } // namespace krn
