@@ -24,9 +24,13 @@
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/Responder.hpp"
 #include "krn/util/Config.hpp"
+#include "krn/util/Metrics.hpp"
+#include "krn/FunctionMap.hpp"
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <algorithm>
+#include <atomic>
+#include <stdexcept>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -409,5 +413,134 @@ TEST(AsOfBuiltin, AHistoryNeverHoldsMoreThanTheCapAtOneTime) {
       for (auto& n : c.keepAlive) if (n) n->shutdown();
       if (c.head) c.head->shutdown();
     }
+  }
+}
+
+// ── Round-2 review: a general harness (any fields per tick, any tree) ───────
+namespace {
+using FTick = std::pair<std::int64_t, std::map<std::string, double>>;
+
+std::map<std::int64_t, Merged> runTree(const std::string& barsJson,
+                                       const std::vector<std::string>& pushKeys,
+                                       const std::vector<FTick>& ticks,
+                                       const util::Config& cfg) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, cfg);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  std::map<std::int64_t, Merged> bars;
+  std::vector<tree::BuiltChain> chains;
+  auto build = [&](const std::string& json, std::map<std::int64_t, Merged>* out) {
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    EXPECT_FALSE(d.HasParseError()) << json;
+    chains.push_back(tree::buildForRequest(
+        d, deps, std::make_shared<nodes::Responder>(
+                     [out](const server::RequestKey&, const StreamValue& sv) {
+                       if (!out) return;
+                       const double* v = std::get_if<double>(&sv.value);
+                       auto it = out->find(sv.bucketStartMs);
+                       if (it == out->end() || sv.watermarkNs > it->second.watermarkNs)
+                         (*out)[sv.bucketStartMs] = Merged{sv.watermarkNs, v ? *v : -1.0};
+                     },
+                     server::RequestKey{static_cast<int>(chains.size() + 1)})));
+  };
+  build(barsJson, &bars);
+  for (const auto& k : pushKeys)
+    build(R"({"key":9,"streamKey":"BTC","field":")" + k + R"("})", nullptr);
+  for (const auto& [ms, f] : ticks) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    for (const auto& [name, v] : f) {
+      rapidjson::Value k(name.c_str(), payload->GetAllocator());
+      rapidjson::Value val(v);
+      payload->AddMember(k, val, payload->GetAllocator());
+    }
+    Event ev;
+    ev.symbol = "BTC";
+    ev.payload = payload;
+    ev.eventTimeNs = (kT0Ms + ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& c : chains) {
+    for (auto& n : c.keepAlive) if (n) n->shutdown();
+    if (c.head) c.head->shutdown();
+  }
+  return bars;
+}
+
+std::vector<FTick> sortedByTime(std::vector<FTick> t) {
+  std::stable_sort(t.begin(), t.end(),
+                   [](const FTick& a, const FTick& b) { return a.first < b.first; });
+  return t;
+}
+
+double lateDropped() {
+  const auto c = util::MetricRegistry::instance().snapshotCounters();
+  auto it = c.find("window.late_dropped");
+  return it == c.end() ? 0.0 : it->second;
+}
+} // namespace
+
+// Review 2, finding 1: ENC-1872 counts a dropped value ONCE per path. A tick
+// tells the store's watchers once, after every raw and builtin key it changed
+// is written — not once per builtin key the tree reads.
+TEST(AsOfBuiltin, ALateWriteIsCountedOnceHoweverManyBuiltinsItChanged) {
+  util::Config cfg;
+  cfg.atomicKeyNamespaceByField = true;
+  const std::string bars =
+      R"({"key":1,"streamKey":"BTC","field":"px",
+          "node":{"type":"BucketTime","ms":60000,
+                  "child":{"type":"Tee","outputs":[
+                    {"type":"AtomicAccessor","streamKey":"BTC","field":"vol"},
+                    {"type":"AtomicAccessor","streamKey":"BTC","field":"vol.mean"},
+                    {"type":"AtomicAccessor","streamKey":"BTC","field":"vol.sum"}]}}})";
+  const std::vector<FTick> ticks = {
+    {0, {{"px", 10}, {"vol", 1}}}, {60'000, {{"px", 11}, {"vol", 2}}},
+    {120'000, {{"px", 12}}}, {150'000, {{"px", 13}}},     // minute 0 is gone
+    {30'000, {{"vol", 5}}},                               // vol-only, too late
+    {180'000, {{"px", 14}}}};
+  const double before = lateDropped();
+  runTree(bars, {"vol", "vol.mean", "vol.sum"}, ticks, cfg);
+  EXPECT_EQ(lateDropped() - before, 1.0)
+      << "one late value was counted once per key it changed";
+}
+
+// Review 2, finding 2: a builtin that throws on some windows. The fill writes
+// no version where it throws (the one before stays in force); live must too,
+// and a straggler's earlier versions are recomputed even when the CURRENT
+// window throws.
+TEST(AsOfBuiltin, ABuiltinThatThrowsOnSomeWindowsMatchesTheFill) {
+  static std::atomic<int> n{0};
+  const std::string fn = "enc1842_throws13_" + std::to_string(n++);   // per invocation (ENC-1102)
+  FunctionMap::instance().registerFunction(fn, [](const std::vector<double>& w) {
+    double s = 0;
+    for (double x : w) {
+      if (x == 13) throw std::runtime_error("13");
+      s += x;
+    }
+    return s;
+  });
+  util::Config cfg;
+  cfg.atomicKeyNamespaceByField = true;
+  cfg.taHistoryMax = 2;
+  const std::string key = "vol." + fn;
+  const std::string bars =
+      R"({"key":1,"streamKey":"BTC","field":"px",
+          "node":{"type":"BucketTime","ms":60000,"latenessMs":240000,
+                  "child":{"type":"AtomicAccessor","streamKey":"BTC","field":")" + key +
+      R"("}}})";
+  const std::vector<FTick> ticks = {
+    {0, {{"px", 1}, {"vol", 1}}}, {30'000, {{"px", 1}, {"vol", 2}}},
+    {60'000, {{"px", 1}, {"vol", 3}}}, {70'000, {{"px", 1}, {"vol", 4}}},
+    {65'000, {{"vol", 13}}},                    // windows holding it throw
+    {130'000, {{"px", 1}, {"vol", 6}}}, {200'000, {{"px", 1}}}};
+  const auto l = runTree(bars, {"vol", key}, ticks, cfg);
+  const auto f = runTree(bars, {"vol", key}, sortedByTime(ticks), cfg);
+  ASSERT_EQ(l.size(), f.size());
+  for (const auto& [k, m] : f) {
+    ASSERT_TRUE(l.count(k)) << k;
+    EXPECT_DOUBLE_EQ(l.at(k).value, m.value) << "bucket +" << (k - kT0Ms) << "ms";
   }
 }
