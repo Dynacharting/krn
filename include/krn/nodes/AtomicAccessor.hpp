@@ -12,13 +12,13 @@ namespace krn {
 
 class AtomicAccessor final : public INode {
 public:
-  // ENC-1839 (chart-fill D-p, M4): whether a store value of a stream at an
+  // ENC-1839 (chart-fill D-p, M4): whether the store value of a key at an
   // event time is warm (Dispatcher::derivedWarmAt): a key an event computer
-  // writes holds a partial-history value until the computers' declared
-  // warm-up was ingested. The accessor cannot tell a computer's key from a raw
-  // field's, so every sample waits for it (conservative: a fill may widen
-  // further, never fill a cold value). Without a gate every sample is cold.
-  using WarmGate = std::function<bool(const std::string&, std::int64_t)>;
+  // writes holds a partial-history value until that computer's declared
+  // warm-up was ingested; a key no computer writes is a raw field, warm.
+  // Without a gate every sample is cold.
+  using WarmGate =
+      std::function<bool(const std::string&, const std::string&, std::int64_t)>;
 
   AtomicAccessor(std::string symbol,
                  std::string field,

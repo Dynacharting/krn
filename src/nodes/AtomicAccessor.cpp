@@ -90,10 +90,10 @@ std::function<void()> AtomicAccessor::bindAtClock(const StreamValue& clock) {
   }
   if (!ds) return {};
 
-  // ENC-1839: as warm as the clock, and only once what computers write for
-  // this stream had its declared warm-up by the clock's event time.
+  // ENC-1839: as warm as the clock, and only when the key's value then was
+  // (a computer's key: once that computer's declared warm-up was met).
   const bool warm = clock.warm && derivedWarm_ &&
-                    derivedWarm_(symbol_, clock.eventTimeNs);
+                    derivedWarm_(symbol_, field_, clock.eventTimeNs);
 
   // ENC-1280: an AtomicAccessor is clocked by its upstream, which for the
   // ENC-101 canonical pattern may be a BucketTime pulse. Sampling happens

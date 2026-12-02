@@ -60,13 +60,14 @@ inline const char* expectType(const rapidjson::Value& v) {
   return v["type"].GetString();
 }
 
-// ENC-1839: an AtomicAccessor's sample is warm only once the computers'
-// declared warm-up was ingested (Dispatcher::derivedWarmAt). No dispatcher:
-// no gate, so every sample is cold.
+// ENC-1839: an AtomicAccessor's sample is warm only when its key's value is
+// (Dispatcher::derivedWarmAt). No dispatcher: no gate, so every sample is cold.
 krn::AtomicAccessor::WarmGate warmGate(const krn::tree::Deps& deps) {
   const krn::Dispatcher* d = deps.dispatcher;
   if (!d) return {};
-  return [d](const std::string& sym, std::int64_t t) { return d->derivedWarmAt(sym, t); };
+  return [d](const std::string& sym, const std::string& field, std::int64_t t) {
+    return d->derivedWarmAt(sym, field, t);
+  };
 }
 
 inline std::string strOr(const rapidjson::Value& v,
