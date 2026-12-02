@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -57,6 +59,13 @@ public:
   bool bindAdvancesClock() const noexcept override {
     return samplesAtClock() && childClock_.bindAdvancesClock;
   }
+  // ENC-1841: children are built per key, later; remember it for them.
+  void declareAsOfLookback(const AsOfDemand& demand) override {
+    if (!samplesAtClock()) return;
+    std::unique_lock lk(mx_);
+    asOfDemand_ = demand;
+  }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // A materialize-only child is never handed the value, so it cannot read
   // behind it.
   bool readsBehindClock() const noexcept override {
@@ -81,6 +90,9 @@ private:
   std::unordered_map<std::string, std::shared_ptr<INode>> children_;
   // ENC-1833: set by shutdown(); guarded by mx_. Once set, no child is built.
   bool stopping_{false};
+  // ENC-1841 / ENC-1869: the clock's demand, for children built later.
+  // Guarded by mx_.
+  std::optional<AsOfDemand> asOfDemand_;
 };
 
 } // namespace krn

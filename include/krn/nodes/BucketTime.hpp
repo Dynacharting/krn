@@ -36,6 +36,15 @@ namespace krn {
 // latest event time seen minus the lateness is dropped, warned once and
 // counted (`lateDropped()`, metric `window.late_dropped`). Rule:
 // `eventtime::Lateness`; mechanics: `eventtime::BucketSampler`.
+//
+// A LATE WRITE TO A SAMPLED KEY THAT NEVER REACHES THE CLOCK (ENC-1869): a
+// pull child's keys are watched in the store, so a timed write to one at or
+// before the clock's latest event — a quote-only straggler under a trade
+// clock, or another symbol's key — re-samples every kept bar it changes and
+// the open bar's pending sample, without moving the clock. The re-sampled
+// closed bars are delivered WITH THE CLOCK'S NEXT VALUE, not at once: a bar
+// corrected that way waits for the next clock tick, exactly as a quiet open
+// bar does. A feed that may go quiet joins a heartbeat source (D-f, P1).
 class BucketTime final : public INode {
 public:
   // `ownsChild`: the child is a subtree this node was built with (a JSON
@@ -61,7 +70,18 @@ public:
   // ENC-1854: a value only moves the clock; a bucket is handed on later.
   bool withholdsValue() const noexcept override { return true; }
 
+  // ENC-1869: re-sampled closed bars waiting for the clock's next value.
+  std::size_t queuedRefires() const { return sampler_.queuedRefires(); }
+
+  ~BucketTime() override;
+
 private:
+  // ENC-1869: the store's handle on this clock (held weakly there). It
+  // outlives nothing: the destructor detaches it before the sampler goes.
+  class Watcher;
+  void onSampledWrite(std::int64_t eventTimeNs);
+  std::shared_ptr<Watcher> watcher_;
+
   const std::int64_t periodMs_;
   const std::shared_ptr<INode> child_;
   const bool childSamplesAtClock_;

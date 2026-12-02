@@ -25,6 +25,23 @@ public:
   bool samplesAtClock() const noexcept override { return true; }
   std::function<void()> bindAtClock(const StreamValue& clock) override;
 
+  // ENC-1841: the sample is taken as of the clock's event time, so the store
+  // keeps this key's versions back as far as the clock asks.
+  // Only an accessor a clock declared to reads as of a time; any other reads
+  // the latest arrival, as before. Called at build, before any value.
+  // ENC-1869: and the clock watches the key, so a timed write it never sees
+  // as a clock value still re-samples the bars it changes.
+  void declareAsOfLookback(const AsOfDemand& demand) override {
+    if (!store_ || demand.lookbackNs < 0) return;
+    store_->declareLookback(symbol_, field_, demand.lookbackNs);
+    if (demand.watcher) store_->watchVersions(symbol_, field_, demand.watcher);
+    asOf_.store(true, std::memory_order_release);
+  }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
+    if (!store_ || !asOf_.load(std::memory_order_acquire))
+      return std::numeric_limits<std::int64_t>::max();
+    return store_->asOfChangedUntil(symbol_, field_, sinceNs);
+  }
   // ENC-1764: warmed up once its key has a value — the store's last value of
   // a field may be arbitrarily old, so no span or count can plan it.
   std::optional<bool> warmupSatisfied() const noexcept override;
@@ -35,6 +52,7 @@ private:
   AtomicStore* store_;
 
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> asOf_{false};   // ENC-1841
   mutable std::mutex mx_;
   std::shared_ptr<INode> downstream_;
 };

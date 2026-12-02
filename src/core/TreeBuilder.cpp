@@ -795,6 +795,20 @@ public:
     return anyTargetSamplesAtClock_;
   }
 
+  // ENC-1841: a clock hop binds its targets at the clock's event time, so the
+  // clock's lookback reaches each target it binds.
+  void declareAsOfLookback(const krn::AsOfDemand& demand) override {
+    for (const auto& w : clockTargets_)
+      if (auto t = w.lock(); t && t->samplesAtClock()) t->declareAsOfLookback(demand);
+  }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
+    std::int64_t until = sinceNs;
+    for (const auto& w : clockTargets_)
+      if (auto t = w.lock(); t && t->samplesAtClock())
+        until = std::max(until, t->asOfChangedUntil(sinceNs));
+    return until;
+  }
+
   std::function<void()> bindAtClock(const krn::StreamValue& sv) override {
     if (stopping_.load(std::memory_order_acquire)) return {};
     std::vector<std::function<void()>> steps;
@@ -1132,6 +1146,12 @@ public:
   }
   bool bindAdvancesClock() const noexcept override {
     return head_->bindAdvancesClock();
+  }
+  void declareAsOfLookback(const krn::AsOfDemand& demand) override {   // ENC-1841
+    head_->declareAsOfLookback(demand);
+  }
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override {
+    return head_->asOfChangedUntil(sinceNs);
   }
   // ENC-1850: a value handed to the head reaches every later stage through
   // the stage before it, never through a clock. So a later stage that reads

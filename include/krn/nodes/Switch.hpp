@@ -44,6 +44,9 @@ public:
   // True when a bound branch is itself a timer (or binds one): an enclosing
   // timer must refuse it (ENC-1761).
   bool bindAdvancesClock() const noexcept override { return anyBoundBranchAdvancesClock_; }
+  // ENC-1841: the clock's lookback reaches every branch it may bind.
+  void declareAsOfLookback(const AsOfDemand& demand) override;
+  std::int64_t asOfChangedUntil(std::int64_t sinceNs) override;
   // Any branch may be handed the value, so any branch's answer.
   bool readsBehindClock() const noexcept override { return anyBranchReadsBehindClock_; }
   // ENC-1854: any branch may be handed the value, so only when all withhold it.
