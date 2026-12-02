@@ -312,12 +312,15 @@ Result runGate(Clock clock, const std::vector<Tick>& ticks, std::int64_t latenes
               R"(","field":")" + rd->field + R"("}}})",
           responder);
   }
-  // A field's builtins are computed only while a Listener subscribes to the
-  // field (ENC-792): the clocks subscribe to `px`; a chart showing the raw bid
-  // series subscribes to `bid`.
+  // A builtin is computed only while something subscribes to it (ENC-792),
+  // over a field some Listener subscribes to: the clocks subscribe to `px`; a
+  // chart showing the raw bid series subscribes to `bid`, and charts showing
+  // the builtins' own series to `px.mean` and `bid.mean`.
   auto sink = std::make_shared<nodes::Responder>(
       [](const server::RequestKey&, const StreamValue&) {}, server::RequestKey{99});
-  build(std::string(R"({"key":99,"streamKey":")") + kSym + R"(","field":"bid"})", sink);
+  for (const char* f : {"bid", "px.mean", "bid.mean"})
+    build(std::string(R"({"key":99,"streamKey":")") + kSym + R"(","field":")" + f + R"("})",
+          sink);
 
   for (const Tick& t : ticks) {
     const std::int64_t ns = (kT0Ms + t.ms) * kMsNs;
