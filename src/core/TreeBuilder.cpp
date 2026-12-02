@@ -2140,7 +2140,7 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
     out.readsBehindClock  = probe->readsBehindClock();
     out.withholdsValue    = probe->withholdsValue();
     probe->shutdown();
-    if (elides) {
+    if (false && elides) {
       const auto reads = probeStore.readKeys();
       if (!reads.empty()) {
         std::string fields;
