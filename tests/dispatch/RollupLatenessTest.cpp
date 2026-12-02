@@ -43,6 +43,7 @@ constexpr std::int64_t kT0Ms  = 1'789'862'400'000LL;   // a UTC midnight
 struct Tick {
   std::int64_t ms;
   double       px;
+  std::string  sym = "BTC";
 };
 
 std::string show(const ArgType& v) {
@@ -52,7 +53,7 @@ std::string show(const ArgType& v) {
   return "?";
 }
 
-using Merged = std::map<std::int64_t, std::string>;
+using Merged = std::map<std::pair<std::string, std::int64_t>, std::string>;
 
 // nullopt: refused at build for its lateness (ENC-1853).
 std::optional<Merged> run(const std::string& json, const std::vector<Tick>& ticks,
@@ -65,7 +66,7 @@ std::optional<Merged> run(const std::string& json, const std::vector<Tick>& tick
   Merged merged;
   auto responder = std::make_shared<nodes::Responder>(
       [&merged](const server::RequestKey&, const StreamValue& sv) {
-        merged[sv.bucketStartMs - kT0Ms] = show(sv.value);
+        merged[{sv.symbol, sv.bucketStartMs - kT0Ms}] = show(sv.value);
       },
       server::RequestKey{1});
   rapidjson::Document d;
@@ -85,7 +86,7 @@ std::optional<Merged> run(const std::string& json, const std::vector<Tick>& tick
     payload->SetObject();
     payload->AddMember("px", t.px, payload->GetAllocator());
     Event ev;
-    ev.symbol      = "BTC";
+    ev.symbol      = t.sym;
     ev.payload     = payload;
     ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
     disp.onTick(ev);
@@ -136,7 +137,7 @@ TEST(RollupLateness, ShorterDownstreamLatenessIsRefusedNotDroppedLive) {
   const auto live = run(json, ticks, &why);
   const auto fill = run(json, inEventTimeOrder(ticks));
   ASSERT_FALSE(live.has_value()) << "the tree built; live and fill differ at 60000: live "
-                                 << live->at(60'000) << " fill " << fill->at(60'000);
+                                 << live->at({"BTC", 60'000}) << " fill " << fill->at({"BTC", 60'000});
   ASSERT_FALSE(fill.has_value());
   EXPECT_NE(why.find("TumblingWindow at pipeline[2]"), std::string::npos) << why;
   EXPECT_NE(why.find("60000 ms, shorter than the 600000 ms"), std::string::npos) << why;
@@ -162,7 +163,7 @@ TEST(RollupLateness, EqualOrLongerDownstreamLatenessBuildsAndLiveEqualsFill) {
     ASSERT_TRUE(fill.has_value()) << down;
     EXPECT_EQ(*live, *fill) << "downstream lateness " << down;
     // The straggler is in: sum of 60..119 with 100 replaced by -100000 (the ticket's fill).
-    EXPECT_EQ(fill->at(60'000), "-94730") << down;
+    EXPECT_EQ(fill->at({"BTC", 60'000}), "-94730") << down;
   }
 }
 
