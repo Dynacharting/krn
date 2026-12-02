@@ -17,6 +17,8 @@
 #include "krn/nodes/Tee.hpp"
 #include "krn/util/Config.hpp"
 
+#include "../support/PerKeyFailNode.hpp"
+
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
@@ -165,10 +167,10 @@ TEST(LetBorrowedConsumer, OneRefNeverShutsTheCallersDownstream) {
 
 // --- The silenced sibling (the reviewer's live shape) -----------------------
 
-// Store-write elision on, only BTC/f declared. The split builds BTC's child on
-// BTC's first tick; ETH's child then throws at its AtomicAccessor (ETH/f was
-// never declared and the read set is sealed), and its unwind tears down the
-// Let it had already built. Before the fix that Let shut down the shared
+// The split builds BTC's child on BTC's first tick; ETH's child then throws at
+// its `TestPerKeyFail` (armed for ETH only — until ENC-1867 this was an
+// AtomicAccessor under store-write elision, a shape now refused at build), and
+// its unwind tears down the Let it had already built. Before the fix that Let shut down the shared
 // Worker, and BTC — whose child is healthy — went silent.
 //
 // The request's head Listener is on BTC, so ETH's value is handed to that head
@@ -182,7 +184,7 @@ constexpr const char* kSiblings = R"({
        "bindings":{"x":{"type":"Listener","field":"px"}},
        "body":{"type":"Tee","outputs":[
          {"type":"Ref","name":"x"},{"type":"Ref","name":"x"}]}},
-      {"type":"AtomicAccessor","field":"f"}]}},
+      {"type":"TestPerKeyFail"}]}},
     {"type":"Worker","fn":"last"}]}})";
 
 struct SiblingRun {
@@ -194,9 +196,8 @@ struct SiblingRun {
 SiblingRun runSiblings(bool sendEth) {
   SiblingRun r;
   AtomicStore store;
-  util::Config cfg;
-  cfg.storeWriteElision = true;
-  Dispatcher disp(nullptr, &store, cfg);
+  Dispatcher disp(nullptr, &store);
+  const testsupport::PerKeyFail::Arm arm(&store, "ETH");
   tree::Deps deps;
   deps.store      = &store;
   deps.dispatcher = &disp;
@@ -212,11 +213,9 @@ SiblingRun runSiblings(bool sendEth) {
     ADD_FAILURE() << "did not build: " << ex.what();
     return r;
   }
-  EXPECT_TRUE(store.declareRead("BTC", "f"));
 
   int i = 0;
   for (; i < 4; ++i) tick(disp, "BTC", i);
-  EXPECT_TRUE(store.readsSealed()) << "elision not in force: ETH's child would not throw";
   r.btcBeforeEth = probe->count("BTC");
 
   if (sendEth) {
