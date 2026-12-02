@@ -266,10 +266,14 @@ The build refuses such a join wherever the values meet. That includes a store re
 at an `Interval`'s pulse (a join inside its child) beside another window. Use
 `BucketTime` for every window input of the join, on one period. Values from one
 `Interval` only still build: a join inside its child that reads only the
-store, or two `Ref`s to one `Interval` binding. Whether a window type is keyed
-is read from its output-key declaration, so a plugin window that declares an
-event-time key is paired by key, and one that declares none is treated as an
-`Interval`.
+store, or two `Ref`s to one `Interval` binding. Two `Interval`s of one period
+on one clock are refused too, although they would pair correctly. The check
+cannot see that they share a clock, and on different clocks the same shape
+reads ahead. `Interval` stays unkeyed on purpose (ENC-1823): `BucketTime` is the
+keyed timer. Whether a window type is keyed is read from its output-key
+declaration. A plugin window that builds through `tree::pulseChildDeps` and
+`tree::markWindowHandsOut` is paired by key when it declares an event-time key,
+and treated as an `Interval` when it declares none.
 
 ### Resource caps
 

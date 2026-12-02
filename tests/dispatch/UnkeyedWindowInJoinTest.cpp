@@ -265,6 +265,29 @@ TEST(UnkeyedWindowInJoin, ADirectBuildIsRefusedToo) {
   EXPECT_EQ(disp.subscriptionCount(), 0u);
 }
 
+// ACCEPTED OVER-REFUSAL (review): two Intervals of one period on ONE clock
+// pair as one Interval around the join does, but the check cannot see a shared
+// clock, and on different clocks this shape reads ahead (above).
+TEST(UnkeyedWindowInJoin, TwoIntervalsOnOneClockAreRefusedStructurally) {
+  expectRefused1857(replay(request(
+    packAB(intervalOnRequestClock(60000),
+           R"({"type":"Interval","ms":60000,"child":{"type":"AtomicAccessor","streamKey":"BTC","field":"px"}})"))));
+}
+
+// Keyedness is read from each type's output-key declaration — the one
+// registration a new window type already makes.
+TEST(UnkeyedWindowInJoin, KeyednessIsReadFromTheOutputKeyDeclaration) {
+  rapidjson::Document d;
+  d.Parse(R"({"ms":60000})");
+  EXPECT_FALSE(tree::windowStampsBucket("Interval", d));
+  EXPECT_TRUE(tree::windowStampsBucket("BucketTime", d));
+  EXPECT_TRUE(tree::windowStampsBucket("TumblingWindow", d));
+  EXPECT_FALSE(tree::windowStampsBucket("NoSuchWindowType", d)) << "unknown: unkeyed";
+  rapidjson::Document bad;
+  bad.Parse(R"({"ms":0})");
+  EXPECT_FALSE(tree::windowStampsBucket("BucketTime", bad)) << "no key declared: unkeyed";
+}
+
 // ─── controls ──────────────────────────────────────────────────────────────
 
 // The keyed form on the qty clock, same grid: the join pairs by key, and bar 0

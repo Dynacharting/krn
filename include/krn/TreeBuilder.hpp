@@ -75,7 +75,8 @@ namespace tree {
   // its own; a `Let` gives each producer one feeding its `Ref`s'; a stage
   // feeding a node that withholds the value gets a mark that feeds nothing.
   // Every other builder copies `Deps`, so a new pass-through or push type
-  // needs no change. A new type that DELAYS its output must mark late and
+  // needs no change. A new type that DELAYS its output must mark late
+  // (`markWindowHandsOut`, below; its child built with `pulseChildDeps`) and
   // answer `withholdsValue`.
   //
   // ENC-1857: a join pairs late inputs by their bucket key (`bucketStartMs`).
@@ -226,6 +227,19 @@ namespace tree {
 
   // ENC-1851: the bound recorded for `spec`, or the default (cap only).
   HistoryBound historyBoundFor(const Deps& deps, const rapidjson::Value& spec);
+
+  // ENC-1854 / ENC-1857 — what a WINDOW node type's builder calls (engine or
+  // plugin), so a new window type needs nothing beyond its output-key
+  // declaration: `pulseChildDeps` gives the Deps its child is built with
+  // (driven by this window's pulse), and `markWindowHandsOut` marks its
+  // output late, from itself. Whether it stamps a bucket key a join can pair
+  // it by is read from the type's `declareOutputKeys` (an event-time key);
+  // without one it is treated as `Interval` (unkeyed).
+  bool windowStampsBucket(const std::string& type, const rapidjson::Value& spec);
+  void markWindowHandsOut(const Deps& deps, const std::string& type,
+                          const rapidjson::Value& spec);
+  Deps pulseChildDeps(const Deps& deps, const std::string& type,
+                      const rapidjson::Value& spec);
   // ENC-1851: records in `to` each bound `from` holds for a node of `orig`,
   // against the matching node of `copy` (a deep copy of `orig`).
   void readdressHistoryBounds(const HistoryBounds& from, const rapidjson::Value& orig,
