@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <optional>
 #include <mutex>
+#include <set>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -29,6 +30,13 @@ public:
   virtual ~AsOfWatcher() = default;
   virtual void onVersionWritten(std::int64_t eventTimeNs) = 0;
 };
+
+// ENC-1870: the default cap on the event-time versions one declared key keeps
+// (see the ENC-1841 block below). A safety cap in the spirit of ENC-1851's
+// `kMaxHistoryKeys`, sized in versions rather than buckets because versions
+// grow with tick rate, which no build can see: 1,000 ticks a second under a
+// one-minute lateness is 60,000. Reaching it is counted, not refused.
+inline constexpr std::size_t kMaxAsOfVersions = 100'000;
 
 class AtomicStore {
 public:
@@ -71,8 +79,20 @@ public:
   // declared a lookback on it — so a tree with no bucketing clock reads
   // exactly what it read before, whatever its neighbours declared. The
   // retention costs tick rate x lookback versions per declared key; an
-  // in-order write is an append and pruning pops from the front. A
-  // declaration is never withdrawn (like `declareRead`). An
+  // in-order write is an append and pruning pops from the front.
+  //
+  // ENC-1870: a declaration is REFERENCE-COUNTED and withdrawn when its
+  // declarer is torn down (`withdrawLookback`; `AtomicAccessor::shutdown`).
+  // The key keeps the widest LIVE declaration; once none remains it collapses
+  // back to the single latest-arrival slot, so a subscription's request JSON
+  // cannot leave history behind it. And the versions per key are CAPPED at
+  // `maxAsOfVersions()` (default `kMaxAsOfVersions`), whatever the lookback:
+  // past it the oldest version is dropped and counted
+  // (`store.asof_versions_dropped`, warned once) — the ENC-1851 safety-cap
+  // rule. Tick rate is data, not something a build can see, so the cap is
+  // counted when reached rather than refused at build. A reader asking for a
+  // time older than what the cap kept gets the oldest kept version (limit
+  // (1) below). An
   // UNTIMED write (`set` / `setBatch`, or a timed one with event time 0)
   // collapses a declared key to that one value, in force at every time: that
   // is exactly today's behaviour for writers that do not yet carry event time
@@ -107,11 +127,27 @@ public:
                                  bool* keyExists = nullptr) const;
 
   /// Keep versions of `(streamKey, field)` back `lookbackNs` (>= 0) from its
-  /// newest. The widest declaration wins; it never shrinks. May precede the
-  /// key's first write. A key that already holds a value keeps it as its
-  /// base version.
+  /// newest. The widest live declaration wins. May precede the key's first
+  /// write. A key that already holds a value keeps it as its base version.
+  /// Every call is one reference; pair it with `withdrawLookback`.
   void declareLookback(const std::string& streamKey, const std::string& field,
                        std::int64_t lookbackNs);
+
+  /// ENC-1870: drop ONE earlier `declareLookback(streamKey, field, lookbackNs)`.
+  /// The key keeps the widest declaration still live (pruned to it now); with
+  /// none left it collapses to the single latest-arrival slot. Withdrawing a
+  /// declaration that was never made is a no-op.
+  void withdrawLookback(const std::string& streamKey, const std::string& field,
+                        std::int64_t lookbackNs);
+
+  /// ENC-1870: the most versions one declared key keeps (>= 2: a version
+  /// and the base in force before it). Configure up front, like `setCaps`.
+  void setMaxAsOfVersions(std::size_t maxVersions);
+  std::size_t maxAsOfVersions() const;
+  /// Versions dropped by the cap since construction (a diagnostic).
+  std::uint64_t asOfVersionsDropped() const noexcept {
+    return _asOfVersionsDropped.load(std::memory_order_relaxed);
+  }
 
   // ENC-1869: a clock that samples `(streamKey, field)` as of a time must hear
   // about a write to it that it never sees as a clock value — a quote-only
@@ -241,7 +277,12 @@ private:
   // Under `_mutex` (unique). Return null when a cap refuses a new key.
   Slot* slotForWrite(const std::string& streamKey, const std::string& field);
   Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
-  static void write(Slot& s, ArgType value, std::int64_t eventTimeNs);
+  // Returns how many versions the cap dropped (ENC-1870).
+  std::size_t write(Slot& s, ArgType value, std::int64_t eventTimeNs);
+  // Trim `s.versions` to its lookback and the cap; returns the cap's drops.
+  std::size_t prune(Slot& s);
+  // Outside `_mutex`: count and warn once.
+  void countCapDrops(std::size_t n, const std::string& streamKey, const std::string& field);
   // ENC-1869: under `_mutex`; appends the live watchers of `(streamKey,
   // field)` to `out`, skipping ones already in it.
   void collectWatchers(const std::string& streamKey, const std::string& field,
@@ -264,8 +305,13 @@ private:
   std::size_t _maxStreamKeys{0};         // 0 = unlimited
   std::size_t _maxFieldsPerStreamKey{0}; // 0 = unlimited
   // ENC-1841: declared lookbacks, including for keys not written yet. Under
-  // `_mutex`.
-  std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> _lookbacks;
+  // `_mutex`. ENC-1870: one entry per live declaration (a multiset); the key
+  // keeps the largest. An empty multiset is erased.
+  std::unordered_map<std::string,
+      std::unordered_map<std::string, std::multiset<std::int64_t>>> _lookbacks;
+  std::size_t _maxAsOfVersions{kMaxAsOfVersions};   // ENC-1870, under `_mutex`
+  std::atomic<std::uint64_t> _asOfVersionsDropped{0};
+  std::atomic<bool> _warnedAsOfCap{false};
   // ENC-1869: watchers per key. Under `_mutex`. Empty in a tree with no
   // bucketing clock, so the write path pays one `empty()` check.
   std::unordered_map<std::string,
