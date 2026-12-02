@@ -231,7 +231,7 @@ TEST(ZZReview1851, ByNoneOverGroupSplitFillAlone) {
   auto f = run(json, ticks);
   ASSERT_TRUE(f);
   int msft = 0;
-  for (auto& [k, v] : *f) for (auto& x : v) if (x.find("p=10") != std::string::npos) ++msft;
+  for (auto& [k, v] : *f) for (auto& x : v) if (x.rfind("AAPL:p=1", 0) == 0) ++msft;
   std::cout << "MSFT buckets joined in the fill: " << msft << " of 19\n";
   EXPECT_EQ(msft, 19);
 }
