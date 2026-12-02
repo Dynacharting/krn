@@ -192,7 +192,9 @@ TEST(AsOfLookbackWithdraw, ASecondTreeKeepsTheKeyDeclared) {
   teardown(wide);
   EXPECT_EQ(rig.store.lookbackNs("BTC", "vol"), 60'000 * kMsNs);
   for (int i = 100; i < 300; ++i) rig.tick(i * 1'000);
-  EXPECT_LE(rig.store.versionCount("BTC", "vol"), 62u) << "pruned to the narrow span";
+  // ENC-1871: kept back to the clock's floor, which a tick's store write sees
+  // as of the PREVIOUS tick (the clock moves after the write): one more.
+  EXPECT_LE(rig.store.versionCount("BTC", "vol"), 63u) << "pruned to the narrow span";
   EXPECT_GT(rig.store.versionCount("BTC", "vol"), 1u);
   teardown(narrow);
   EXPECT_EQ(rig.store.lookbackNs("BTC", "vol"), -1);
