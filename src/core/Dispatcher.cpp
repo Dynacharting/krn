@@ -958,7 +958,7 @@ void Dispatcher::storeAndDeliverBuiltins(const std::string& symbol,
       // last `taHistoryMax` entries at or before it, exactly what the fill,
       // replaying in event-time order, computed there. An untimed tick writes
       // untimed, as before.
-      if (!view.timed || view.entries.empty()) {
+      if (true || !view.timed || view.entries.empty()) {  // NEG-CONTROL: slice 2 reverted
         _store->set(symbol, storedKey, result);
       } else {
         writeBuiltinVersions(symbol, field, storedKey, fn, view, result, deferred);
