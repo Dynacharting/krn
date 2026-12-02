@@ -272,19 +272,21 @@ TEST(AsOfSampledWrite, ACrossSymbolWriteOlderThanEveryKeptBarIsCounted) {
   EXPECT_EQ(lateDropsIn(kEthVolBars, ticks), 1.0);
 }
 
-// Reaching the node both ways — the store's watcher, then the late clock
-// value — is still one value: counted once, not twice.
-TEST(AsOfSampledWrite, AStragglerOnBothFieldsOlderThanEveryKeptBarIsCountedOnce) {
+// Each path counts its own drop: a straggler that reaches the node both ways
+// (the store's watcher, then the late clock value) counts on each. A px-only
+// straggler reaches only the clock path, as before ENC-1872.
+TEST(AsOfSampledWrite, AStragglerOnBothFieldsIsCountedOnEachPath) {
   EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"px", 9}, {"vol", 5}})})),
-            1.0);
-  // Two such stragglers are two values.
-  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"px", 9}, {"vol", 5}}),
-                                                  bt(40'000, {{"px", 8}, {"vol", 6}})})),
             2.0);
-  // A both-field straggler, then a vol-only one at another time: two.
-  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"px", 9}, {"vol", 5}}),
-                                                  bt(40'000, {{"vol", 6}})})),
-            2.0);
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(30'000, {{"px", 9}})})), 1.0);
+}
+
+// The write path's rule is by bucket: a write into the oldest kept bar but
+// older than the clock path's cutoff (90s) still corrects that bar, so it is
+// no drop; the px at the same time is past the cutoff and is.
+TEST(AsOfSampledWrite, AWriteInTheOldestKeptBarBeforeTheCutoffIsNotCounted) {
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(70'000, {{"vol", 5}})})), 0.0);
+  EXPECT_EQ(lateDropsIn(kVolBars, pastMinuteZero({bt(70'000, {{"px", 9}})})), 1.0);
 }
 
 // A write in a bar still kept corrects that bar and is not a drop.

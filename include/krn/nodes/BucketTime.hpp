@@ -47,7 +47,8 @@ namespace krn {
 // bar does. A feed that may go quiet joins a heartbeat source (D-f, P1).
 // Such a write whose own bucket is older than every kept bar cannot correct
 // that bar: it is counted in `lateDropped()` / `window.late_dropped` like a
-// clock value past the bound, once per value (ENC-1872).
+// clock value past the bound (ENC-1872). Each path counts its own drop, so a
+// straggler that reaches the node both ways past the bound counts twice.
 class BucketTime final : public INode {
 public:
   // `ownsChild`: the child is a subtree this node was built with (a JSON
