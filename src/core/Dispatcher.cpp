@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -359,7 +360,11 @@ void Dispatcher::ingest(const std::string& symbol,
     }
   }
 
-  engine::ComputeContext ctx{ _store, this, _threadPool, eventTimeNs };
+  // ENC-1843: a computer's timed writes (`ctx.setAt` / `setVersions`) add
+  // their watchers to this tick's deferred set, told once below with the raw
+  // fields' and builtins'.
+  engine::ComputeContext ctx{ _store, this, _threadPool, eventTimeNs,
+                              &deferredWatchers };
   // ENC-1760: dates every synchronous `notifyListeners` a computer makes from
   // here to the end of the computer loops. Scoped to exactly those loops —
   // the fan-out below stamps its own values explicitly.
