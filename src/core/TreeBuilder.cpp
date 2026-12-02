@@ -2770,8 +2770,8 @@ void registerBuiltinNodeTypes() {
   // Tee fans each incoming value out to every output subtree, unchanged. Each
   // entry of "outputs" is built as an independent subtree terminating in the
   // shared `downstream`, so a Tee taps one upstream value into N parallel
-  // branches. The data-plane multi-downstream primitive underpinning
-  // let-bindings (ENC-647) and Switch (ENC-650).
+  // branches. It owns (and shuts down) every branch it built; a Let's Ref
+  // fan-out is a Tee over BORROWED outputs, which it never shuts (ENC-1837).
   NodeTypeRegistry::registerNodeType("Tee",
     [](const rapidjson::Value& v, const std::string& defaultStreamKey,
        const tree::Deps& deps, std::shared_ptr<INode> downstream)
@@ -2942,7 +2942,7 @@ void registerBuiltinNodeTypes() {
   // Ref taps a named let-binding (ENC-647). It registers its downstream as a
   // consumer of the binding in the active scope and returns a no-op stub — the
   // binding's producer (built by the enclosing Let) fans its values into this
-  // downstream via a Tee. Errors if used outside a Let or naming an unknown
+  // downstream via a borrowing Tee (ENC-1837). Errors if used outside a Let or naming an unknown
   // binding.
   NodeTypeRegistry::registerNodeType("Ref",
     [](const rapidjson::Value& v, const std::string& /*defaultStreamKey*/,
@@ -2975,8 +2975,9 @@ void registerBuiltinNodeTypes() {
   // tree into a reuse DAG. Shape: {"type":"Let","bindings":{name:<producer>},
   // "body":<subtree-with-Refs>}. Two passes: (1) build the body under a fresh
   // scope so Refs register their consumers; (2) for each referenced binding,
-  // build its producer ONCE feeding a Tee over its consumers (or the lone
-  // consumer directly). Unreferenced bindings are not built. Producers see the
+  // build its producer ONCE feeding a Tee over its consumers (or the
+  // lone consumer directly). The consumers are borrowed, so the fan-out never
+  // shuts them down (ENC-1837). Unreferenced bindings are not built. Producers see the
   // OUTER scope only, so sibling bindings can't reference each other — no
   // cycles, preserving the bounded/total invariant.
   NodeTypeRegistry::registerNodeType("Let",
@@ -3020,9 +3021,11 @@ void registerBuiltinNodeTypes() {
         if (consumers.size() == 1) {
           sink = consumers.front();
         } else {
-          auto tee = std::make_shared<Tee>(consumers);
-          roots.push_back(tee);  // own the Tee (a Listener producer holds it weakly)
-          sink = tee;            // lifecycle, NOT a clock target (ENC-1290)
+          // Borrowed consumers: a Tee over Outputs::Borrowed, so tearing the Let
+          // down never shuts a node the Let did not build (ENC-1837).
+          auto fan = std::make_shared<Tee>(consumers, Tee::Outputs::Borrowed);
+          roots.push_back(fan);  // own the fan-out (a Listener producer holds it weakly)
+          sink = fan;            // lifecycle, NOT a clock target (ENC-1290)
         }
 
         // ENC-1852: what reads after the producer is what reads at or after
