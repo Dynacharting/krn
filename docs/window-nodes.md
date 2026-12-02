@@ -74,12 +74,34 @@ Rules, all pinned in `tests/nodes/TumblingWindowTest.cpp` and
   (a new one is placed in key order), and the Worker re-emits that key **and
   every later key it holds**, since their running result changed with it. The
   merged output then equals a run that saw only the newer copy. Unkeyed values
-  still append. The re-sends are bounded by the window's `latenessMs`. Every
-  other node either keeps the last value per input (`Pack`, `Aggregate`) or
+  still append. The re-sends are bounded by the window's `latenessMs`. The
+  joins (`Pack`, `Aggregate`) pair by bucket key (below); every other node
   keeps no state. `fn` still sees at most 1000 entries (`MAX_ACC`), the window
   ending at each output's own entry; the Worker holds 2000 so it can recompute
   those windows. A re-send more than 1000 entries back is dropped and counted
   in `worker.late_dropped`, never miscounted.
+- **A join pairs a re-sent bucket with the other inputs' SAME bucket**
+  (ENC-1847). `Pack` and `Aggregate` keep each input's keyed values per bucket
+  key, so when one input re-sends a closed bucket its new value is joined with
+  the other inputs' values for that bucket — not with whatever they hold now.
+  A `Pack` with `emit: onBucketClose` re-emits the bucket once every field
+  holds a value for it; with `onUpdate`, the record for a key takes each
+  field's value *as of* that key (its value for the greatest key at or before
+  it, so a field that skipped a bucket is carried forward, as combineLatest
+  did), and a value for a key also re-emits the later keys whose record read
+  it — each at an event time inside its own key, so a rollup downstream places
+  it right. When every input's values arrive in key order across all inputs,
+  both policies behave exactly as before; when one input lags another (it
+  closes a bucket after another input has moved on), the lagging bucket is no
+  longer torn or lost but joined with the same bucket. An
+  `Aggregate` whose inputs are all keyed keeps one tuple per key and re-emits
+  it when any member is re-sent; a bucket one input never emits completes no
+  tuple. An `Aggregate` with an unkeyed input (a raw source beside a window)
+  keeps the old barrier: its output reports no keys, so it is unfillable. Each
+  join keeps the newest 1000 keys per stream (`MAX_KEYS`, the reach of a
+  `Worker`); a value for an older key is dropped and counted in
+  `pack.late_dropped` / `aggregate.late_dropped`, never joined with the wrong
+  bucket.
 - **A rollup's period must be a whole multiple of the upstream grid.** A
   re-sent upstream bar carries the event time of its newest value, so with a
   period that does not divide evenly (60 s into 30 s or 90 s) it can land in a
