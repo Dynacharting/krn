@@ -274,22 +274,23 @@ TEST(RollupLateness, RawSourceMergedBesideTheReSendsIsRefused) {
   expectRefusedNotDroppedLive(json, skewTicks("ETH", "BTC"), "a raw source merged beside it");
 }
 
-// Two windows joined, then rolled up: the inputs advance separately.
-TEST(RollupLateness, RollupOverAJoinOfWindowsIsRefused) {
-  auto windowed = [](const char* sym) {
-    return std::string(R"({"type":"Chain","stages":[{"type":"Listener","streamKey":")") + sym +
-           R"(","field":"px"},{"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
+// KNOWN LIMIT (see refuseShortLateness): a rollup below a JOIN of windows is not
+// refused — ENC-1847 builds Pack -> Field -> TumblingWindow on purpose. Its
+// inputs advance separately by a gap nothing declares; pinned so a change to
+// that ruling is deliberate.
+TEST(RollupLateness, RollupBelowAJoinOfWindowsStillBuilds) {
+  auto windowed = [](const char* field) {
+    return std::string(R"({"type":"Chain","stages":[{"type":"Listener","streamKey":"BTC","field":")") +
+           field + R"("},{"type":"TumblingWindow","periodMs":1000,"latenessMs":60000},)"
            R"({"type":"VectorReducer","fn":"last"}]})";
   };
   const std::string json =
-      R"({"key":1,"streamKey":"AAPL","field":"px","node":{"type":"Chain","stages":[)"
-      R"({"type":"Aggregate","by":"none","arity":2,"inputs":[)" + windowed("AAPL") + "," +
-      windowed("MSFT") + R"(]},)"
-      R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":240000},)"
+      R"({"key":1,"streamKey":"BTC","field":"px","node":{"type":"Chain","stages":[)"
+      R"({"type":"Pack","fields":{"p":)" + windowed("px") + R"(,"q":)" + windowed("qty") +
+      R"(}},{"type":"Field","name":"p"},)"
+      R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":60000},)"
       R"({"type":"VectorReducer","fn":"sum"}]}})";
-  std::string why;
-  EXPECT_FALSE(run(json, {}, &why).has_value());
-  EXPECT_NE(why.find("ENC-1853"), std::string::npos) << why;
+  EXPECT_TRUE(run(json, {}).has_value());
 }
 
 // The single-symbol rollup at equal lateness still builds: live == fill.

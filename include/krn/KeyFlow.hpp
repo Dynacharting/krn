@@ -167,7 +167,11 @@ public:
   // >= t; the downstream window has seen no event time past latest_up, so it
   // accepts that re-send whenever lateness_down >= lateness_up. Shorter, live
   // drops the re-send (window.late_dropped) a fill — which has no stragglers —
-  // keeps. Refused rather than approximated.
+  // keeps. Refused rather than approximated. The argument needs every value
+  // reaching the window to come through that one clock, so it also refuses
+  // re-sends arriving beside a GroupSplit's per-symbol windows or a raw source
+  // (`perSymbolClocks`, or reach with no reliable key). A rollup below a join
+  // of windows (`skewed`) is a known limit, not refused (see KeyFlow.cpp).
   static void refuseShortLateness(const KeyFlowState& in, const rapidjson::Value& spec,
                                   std::int64_t periodNs, const std::string& type,
                                   const std::string& path);
