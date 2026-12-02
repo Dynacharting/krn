@@ -181,15 +181,6 @@ std::size_t AtomicStore::write(Slot& s, ArgType value, std::int64_t eventTimeNs)
       s.versions.begin(), s.versions.end(), eventTimeNs,
       [](std::int64_t t, const auto& v) { return t < v.first; });
   s.versions.emplace(pos, eventTimeNs, std::move(value));
-<<<<<<< HEAD
-  prune(s);
-}
-
-// Keep [newest - lookback, newest] and the newest version older than that
-// (the value in force at the cutoff). Pops from the front: O(removed).
-void AtomicStore::prune(Slot& s) {
-  if (s.versions.empty()) return;
-=======
   return prune(s);
 }
 
@@ -197,7 +188,6 @@ std::size_t AtomicStore::prune(Slot& s) {
   if (s.lookbackNs < 0 || s.versions.empty()) return 0;
   // Keep [newest - lookback, newest] and the newest version older than that
   // (the value in force at the cutoff). Pops from the front: O(removed).
->>>>>>> origin/master
   const std::int64_t newest = s.versions.back().first;
   std::int64_t cutoff = 0;
   if (!__builtin_sub_overflow(newest, s.lookbackNs, &cutoff)) {   // overflow keeps all
@@ -274,17 +264,12 @@ void AtomicStore::setBatch(const std::string& streamKey,
 
 void AtomicStore::setBatchAt(const std::string& streamKey,
                              const std::vector<std::pair<std::string, ArgType>>& fields,
-<<<<<<< HEAD
                              std::int64_t eventTimeNs,
                              std::vector<std::shared_ptr<AsOfWatcher>>* deferred) {
   std::vector<std::shared_ptr<AsOfWatcher>> own;
   std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
-=======
-                             std::int64_t eventTimeNs) {
-  std::vector<std::shared_ptr<AsOfWatcher>> watchers;
   std::size_t capDrops = 0;
   const std::string* capField = nullptr;
->>>>>>> origin/master
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
@@ -365,6 +350,7 @@ void AtomicStore::setDerivedAt(
   if (versions.empty()) return;
   std::vector<std::shared_ptr<AsOfWatcher>> own;
   std::vector<std::shared_ptr<AsOfWatcher>>& watchers = deferred ? *deferred : own;
+  std::size_t capDrops = 0;
   {
     WriterQueueTicket ticket(_writersQueued);
     std::unique_lock lock(_mutex);
@@ -396,10 +382,11 @@ void AtomicStore::setDerivedAt(
           s->versions.emplace(lo, t, *v);
         }
       }
-      prune(*s);
+      capDrops = prune(*s);
     }
     if (!_watchers.empty()) collectWatchers(streamKey, field, watchers);
   }
+  countCapDrops(capDrops, streamKey, field);   // ENC-1870: outside the lock
   // ENC-1869's watchers, as for a timed write, at the time the change was
   // made (`asOfChangedUntil` answers "forever" from it for a derived key).
   if (!deferred) notify(watchers, changedAtNs != 0 ? changedAtNs : versions.front().first);
@@ -411,7 +398,8 @@ AtomicStore::declaredLookbacks(const std::string& streamKey) const {
   std::shared_lock lock(_mutex);
   auto it = _lookbacks.find(streamKey);
   if (it == _lookbacks.end()) return out;
-  out.assign(it->second.begin(), it->second.end());
+  for (const auto& [field, live] : it->second)
+    if (!live.empty()) out.emplace_back(field, *live.rbegin());   // the widest
   return out;
 }
 
@@ -451,17 +439,10 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
   WriterQueueTicket ticket(_writersQueued);
   std::unique_lock lock(_mutex);
   ticket.release();
-<<<<<<< HEAD
-  auto [dIt, inserted] = _lookbacks[streamKey].try_emplace(field, lookbackNs);
-  if (inserted || lookbackNs > dIt->second)
-    _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
-  if (!inserted) dIt->second = std::max(dIt->second, lookbackNs);   // never shrinks
-  const std::int64_t declared = dIt->second;
-=======
   auto& live = _lookbacks[streamKey][field];
   live.insert(lookbackNs);                 // one reference (ENC-1870)
   const std::int64_t declared = *live.rbegin();
->>>>>>> origin/master
+  _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
   auto skIt = _data.find(streamKey);
   if (skIt == _data.end()) return;
   auto it = skIt->second.find(field);
@@ -495,6 +476,7 @@ void AtomicStore::withdrawLookback(const std::string& streamKey, const std::stri
     auto one = f->second.find(lookbackNs);
     if (one == f->second.end()) return;      // never declared: nothing to withdraw
     f->second.erase(one);
+    _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
     const std::int64_t remaining = f->second.empty() ? -1 : *f->second.rbegin();
     if (f->second.empty()) {
       lk->second.erase(f);

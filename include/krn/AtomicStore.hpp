@@ -203,7 +203,7 @@ public:
   std::vector<std::pair<std::string, std::int64_t>> declaredLookbacks(
       const std::string& streamKey) const;
 
-  /// Bumped whenever a declared lookback is added or widened.
+  /// Bumped whenever a lookback is declared or withdrawn (ENC-1870).
   std::uint64_t lookbackGeneration() const noexcept {
     return _lookbackGen.load(std::memory_order_acquire);
   }
@@ -321,17 +321,12 @@ private:
   // Under `_mutex` (unique). Return null when a cap refuses a new key.
   Slot* slotForWrite(const std::string& streamKey, const std::string& field);
   Slot* slotForWrite(FieldMap& fm, const std::string& streamKey, const std::string& field);
-<<<<<<< HEAD
-  static void write(Slot& s, ArgType value, std::int64_t eventTimeNs);
-  static void prune(Slot& s);
-=======
   // Returns how many versions the cap dropped (ENC-1870).
   std::size_t write(Slot& s, ArgType value, std::int64_t eventTimeNs);
   // Trim `s.versions` to its lookback and the cap; returns the cap's drops.
   std::size_t prune(Slot& s);
   // Outside `_mutex`: count and warn once.
   void countCapDrops(std::size_t n, const std::string& streamKey, const std::string& field);
->>>>>>> origin/master
   // ENC-1869: under `_mutex`; appends the live watchers of `(streamKey,
   // field)` to `out`, skipping ones already in it.
   void collectWatchers(const std::string& streamKey, const std::string& field,
@@ -354,11 +349,6 @@ private:
   std::size_t _maxStreamKeys{0};         // 0 = unlimited
   std::size_t _maxFieldsPerStreamKey{0}; // 0 = unlimited
   // ENC-1841: declared lookbacks, including for keys not written yet. Under
-<<<<<<< HEAD
-  // `_mutex`.
-  std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> _lookbacks;
-  std::atomic<std::uint64_t> _lookbackGen{0};   // ENC-1842
-=======
   // `_mutex`. ENC-1870: one entry per live declaration (a multiset); the key
   // keeps the largest. An empty multiset is erased.
   std::unordered_map<std::string,
@@ -366,7 +356,7 @@ private:
   std::size_t _maxAsOfVersions{kMaxAsOfVersions};   // ENC-1870, under `_mutex`
   std::atomic<std::uint64_t> _asOfVersionsDropped{0};
   std::atomic<bool> _warnedAsOfCap{false};
->>>>>>> origin/master
+  std::atomic<std::uint64_t> _lookbackGen{0};   // ENC-1842: bumped on (un)declare
   // ENC-1869: watchers per key. Under `_mutex`. Empty in a tree with no
   // bucketing clock, so the write path pays one `empty()` check.
   std::unordered_map<std::string,
