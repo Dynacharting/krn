@@ -85,14 +85,11 @@ public:
     if (!child || eventTimeNs == 0 || periodMs_ <= 0) return {};
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_) return {};   // nothing binds or fires after reset()
-    // ENC-1872: a drop the store's watcher already counted for this value.
-    const std::optional<std::int64_t> writeDropped = std::exchange(writeDroppedNs_, std::nullopt);
 
     // ENC-1823: a value in a bucket the clock has passed.
     if (keepsLate_ && clock_.started &&
         bucketIndex(eventTimeNs, periodMs_) < clock_.bucket)
-      return onLate(child, childSamplesAtClock, eventTimeNs, bindError,
-                    writeDropped == eventTimeNs ? nullptr : droppedLate);
+      return onLate(child, childSamplesAtClock, eventTimeNs, bindError, droppedLate);
 
     // ENC-1869: bars re-sampled for a write the clock never saw ride this
     // clock value, ahead of anything it closes (they are older buckets).
