@@ -114,8 +114,11 @@ struct ComputeContext {
   // before the Dispatcher delivers the tick's raw fields, so a `GroupSplit`
   // child built by that delivery (a new key's first value) that pulls or
   // clocks an output this compute skipped finds it missing or stale on that
-  // first tick, and gets it from the stream's next compute. Live only: the
-  // fill walk refuses a lazily built node over any history node.
+  // first tick, and gets it from the stream's next compute — unless the
+  // computer implements `IEventComputer::onLateRead` (ENC-1920), which the
+  // Dispatcher calls before that reader's first read. The fill walk refuses a
+  // tree whose lazily built node reads a key of a computer that does not
+  // declare it (`FillDeclaration::answersLateReads`).
   //
   // Another COMPUTER that reads this one's outputs through `ctx.store` is not
   // one of the three ways unless it calls `declareRead` for them (before the
@@ -126,6 +129,27 @@ struct ComputeContext {
   // generation); without a store the store half is.
   bool isRead(const std::string& streamKey, const std::string& field) const;
   std::uint64_t readInterestGeneration() const noexcept;
+};
+
+// ENC-1920 — A READ DECLARED AFTER DATA STARTED FLOWING (chart-fill SPEC D-g:
+// history = live; refuse, never approximate). See `IEventComputer::onLateRead`.
+struct LateRead {
+  std::string   streamKey;
+  std::string   field;
+  // How far back the reader can look: the store's retention for the key as
+  // it stands now (`AtomicStore::retention`). Not `declared()`: the reader
+  // reads only the latest value.
+  AsOfRetention retention;
+  // The newest event time this stream has ingested of the computer's event
+  // type (also `ctx.eventTimeNs` for the call; 0 when the stream is untimed).
+  std::int64_t  newestNs { 0 };
+
+  // The oldest event time the reader may read the key as of: `newestNs` when
+  // it reads only the latest, else the retention's cutoff (INT64_MIN: every
+  // version kept).
+  std::int64_t fromNs() const noexcept {
+    return retention.declared() ? retention.cutoffNs(newestNs) : newestNs;
+  }
 };
 
 // Computers materialize derived values (TA, aggregates, etc.) from an inbound
@@ -174,6 +198,63 @@ public:
   // the computer is still entered, exactly as it was before this type took a
   // FieldSource, and decides for itself what to do with no fields.
   void computeEvent(const Event& e, ComputeContext& ctx);
+
+  // ENC-1920 — THE LATE-READ HOOK. A computer that computes only the outputs
+  // something reads (`ComputeContext::isRead`, ENC-1900) has not computed a
+  // key nobody read. When a reader of such a key appears AFTER the stream's
+  // data started flowing — a `GroupSplit` child built by a value, a request
+  // subscribed mid-stream — its first read happens before the computer's next
+  // compute, and would find nothing (or a stale value) unless some other
+  // request happened to read the same key: output that depends on co-tenancy,
+  // so live != fill.
+  //
+  // So the Dispatcher calls this, synchronously, when a NEW pull read
+  // (`AtomicStore::declareRead`) or a lookback (`declareLookback`) is declared
+  // on a key of a stream that has already ingested records of this
+  // computer's event type — before the reader's first read. `read` says how
+  // far back the reader can look (`read.fromNs()`). A key the computer does
+  // not produce: return nullopt.
+  //
+  // To answer, write the key through `ctx.setAt` / `ctx.setVersions` (as of
+  // `ctx.eventTimeNs`, the stream's newest event time; versions back to
+  // `read.fromNs()` when the reader looks back) and return the OLDEST EVENT
+  // TIME FROM WHICH WHAT YOU WROTE IS EXACT — what live would hold had the key
+  // been read all along, your declared warm-up included (INT64_MIN: every
+  // time the reader can ask). The engine marks the key cold before that time,
+  // and cold altogether when your declared warm-up is not met for the stream
+  // yet: a time you cannot answer is never guessed. If the call throws, the
+  // key is marked cold. A key some computer wrote before (another request
+  // read it all along) keeps the warmth its real computes gave it: one
+  // request's late read never changes what another reads.
+  //
+  // A reader declared from inside this Dispatcher's computer loops (built
+  // inline by a computer's own push) is answered right AFTER the loops, never
+  // by re-entering a computer mid-compute; that reader's read inside the push
+  // is governed by `ComputeContext::isRead`'s rule (re-check the generation
+  // after each push).
+  //
+  // Write the store only. A `notifyListeners` made from here is dropped (it
+  // would deliver a value no tick produced), and the writes tell no bucketing
+  // clock (a key nobody read had none; a key somebody read was computed all
+  // along, so an exact answer changes no version a clock saw).
+  //
+  // CONCURRENCY: as `compute` — it may run on a build thread while `compute`
+  // runs on an ingress thread, so it must be internally synchronised. Answer
+  // from your OWN state, under your lock: `read.newestNs` and
+  // `ctx.eventTimeNs` are a snapshot, and a concurrent compute may already
+  // have written a newer value, which a write timed at the snapshot must not
+  // replace as the latest. (The warm-up judged from that snapshot can only
+  // be colder than the truth.)
+  //
+  // DEFAULT: nullopt, so a computer that does not implement it needs no
+  // change and behaves exactly as before. Such a computer is refused for a
+  // history fill of any tree in which a lazily built node's subtree reads one
+  // of its keys (`FillDeclaration::answersLateReads`).
+  virtual std::optional<std::int64_t> onLateRead(const LateRead& read,
+                                                 ComputeContext& ctx) {
+    (void)read; (void)ctx;
+    return std::nullopt;
+  }
 };
 
 } // namespace krn::engine

@@ -555,31 +555,54 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
     for (const auto& [owner, gate] : _gates) gates.push_back(gate);
   }
   for (const auto& gate : gates) gate(streamKey, field);
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
-  auto& live = _lookbacks[streamKey][field];
-  live.push_back(Decl{lookbackNs, std::move(floor)});   // one reference (ENC-1870)
-  const std::int64_t declared = widestOf(live);
-  AsOfRetention kept = retentionOf(live);
-  _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
-  auto skIt = _data.find(streamKey);
-  if (skIt == _data.end()) return;
-  auto it = skIt->second.find(field);
-  if (it == skIt->second.end()) return;
-  Slot& s = it->second;
-  if (s.lookbackNs < 0) {
-    // An existing value becomes the base, in force until a timed version
-    // (its event time was never kept — the documented mid-stream limit).
-    s.versions.clear();
-    s.versions.emplace_back(s.valueEventNs != 0 ? s.valueEventNs : kUntimed, s.value);
-    // Whatever preceded it was never kept: a reader asking for an earlier
-    // time gets this oldest kept version, as after pruning.
-    s.pruned = s.valueEventNs != 0;
+  [&] {   // under the lock; the hook below runs after it is released
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    auto& live = _lookbacks[streamKey][field];
+    live.push_back(Decl{lookbackNs, std::move(floor)});   // one reference (ENC-1870)
+    const std::int64_t declared = widestOf(live);
+    AsOfRetention kept = retentionOf(live);
+    _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
+    auto skIt = _data.find(streamKey);
+    if (skIt == _data.end()) return;
+    auto it = skIt->second.find(field);
+    if (it == skIt->second.end()) return;
+    Slot& s = it->second;
+    if (s.lookbackNs < 0) {
+      // An existing value becomes the base, in force until a timed version
+      // (its event time was never kept — the documented mid-stream limit).
+      s.versions.clear();
+      s.versions.emplace_back(s.valueEventNs != 0 ? s.valueEventNs : kUntimed, s.value);
+      // Whatever preceded it was never kept: a reader asking for an earlier
+      // time gets this oldest kept version, as after pruning.
+      s.pruned = s.valueEventNs != 0;
+    }
+    // A new declaration only keeps more (its cutoff joins the minimum).
+    s.lookbackNs = declared;
+    s.retention  = std::move(kept);
+  }();
+  // ENC-1920: outside the lock, before the declarer's first read.
+  fireReadDeclared(streamKey, field);
+}
+
+void AtomicStore::addReadDeclaredHook(const void* owner, ReadDeclaredHook hook) {
+  if (!owner || !hook) return;
+  std::lock_guard<std::mutex> g(_gatesMutex);
+  for (auto& [o, existing] : _readHooks)
+    if (o == owner) { existing = std::move(hook); return; }
+  _readHooks.emplace_back(owner, std::move(hook));
+}
+
+void AtomicStore::fireReadDeclared(const std::string& streamKey, const std::string& field) {
+  std::vector<ReadDeclaredHook> hooks;
+  {
+    std::lock_guard<std::mutex> g(_gatesMutex);
+    if (_readHooks.empty()) return;
+    hooks.reserve(_readHooks.size());
+    for (const auto& [owner, hook] : _readHooks) hooks.push_back(hook);
   }
-  // A new declaration only keeps more (its cutoff joins the minimum).
-  s.lookbackNs = declared;
-  s.retention  = std::move(kept);
+  for (const auto& hook : hooks) hook(streamKey, field);
 }
 
 void AtomicStore::addLookbackGate(const void* owner, LookbackGate gate) {
@@ -753,12 +776,16 @@ AtomicStore::snapshot() const {
 
 // ENC-1627. See the header: the pull-read set and its seal.
 bool AtomicStore::declareRead(const std::string& streamKey, const std::string& field) {
-  std::lock_guard<std::mutex> lk(_readsMutex);
-  auto it = _reads.find(streamKey);
-  if (it != _reads.end() && it->second.contains(field)) return true;
-  if (_readsSealed.load(std::memory_order_relaxed)) return false;  // refused
-  _reads[streamKey].insert(field);
-  _readGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1900: after the insert
+  {
+    std::lock_guard<std::mutex> lk(_readsMutex);
+    auto it = _reads.find(streamKey);
+    if (it != _reads.end() && it->second.contains(field)) return true;
+    if (_readsSealed.load(std::memory_order_relaxed)) return false;  // refused
+    _reads[streamKey].insert(field);
+    _readGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1900: after the insert
+  }
+  // ENC-1920: a NEW read, outside the lock, before the declarer's first read.
+  fireReadDeclared(streamKey, field);
   return true;
 }
 
