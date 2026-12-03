@@ -258,7 +258,13 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // keyed (it reports no keys), so there is no fill for it to match.
       sb.put(portIndex, sv, arity_);         // last-value-wins within the tuple
 
-      // ENC-1902: move the candidate barrier states with the real one.
+      // ENC-1902: a COLD value may be one live never delivered here (a
+      // filter upstream passed it where live dropped it), or stand for values
+      // live delivered and this run did not (the silence mark of a value
+      // dropped upstream). Either way live's barrier may have moved
+      // differently: forget the phase and prove it again (found in review).
+      if (!sv.warm) forgetPhase(sb.phase);
+      // Move the candidate barrier states with the real one.
       const bool completes = sb.filled == arity_;
       const auto [everyCandidate, someCandidate] = stepPhase(sb.phase, portIndex, completes);
       if (!completes) {
