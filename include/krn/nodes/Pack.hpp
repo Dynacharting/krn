@@ -213,6 +213,9 @@ private:
   // changed order, and whether this Pack's flush is registered with the batch.
   std::vector<std::string> pendingJoinKeys_;
   bool flushScheduled_{false};
+  // ENC-1939: this join's rank in a batch's drain, learned from the data:
+  // above every join whose emission has reached it (DeliveryBatch.hpp).
+  std::atomic<int> rank_{0};
 };
 
 } // namespace krn
