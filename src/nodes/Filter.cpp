@@ -59,7 +59,7 @@ void Filter::onValue(const StreamValue& sv) {
 
 std::optional<bool> Filter::warmupSatisfied() const noexcept {
   std::lock_guard<std::mutex> lk(mx_);
-  if (unproven_) return false;
+  if (coldSilence_ || unproven_) return false;
   answered_ = true;
   return true;
 }

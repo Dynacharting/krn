@@ -62,7 +62,7 @@ std::shared_ptr<INode> Switch::route(const StreamValue& sv, bool* markCold) {
     }
   }
   if (branch && slot) {
-    *markCold = coldSilence_[*slot] != 0;
+    *markCold = false;
     coldSilence_[*slot] = 0;
   }
   return branch;  // null if no default -> drop
