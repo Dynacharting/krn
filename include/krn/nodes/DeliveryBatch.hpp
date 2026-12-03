@@ -11,14 +11,14 @@ namespace krn {
 // hands one upstream value to N outputs one after another, synchronously, on
 // one thread. A join below it (`Pack`) whose fields all come from that value
 // used to see N separate updates and emit after each, so N-1 of its records
-// were part-updated: the bars kit (one window, four reducers) sent each bar
-// four times at its close under `onUpdate`, the first copy carrying the
-// previous bar's fields, and four times for every straggler re-send under
-// `onBucketClose`, three copies mixing the bar before the straggler with the
-// bar after it. No fill produces such a record.
+// were part-updated: under `onBucketClose` the bars kit (one window, four
+// reducers) sent a bar four times for every straggler re-send, three copies
+// mixing the bar before the straggler with the bar after it. No fill produces
+// such a record. (`onUpdate` emits per field arrival by decision — ENC-1720 —
+// and does not use the batch.)
 //
 // So a fan-out opens a batch around its deliveries. A node that joins values
-// (`Pack`) and is reached while a batch is open does not emit inline: it
+// (an `onBucketClose` `Pack`) and is reached while a batch is open does not emit inline: it
 // records which records changed and registers ONE flush, and the outermost
 // batch runs every flush, in registration order, when the fan-out has handed
 // the value to all of its outputs. Each changed record then goes out once,

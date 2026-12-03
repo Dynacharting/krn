@@ -161,32 +161,42 @@ TEST(PackBarsOnce, AReSentBarIsSentWholeNeverPartUpdated) {
     if (k != kT0Ms) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
 }
 
-// The ticket's live observation: under `onUpdate` the four reducers' values
-// for one closed minute used to give four records, the first with only `o`
-// from this minute and `h`/`l`/`c` from the minute before. One fanned-out
-// value is one update: each minute is sent once, whole.
-TEST(PackBarsOnce, OnUpdateSendsEachBarOnceWithNoFieldOfThePreviousBar) {
+// `onUpdate` is NOT changed (ENC-1720, manifest-view-plan D13): combineLatest,
+// one record per field arrival, so a later minute goes out four times and the
+// first copy carries the previous minute's h/l/c. That is the exact pattern
+// ENC-1939 reports from live, which `onBucketClose` cannot produce with data
+// in order — pinned here so the difference between the two stays visible.
+TEST(PackBarsOnce, OnUpdateStillEmitsPerFieldAndMergesToTheFill) {
   const auto json = barsJson("onUpdate");
   const auto l = run(json, kInOrder);
   const auto f = run(json, inEventTimeOrder(kInOrder));
   EXPECT_EQ(l.merged(), f.merged());
-  ASSERT_EQ(l.sent.size(), 3u);
-  EXPECT_EQ(l.sent.at(kT0Ms + kMinMs),
-            std::vector<std::string>{"o=20,h=25,l=18,c=22"});
-  for (const auto& [k, sends] : l.sent)
-    EXPECT_EQ(sends.size(), 1u) << "bar " << k << " first: " << sends.front();
+  ASSERT_EQ(l.sent.count(kT0Ms + kMinMs), 1u);
+  const auto& m1 = l.sent.at(kT0Ms + kMinMs);
+  ASSERT_EQ(m1.size(), 4u);
+  EXPECT_EQ(m1.front(), "o=20,h=14,l=9,c=11") << "o from minute 1, h/l/c from minute 0";
+  EXPECT_EQ(m1.back(), "o=20,h=25,l=18,c=22");
 }
 
-// The same under `onUpdate` with the straggler: minute 0 is re-sent once,
-// whole, and the later minutes (which hold their own values for every field)
-// are not touched.
-TEST(PackBarsOnce, OnUpdateReSendsAStragglersBarOnceWhole) {
+// The straggler under `onUpdate` still merges to the fill.
+TEST(PackBarsOnce, OnUpdateWithAStragglerMergesToTheFill) {
   std::vector<Tick> live = kInOrder;
   live.insert(live.begin() + 9, Tick{59'500, 50});
   const auto json = barsJson("onUpdate", R"(,"latenessMs":180000)");
   const auto l = run(json, live);
   const auto f = run(json, inEventTimeOrder(live));
   EXPECT_EQ(l.merged(), f.merged());
+}
+
+// A pool and a strand (what a live subscription runs on): the fan-out still
+// delivers synchronously inside the request's strand, so the bar is sent once
+// at its close and once, whole, for the straggler.
+TEST(PackBarsOnce, OnBucketCloseOnAStrandSendsEachReSendWhole) {
+  std::vector<Tick> live = kInOrder;
+  live.insert(live.begin() + 9, Tick{59'500, 50});
+  const auto json = barsJson("onBucketClose", R"(,"latenessMs":180000)");
+  const auto l = run(json, live, /*pooled=*/true);
+  ASSERT_EQ(l.sent.count(kT0Ms), 1u);
   EXPECT_EQ(l.sent.at(kT0Ms),
             (std::vector<std::string>{"o=10,h=14,l=9,c=11", "o=10,h=50,l=9,c=50"}));
   for (const auto& [k, sends] : l.sent)

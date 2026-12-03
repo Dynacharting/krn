@@ -48,15 +48,19 @@ class Pack;
 // include/krn/nodes/JoinBy.hpp, which carries the whole rationale including
 // SPEC section 5 Q6.
 //
-// ONE FANNED-OUT VALUE IS ONE UPDATE (ENC-1939). When the fields are fed from
-// one upstream value through a fan-out (the bars kit: one TumblingWindow,
-// four VectorReducers, through a Let's Tee), the fields arrive one after
-// another inside that fan-out's `DeliveryBatch` (krn/nodes/DeliveryBatch.hpp).
-// Pack then emits nothing per field: it notes each record the value changed
-// and emits each of them ONCE when the fan-out has reached every output, with
-// every field as it stands then. Outside a batch it emits inline, as below.
-// So a bar is sent once at its close and once per straggler re-send, never
-// part-updated, under either emit policy.
+// ONE FANNED-OUT VALUE IS ONE UPDATE under onBucketClose (ENC-1939). When the
+// fields are fed from one upstream value through a fan-out (the bars kit: one
+// TumblingWindow, four VectorReducers, through a Let's Tee), the fields arrive
+// one after another inside that fan-out's `DeliveryBatch`
+// (krn/nodes/DeliveryBatch.hpp). An onBucketClose Pack then emits nothing per
+// field: it notes each bucket the value changed and emits each of them ONCE
+// when the fan-out has reached every output, with every field as it stands
+// then. Outside a batch it emits inline, as below. So a bar is sent once at
+// its close and once per straggler re-send — before, a re-send through the
+// fan-out went out once per field, the first copies mixing the bar before the
+// straggler with the bar after it. onUpdate is unchanged: combineLatest, one
+// record per field arrival (ENC-1720, manifest-view-plan D13, pinned by
+// tests/treebuilder/RecordTerminalTest.cpp).
 class Pack final : public INode, public IFanIn,
                    public std::enable_shared_from_this<Pack> {
 public:
