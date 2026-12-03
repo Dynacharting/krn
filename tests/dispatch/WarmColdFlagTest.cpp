@@ -564,7 +564,7 @@ Run silenceOnlyTheMarkShows(const std::string& dropper, Verdict* v) {
 // of ENC-1839 found (wrong-but-warm), now cold until widened, then exact.
 TEST_F(WarmColdFlag, FilterSilenceBesideAMergedBranchIsMarkedCold) {
   Verdict v;
-  const Run fromP =
+  const ::Run fromP =
       silenceOnlyTheMarkShows(R"({"type":"Filter","when":)" + kPositive + "}", &v);
   const std::int64_t x0 = 3'010 * 1'000;
   EXPECT_FALSE(warmFrom(fromP, x0)) << "a dropped cold value left the merge warm";
@@ -576,7 +576,7 @@ TEST_F(WarmColdFlag, FilterSilenceBesideAMergedBranchIsMarkedCold) {
 
 TEST_F(WarmColdFlag, SwitchSilenceBesideAMergedBranchIsMarkedCold) {
   Verdict v;
-  const Run fromP = silenceOnlyTheMarkShows(kSwitchPositive, &v);
+  const ::Run fromP = silenceOnlyTheMarkShows(kSwitchPositive, &v);
   const std::int64_t x0 = 3'010 * 1'000;
   EXPECT_FALSE(warmFrom(fromP, x0)) << "a routed-away cold value left the merge warm";
   EXPECT_NE(view(fromP.outs, x0, false), view(v.live.outs, x0, false));
