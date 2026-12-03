@@ -483,37 +483,45 @@ std::vector<Tick> inEventTimeOrder(std::vector<Tick> ticks) {
 
 } // namespace
 
+// The window reduced by `fn`. ENC-1470: a raw window's array is refused as a
+// terminal value (no nesting on the wire), so the window's contents are
+// pinned through its `count` and `sum` (and its order through `first`, below).
+std::string windowThen(const char* fn, const char* windowExtra = "") {
+  return std::string(R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":60000)") + windowExtra +
+         R"(},{"type":"VectorReducer","fn":")" + fn + R"("}]})";
+}
+
 TEST(EventTimeWindowReplay, ALateValueThroughTumblingWindowConvergesWithTheFill) {
   const auto fill = inEventTimeOrder(kLive);
 
-  constexpr const char* kRaw = R"({
-    "key":1,"streamKey":"BTC","field":"px",
-    "pipeline":[{"type":"TumblingWindow","periodMs":60000}]})";
-  const auto live   = runThroughResponder(kRaw, kLive);
-  const auto replay = runThroughResponder(kRaw, fill);
+  // minute 0 = {7, 10, 11, 12}, minute 1 = {20, 21}
+  for (const auto& [fn, m0, m1] : {std::tuple{"count", 4.0, 2.0},
+                                   std::tuple{"sum", 40.0, 41.0}}) {
+    const std::string json = windowThen(fn);
+    const auto live   = runThroughResponder(json.c_str(), kLive);
+    const auto replay = runThroughResponder(json.c_str(), fill);
 
-  ASSERT_EQ(live.merged.size(), 2u) << "minutes 0 and 1 closed; minute 2 is open";
-  ASSERT_EQ(replay.merged.size(), live.merged.size());
-  for (const auto& [bucket, m] : replay.merged) {
-    auto it = live.merged.find(bucket);
-    ASSERT_NE(it, live.merged.end()) << "bucket " << bucket;
-    EXPECT_EQ(std::get<std::vector<double>>(it->second.value),
-              std::get<std::vector<double>>(m.value))
-        << "live and fill disagree on bucket " << bucket;
+    ASSERT_EQ(live.merged.size(), 2u) << fn << ": minutes 0 and 1 closed; minute 2 is open";
+    ASSERT_EQ(replay.merged.size(), live.merged.size()) << fn;
+    for (const auto& [bucket, m] : replay.merged) {
+      auto it = live.merged.find(bucket);
+      ASSERT_NE(it, live.merged.end()) << fn << " bucket " << bucket;
+      EXPECT_EQ(std::get<double>(it->second.value), std::get<double>(m.value))
+          << fn << ": live and fill disagree on bucket " << bucket;
+    }
+    EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms).value), m0)
+        << fn << ": the straggler sits in ITS minute";
+    EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms + kMinMs).value), m1)
+        << fn << ": the straggler was NOT counted in the open minute";
+
+    // Live sent minute 0 twice; the second carries a strictly higher
+    // watermark, so the per-key merge took it.
+    std::vector<std::int64_t> wm0;
+    for (const auto& [b, wm] : live.sent) if (b == kT0Ms) wm0.push_back(wm);
+    ASSERT_EQ(wm0.size(), 2u) << fn;
+    EXPECT_GT(wm0[1], wm0[0]) << fn;
   }
-  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms).value),
-            (std::vector<double>{7, 10, 11, 12}))
-      << "the straggler sits in event-time order, in ITS minute";
-  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms + kMinMs).value),
-            (std::vector<double>{20, 21}))
-      << "the straggler was NOT counted in the open minute";
-
-  // Live sent minute 0 twice; the second carries a strictly higher watermark,
-  // so the per-key merge took it.
-  std::vector<std::int64_t> wm0;
-  for (const auto& [b, wm] : live.sent) if (b == kT0Ms) wm0.push_back(wm);
-  ASSERT_EQ(wm0.size(), 2u);
-  EXPECT_GT(wm0[1], wm0[0]);
 }
 
 // The same through a reducer that sees order (`first` is a candle's open):
@@ -558,16 +566,16 @@ TEST(EventTimeWindowReplay, ALateValueThroughBucketTimeConvergesWithTheFill) {
 
 // Older than the declared lateness: dropped, and counted in no bucket.
 TEST(EventTimeWindowReplay, AValuePastTheDeclaredLatenessIsDroppedNotMiscounted) {
-  constexpr const char* kTight = R"({
-    "key":1,"streamKey":"BTC","field":"px",
-    "pipeline":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":2000}]})";
   // The straggler @5s arrives once the data is at 62s: 57s late, bound 2s.
-  const auto live = runThroughResponder(kTight, kLive);
-  ASSERT_EQ(live.merged.size(), 2u);
-  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms).value),
-            (std::vector<double>{10, 11, 12}));
-  EXPECT_EQ(std::get<std::vector<double>>(live.merged.at(kT0Ms + kMinMs).value),
-            (std::vector<double>{20, 21}));
+  // minute 0 = {10, 11, 12} (no 7), minute 1 = {20, 21}
+  for (const auto& [fn, m0, m1] : {std::tuple{"count", 3.0, 2.0},
+                                   std::tuple{"sum", 33.0, 41.0}}) {
+    const std::string kTight = windowThen(fn, R"(,"latenessMs":2000)");
+    const auto live = runThroughResponder(kTight.c_str(), kLive);
+    ASSERT_EQ(live.merged.size(), 2u) << fn;
+    EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms).value), m0) << fn;
+    EXPECT_EQ(std::get<double>(live.merged.at(kT0Ms + kMinMs).value), m1) << fn;
+  }
 }
 
 // A bad bound is refused at build, never silently defaulted.
