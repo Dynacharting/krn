@@ -56,7 +56,10 @@ std::shared_ptr<INode> Switch::route(const StreamValue& sv, bool* markCold) {
   // reach; the value a branch receives next carries any it has as a cold bit.
   for (std::size_t b = 0; b < coldSilence_.size(); ++b) {
     if (branch && slot && b == *slot) continue;
-    if (!sv.warm) coldSilence_[b] = 1;
+    if (!sv.warm) {
+      coldSilence_[b] = 1;
+      if (answered_) unproven_ = true;   // see Filter.hpp: after a satisfied read
+    }
   }
   if (branch && slot) {
     *markCold = coldSilence_[*slot] != 0;
@@ -69,10 +72,12 @@ std::optional<bool> Switch::warmupSatisfied() const noexcept {
   std::lock_guard<std::mutex> lk(mx_);
   // Only a branch that exists has a downstream to be silent in (a missing
   // default's slot drops in fill and live alike).
+  if (unproven_) return false;
   for (std::size_t b = 0; b < coldSilence_.size(); ++b) {
     const bool exists = b < cases_.size() ? cases_[b] != nullptr : default_ != nullptr;
     if (exists && coldSilence_[b]) return false;
   }
+  answered_ = true;
   return true;
 }
 

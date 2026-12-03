@@ -29,10 +29,14 @@ namespace krn {
 // a Pack's record). Cold only ever costs widening; it is never wrong.
 //
 // While the silence is pending and nothing has passed, no output can carry
-// it, so `warmupSatisfied()` answers false. The region evaluator reads that
-// at the region's lower edge AND after the replay's last record
-// (`engine::WarmupLedger`), and widens on it. Live ignores the bit: what is
-// forwarded, and when, is unchanged.
+// it, so `warmupSatisfied()` answers false. And once it has answered true, a
+// LATER cold drop keeps it false for the rest of the replay: between that
+// drop and the next pass, a stateful node downstream that also takes another
+// branch's warm values (a Tee merged into a Worker) can emit warm outputs
+// that lack what live passed, and no mark reaches them. The region evaluator
+// reads the ledger at the region's lower edge AND after the replay's last
+// record (`engine::WarmupLedger`), and widens on it. Live ignores the bit:
+// what is forwarded, and when, is unchanged.
 class Filter final : public INode {
 public:
   Filter(expr::Compiled predicate, std::shared_ptr<INode> downstream);
@@ -49,7 +53,9 @@ private:
   std::shared_ptr<INode> downstream_;
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
-  bool coldSilence_{false};   // guarded by mx_
+  bool coldSilence_{false};       // guarded by mx_
+  mutable bool answered_{false};  // ENC-1902: guarded by mx_
+  bool unproven_{false};          // ENC-1902: guarded by mx_
 };
 
 } // namespace krn

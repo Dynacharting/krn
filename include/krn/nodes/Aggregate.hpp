@@ -169,7 +169,8 @@ public:
   //     on its own completions), so a join that turns unkeyed re-proves it.
   //
   // `warmupSatisfied()` is false while a barrier's phase is unknown or a
-  // silence is pending (NOT monotone: a new symbol's barrier starts unknown).
+  // silence is pending, and for the rest of the replay once a silence follows
+  // a satisfied read (NOT monotone: a new symbol's barrier starts unknown).
   // Arity above `kMaxPhaseArity` is never proven in phase: its barrier output
   // is always cold (the fill walk refuses it, `Aggregate`'s declaration).
   // Live ignores the bit.
@@ -258,6 +259,10 @@ private:
   static std::atomic<std::size_t> pipelineEdgeValues_;
   mutable std::mutex mx_;
   std::unordered_map<std::string, SymBuf> buf_;
+  // ENC-1902: the ledger read this as satisfied; a silence after that holds
+  // it unsatisfied for the rest of the replay. Guarded by mx_.
+  mutable bool answered_{false};
+  bool unproven_{false};
 };
 
 } // namespace krn

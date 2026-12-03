@@ -60,7 +60,8 @@ public:
   // dropped) has a "cold silence" pending: the next value routed to that
   // branch goes out cold (the value unchanged), which clears it — the
   // Filter's rule (Filter.hpp), once per branch. False while any branch has
-  // one pending; NOT monotone. The region evaluator reads it at the region's
+  // one pending, and for the rest of the replay after a cold silence that
+  // follows a satisfied read; NOT monotone. The region evaluator reads it at the region's
   // lower edge and after the replay's last record (`engine::WarmupLedger`).
   // A branch that never receives a value again keeps the fill widening until
   // the data runs out (answered as no data): conservative, never wrong.
@@ -81,9 +82,13 @@ private:
   std::shared_ptr<INode> default_;  // may be null
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
-  // ENC-1902: per branch (cases, then the default), a cold silence pending.
-  // Guarded by mx_.
+  // ENC-1902: per branch (cases, then the default), a cold silence pending;
+  // and, as Filter's, whether the ledger read it as satisfied, after which a
+  // cold silence holds it unsatisfied for the rest of the replay. Guarded by
+  // mx_.
   std::vector<char> coldSilence_;
+  mutable bool answered_{false};
+  bool unproven_{false};
 };
 
 } // namespace krn
