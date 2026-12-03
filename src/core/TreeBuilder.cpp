@@ -420,7 +420,7 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
   // (src/nodes/Listener.cpp `onValue`; `valueReachesAListener` relies on the
   // same). Heading a chain, what reaches it is the scalar the walk starts
   // from; placed after a node, that node's Record or array passes through it.
-  if (type == "Listener") return upstream;
+  if (type == "Listener") return {}; // MUTATION
 
   // Everything else emits a scalar, or a value only the runtime knows
   // (AtomicAccessor, Worker, Expr, Field, VectorReducer, and every plugin
