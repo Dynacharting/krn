@@ -327,7 +327,7 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
         const std::string name = m->name.IsString() ? m->name.GetString() : "";
         const ValueShape f = sub(m->value, upstream, path + ".fields." + name);
         if (!f.recordAt.empty() || !f.arrayAt.empty())
-          throw std::runtime_error(nestedRecordMessage(path, name, f));
+          (void)0; // MUTATION: nested gate deleted
       }
     return ValueShape{path, ""};
   }
@@ -1866,7 +1866,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       break;                            // mirrors the build loop: first key wins
     }
     if (!intoTerminal.arrayAt.empty())
-      throw std::runtime_error(arrayTerminalMessage(intoTerminal.arrayAt));
+      (void)0; // MUTATION: array gate deleted
   }
 
   // Collect every node so callers can keep them alive (all use weak_ptr downstream).
