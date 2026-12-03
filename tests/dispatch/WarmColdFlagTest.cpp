@@ -754,6 +754,14 @@ TEST_F(WarmColdFlag, AggregateMarksASilenceOnTheNextCompletion) {
   EXPECT_FALSE(outs[1].warm);
   EXPECT_TRUE(outs[2].warm);
   EXPECT_TRUE(outs[3].warm);
+
+  // The same values after the ledger read the join as satisfied (nothing
+  // held yet): the silence holds the ledger for the rest of the replay.
+  Aggregate read(2, std::make_shared<Sink>());
+  EXPECT_EQ(read.warmupSatisfied(), std::optional<bool>(true));
+  for (auto [port, x] : {std::pair{1, 1}, {1, 2}, {0, 3}, {1, 4}, {0, 5}})
+    read.onPortValue(static_cast<std::size_t>(port), val(x, x));
+  EXPECT_EQ(read.warmupSatisfied(), std::optional<bool>(false));
 }
 
 // SHAPE 2, GroupSplit over a Worker (the ticket's named shape): the child is
