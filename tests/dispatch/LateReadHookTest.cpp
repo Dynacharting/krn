@@ -528,6 +528,135 @@ TEST_F(LateReadHook, AReaderBuiltFromInsideAComputeIsAnsweredAfterItNotReentrant
   EXPECT_EQ(gAnswered.load(), 1);
 }
 
+// ---------- ENC-1931: a reader built by the computer's own push ----------
+
+namespace {
+// SelectiveSma's twin that also pushes the price as `sig` from inside its
+// compute (after writing `sma` when read): a split headed on `sig` builds its
+// child inside this computer's own push. It records, per answer, whether it
+// was entered while computing, and per compute whether `sma` was read.
+std::atomic<int> gPushReentered{0};
+std::atomic<int> gPushAnswers{0};
+std::atomic<int> gPushInCompute{0};
+
+class PushingSma final : public engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string& symbol, const engine::FieldSource& fields,
+               engine::ComputeContext& ctx) override {
+    double px = 0;
+    if (!fields.tryGetNumber("px", px)) return;
+    // One plain lock across the compute AND the push, as a naturally
+    // synchronised computer holds it: a re-entrant answer would deadlock.
+    std::unique_lock<std::timed_mutex> lk(mx_);
+    gPushInCompute = 1;
+    hist_.push_back({ctx.eventTimeNs, px});
+    if (ctx.isRead(symbol, "sma")) ctx.setAt(symbol, "sma", smaAt(hist_.size() - 1));
+    if (ctx.dispatcher) ctx.dispatcher->notifyListeners(symbol, "sig", px);
+    gPushInCompute = 0;
+  }
+  std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
+                                         engine::ComputeContext& ctx) override {
+    if (read.field != "sma") return std::nullopt;
+    if (gPushInCompute) ++gPushReentered;
+    std::unique_lock<std::timed_mutex> lk(mx_, std::defer_lock);
+    if (!lk.try_lock_for(std::chrono::milliseconds(200)))
+      throw std::runtime_error("would deadlock");
+    if (hist_.empty()) return std::nullopt;
+    ++gPushAnswers;
+    if (gProbe) {
+      std::lock_guard<std::mutex> plk(gProbe->mx);
+      gProbe->calls.push_back(Call{read.field, read.retention.declared(), read.fromNs(),
+                                   read.newestNs, ctx.eventTimeNs,
+                                   ctx.store && ctx.store->get(read.streamKey, "sma").has_value(),
+                                   gProbe->sinkSize ? gProbe->sinkSize() : 0});
+    }
+    ctx.setAt(read.streamKey, "sma", smaAt(hist_.size() - 1));
+    return kMinNs;
+  }
+private:
+  double smaAt(std::size_t i) const {
+    const std::size_t lo = i + 1 >= kSmaN ? i + 1 - kSmaN : 0;
+    double s = 0;
+    for (std::size_t k = lo; k <= i; ++k) s += hist_[k].second;
+    return s / static_cast<double>(i + 1 - lo);
+  }
+  std::timed_mutex mx_;
+  std::vector<std::pair<std::int64_t, double>> hist_;
+};
+
+void registerPushingSma() {
+  engine::EventComputerRegistry::registerFactory(
+      kType, "lateread.push",
+      engine::EventComputerRegistry::Factory{
+          [](const util::Config&) { return std::make_unique<PushingSma>(); }},
+      engine::ComponentFillFn{[](const util::Config&) {
+        return engine::FillDeclaration::replayableWith(countOf(kSmaN)).writingAsOf()
+            .answeringLateReads();
+      }});
+}
+
+// The ticket's shape: a split headed on the computer's own pushed key, whose
+// child pull-reads another of its keys that nothing else reads.
+const std::string kPushSplitPull = R"({"key":1,"streamKey":"BTC","field":"sig",
+  "pipeline":[{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma"}}]})";
+} // namespace
+
+// The hook fires before the first read of a reader the computer's own push
+// built, without re-entering the computer, and the output alone is the output
+// beside a co-tenant that read the key all along: values, times and warm bits.
+TEST_F(LateReadHook, AReaderBuiltByTheComputersOwnPushIsAnsweredBeforeItsFirstRead) {
+  gPushReentered = 0; gPushAnswers = 0; gPushInCompute = 0;
+  registerPushingSma();
+  const auto alone = run(kPushSplitPull, kTicks);
+
+  const auto cs = calls();
+  ASSERT_EQ(cs.size(), 1u);
+  EXPECT_EQ(cs[0].field, "sma");
+  EXPECT_FALSE(cs[0].storeHadValue);     // nobody had computed it
+  EXPECT_EQ(cs[0].sinkSizeAtCall, 0u);   // before the child's first read
+  EXPECT_EQ(cs[0].newestNs, tAt(0));
+  EXPECT_EQ(gPushReentered.load(), 0);
+  EXPECT_EQ(gPushAnswers.load(), 1);
+
+  ASSERT_EQ(alone.size(), kTicks);       // the first tick is not lost
+  EXPECT_EQ(alone.front().t, tAt(0));
+  EXPECT_DOUBLE_EQ(alone.front().v, pxAt(0));
+  const auto coTenant = run(kPushSplitPull, kTicks, /*coTenant=*/true);
+  EXPECT_EQ(alone, coTenant);
+  for (std::size_t k = 0; k < alone.size(); ++k)
+    EXPECT_EQ(alone[k].warm, k >= kSmaN) << "output " << k;
+  EXPECT_EQ(gPushReentered.load(), 0);
+}
+
+// A push made inside the loops reaches the listeners registered when it was
+// made: a Listener built by a push hears the next tick's pushes, alone or not
+// (the raw fan-out's rule). The pushes keep their order and their times.
+TEST_F(LateReadHook, AListenerBuiltByAPushHearsFromTheNextTickAloneOrNot) {
+  registerPushingSma();
+  const std::string json = R"({"key":1,"streamKey":"BTC","field":"sig",
+    "pipeline":[{"type":"GroupSplit","child":{"type":"Listener","field":"sig"}}]})";
+  const auto alone    = run(json, kTicks);
+  const auto coTenant = run(json, kTicks, /*coTenant=*/true);
+  ASSERT_EQ(alone.size(), kTicks - 1);
+  for (std::size_t k = 0; k < alone.size(); ++k) {
+    EXPECT_EQ(alone[k].t, tAt(k + 1)) << k;
+    EXPECT_DOUBLE_EQ(alone[k].v, pxAt(k + 1)) << k;
+  }
+  EXPECT_EQ(alone, coTenant);
+}
+
+// Outside the computer loops a push is delivered at once, as before.
+TEST_F(LateReadHook, APushOutsideTheComputerLoopsIsDeliveredAtOnce) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, util::Config{});
+  auto sink = std::make_shared<Sink>();
+  disp.registerListener("BTC", "sig", sink);
+  disp.notifyListeners("BTC", "sig", 7.0, tAt(3));
+  ASSERT_EQ(sink->size(), 1u);
+  EXPECT_EQ(sink->outs()[0].t, tAt(3));
+}
+
 // A key another request read all along keeps its warmth when a late reader's
 // answer is exact only from a later time: one request never changes what
 // another reads.

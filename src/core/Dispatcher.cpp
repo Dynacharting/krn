@@ -23,6 +23,15 @@ namespace {
 // Dispatcher so a computer notifying some OTHER Dispatcher never borrows this
 // one's time, and restored on scope exit so a nested ingest cannot leak its
 // time to the outer one.
+// ENC-1931: one push a computer made inside the computer loops — the
+// listeners it reaches (the symbol's snapshot as of the push, held alive by
+// `keep`) and the value, dated and warmed as of the push.
+struct DeferredPush {
+  std::shared_ptr<const void>                    keep;
+  const std::vector<std::shared_ptr<INode>>*     targets { nullptr };
+  StreamValue                                    out;
+};
+
 struct IngestTime {
   const Dispatcher* owner  { nullptr };
   std::int64_t      timeNs { 0 };
@@ -35,6 +44,9 @@ struct IngestTime {
   std::int64_t      firstNs   { 0 };
   // ENC-1920: reads declared during the computer loops, answered after them.
   std::vector<std::pair<std::string, std::string>>* lateReads { nullptr };
+  // ENC-1931: the computers' pushes made during the loops, delivered after
+  // them (see `ingest`). Null outside the loops: a push is delivered at once.
+  std::vector<DeferredPush>* pushes { nullptr };
 };
 thread_local IngestTime tlIngest{};
 
@@ -456,6 +468,17 @@ void Dispatcher::ingest(const std::string& symbol,
   // re-entering a computer mid-compute.
   std::vector<std::pair<std::string, std::string>> deferredLateReads;
   tlIngest.lateReads = &deferredLateReads;
+  // ENC-1931: and a computer's push is delivered after the loops too. A
+  // reader that push builds inline (a GroupSplit child, pool-less) then
+  // declares its read outside every compute, so the computers answer it
+  // (`answerLateRead`, synchronously) before its first read — the same
+  // reader, alone or beside a co-tenant, reads the same value. Each push keeps
+  // the listener snapshot, time and warm bit it had when it was made, and the
+  // pushes are delivered in the order they were made: a Listener built by
+  // one is reached from the next tick's pushes on, the rule the raw fan-out
+  // below has always had (ENC-1634).
+  std::vector<DeferredPush> deferredPushes;
+  tlIngest.pushes = &deferredPushes;
 
   // Per-type cache fed from EventComputerRegistry. First event of a given
   // type instantiates the registered factories; subsequent events reuse the
@@ -541,6 +564,9 @@ void Dispatcher::ingest(const std::string& symbol,
   }
   timeScope.reset();
   for (const auto& [sk, f] : deferredLateReads) answerLateRead(sk, f);   // ENC-1920
+  for (const auto& p : deferredPushes)                                   // ENC-1931
+    for (const auto& node : *p.targets) deliver(node, p.out);
+  deferredPushes.clear();
 
   // Walk, from one listener snapshot, each subscribed field this tick carries
   // together with ALL of its Listeners.
@@ -956,6 +982,12 @@ void Dispatcher::notifyListeners(const std::string& symbol,
   const bool warm = (tlIngest.owner == this) ? ingestWarmFor(field)
                                              : derivedWarmAt(symbol, field, eventTimeNs);
   StreamValue out{ symbol, value, 0, eventTimeNs, 0, {}, warm };
+  // ENC-1931: inside this Dispatcher's computer loops, delivered after them
+  // (see `ingest`), from this snapshot.
+  if (tlIngest.owner == this && tlIngest.pushes) {
+    tlIngest.pushes->push_back(DeferredPush{snap, &targets, std::move(out)});
+    return;
+  }
   for (auto& node : targets) {
     deliver(node, out);
   }
