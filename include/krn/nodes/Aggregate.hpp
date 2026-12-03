@@ -167,6 +167,12 @@ public:
   //     next completion, which then goes out cold — the Filter's rule.
   //   * Any keyed value forgets the phase (the keyed path resets the barrier
   //     on its own completions), so a join that turns unkeyed re-proves it.
+  //   * So does any COLD value on the barrier path: it may be a value live
+  //     never delivered (a Filter upstream passed a cold value live's warm
+  //     one did not), or the silence mark of values live delivered and this
+  //     run dropped. Live's barrier may have moved otherwise, so the phase is
+  //     proven again from the warm values that follow — or never, and then
+  //     the barrier's outputs stay cold (answered as no data).
   //
   // `warmupSatisfied()` is false while a barrier's phase is unknown or a
   // silence is pending, and for the rest of the replay once a silence follows
