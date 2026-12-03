@@ -25,31 +25,70 @@ Switch::Switch(expr::Compiled selector,
   };
   for (const auto& c : cases_) note(c);
   note(default_);
+  coldSilence_.assign(cases_.size() + 1, 0);
 }
 
-std::shared_ptr<INode> Switch::route(const StreamValue& sv) {
+std::shared_ptr<INode> Switch::route(const StreamValue& sv, bool* markCold) {
+  *markCold = false;
   if (stopping_.load(std::memory_order_acquire)) return {};
 
-  double s;
+  // The branch slot the value goes to: a case index, cases_.size() for the
+  // default, or none (selector threw: dropped).
+  std::optional<std::size_t> slot;
   try {
-    s = sel_(nodes::envFromValue(sv));
+    const long idx = std::lround(sel_(nodes::envFromValue(sv)));
+    slot = (idx >= 0 && static_cast<std::size_t>(idx) < coldSilence_.size() - 1)
+               ? static_cast<std::size_t>(idx)
+               : coldSilence_.size() - 1;
   } catch (const std::exception& ex) {
     krn::util::logger().log(krn::util::LogLevel::Error,
                             "switch.selector_exception",
                             {{"symbol", sv.symbol}, {"err", ex.what()}});
-    return {};  // selector threw -> drop
+    // selector threw -> drop
   }
 
-  const long idx = std::lround(s);
-
   std::lock_guard<std::mutex> lk(mx_);
-  if (idx >= 0 && static_cast<std::size_t>(idx) < cases_.size())
-    return cases_[static_cast<std::size_t>(idx)];
-  return default_;  // null if no default -> drop
+  if (cases_.empty() && !default_) return {};   // shut down
+  std::shared_ptr<INode> branch;
+  if (slot) branch = (*slot < cases_.size()) ? cases_[*slot] : default_;
+  // ENC-1902: a cold value leaves a silence on every branch it does not
+  // reach; the value a branch receives next carries any it has as a cold bit.
+  for (std::size_t b = 0; b < coldSilence_.size(); ++b) {
+    if (branch && slot && b == *slot) continue;
+    if (!sv.warm) coldSilence_[b] = 1;
+  }
+  if (branch && slot) {
+    *markCold = coldSilence_[*slot] != 0;
+    coldSilence_[*slot] = 0;
+  }
+  return branch;  // null if no default -> drop
 }
 
+std::optional<bool> Switch::warmupSatisfied() const noexcept {
+  std::lock_guard<std::mutex> lk(mx_);
+  // Only branches that exist can be silent; a missing default drops, and a
+  // dropped value reaches no output in live either.
+  for (std::size_t b = 0; b < coldSilence_.size(); ++b) {
+    const bool exists = b < cases_.size() ? cases_[b] != nullptr : default_ != nullptr;
+    if (exists && coldSilence_[b]) return false;
+  }
+  return true;
+}
+
+namespace {
+StreamValue coldCopy(const StreamValue& sv) {
+  StreamValue out = sv;
+  out.warm = false;
+  return out;
+}
+} // namespace
+
 void Switch::onValue(const StreamValue& sv) {
-  if (auto branch = route(sv)) branch->onValue(sv);  // the original value, unchanged
+  bool markCold = false;
+  auto branch = route(sv, &markCold);
+  if (!branch) return;
+  if (markCold) branch->onValue(coldCopy(sv));
+  else          branch->onValue(sv);  // the original value, unchanged
 }
 
 // ENC-1850: the selector is evaluated here, on the clock's thread, and gives
