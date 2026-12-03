@@ -514,6 +514,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/WatermarkReplayTest.cpp
     tests/dispatch/WarmColdFlagTest.cpp
     tests/dispatch/ComputerOutputWarmupTest.cpp
+    tests/dispatch/LateReadHookTest.cpp
     tests/dispatch/InjectedAtomicTest.cpp
     tests/dispatch/InlineDagDriveTest.cpp
     tests/dispatch/StoreWriteElisionTest.cpp
