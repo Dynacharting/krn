@@ -6,6 +6,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include "krn/nodes/INode.hpp"
 
 namespace krn {
@@ -34,10 +35,39 @@ class GroupSplit final : public INode {
 public:
   using Factory = std::function<std::shared_ptr<INode>(const std::string& streamKey)>;
 
+  // ENC-1902: whether a built child has met its warm-up — the
+  // `engine::WarmupLedger` its nodes were recorded into, asked now. Null when
+  // no ledger is kept (live).
+  using WarmthProbe = std::function<bool()>;
+  using ProbedFactory =
+      std::function<std::pair<std::shared_ptr<INode>, WarmthProbe>(const std::string& streamKey)>;
+
   using ChildClock = GroupSplitChildClock;
 
   explicit GroupSplit(Factory makeChild, bool deliverToChild = true,
                       ChildClock childClock = {});
+  GroupSplit(ProbedFactory makeChild, bool deliverToChild, ChildClock childClock);
+
+  // ENC-1902 (chart-fill SPEC D-p, M4) — A LAZILY BUILT CHILD'S WARM-UP.
+  // Each key's child is built when its first value arrives, so in a replay it
+  // is built inside the replay, cold, while live built it long before. Its
+  // cold outputs are flagged by its own nodes; what they cannot flag is a
+  // child that is SILENT where live's is not (a Pack with a field not yet
+  // seen, a pull read of a key not yet written). Those nodes report through
+  // the warm-up ledger, and the builder records each child into a ledger of
+  // its own (the probe). So this answers:
+  //   * false if any child's ledger is not satisfied (NOT monotone: a Filter
+  //     in a child can re-open its own silence);
+  //   * false, for the rest of the replay, once a child was built AFTER this
+  //     answered true: the evaluator read the ledger without that child's
+  //     warm-up in it, so the child may have been silent unseen. The region
+  //     evaluator reads the ledger at the region's lower edge and again after
+  //     the replay's last record, and widens on it; widened, the child is
+  //     built before the edge. A group that first appears after the edge in
+  //     all the data keeps the fill widening until the data runs out, and is
+  //     answered as no data: conservative, never wrong.
+  //   * true when no child is built (nothing downstream holds state).
+  std::optional<bool> warmupSatisfied() const noexcept override;
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -84,7 +114,14 @@ private:
 
   static constexpr std::size_t MAX_CHILDREN = 10000;
   mutable std::shared_mutex mx_;
-  Factory makeChild_;
+  ProbedFactory makeChild_;
+  // ENC-1902: per key, its child's warmth probe (may be null). Guarded by mx_.
+  std::unordered_map<std::string, WarmthProbe> probes_;
+  // ENC-1902: set once `warmupSatisfied()` answered true; a child built after
+  // it sets `unproven_`. Guarded by mx_ (answered_ is atomic: set under a
+  // shared lock).
+  mutable std::atomic<bool> answered_{false};
+  bool unproven_{false};
   const bool deliverToChild_;
   const ChildClock childClock_;
   std::unordered_map<std::string, std::shared_ptr<INode>> children_;

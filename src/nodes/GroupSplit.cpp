@@ -8,8 +8,32 @@
 namespace krn {
 
 GroupSplit::GroupSplit(Factory makeChild, bool deliverToChild, ChildClock childClock)
+  : deliverToChild_(deliverToChild), childClock_(childClock) {
+  if (makeChild)
+    makeChild_ = [f = std::move(makeChild)](const std::string& k) {
+      return std::pair<std::shared_ptr<INode>, WarmthProbe>{f(k), WarmthProbe{}};
+    };
+}
+
+GroupSplit::GroupSplit(ProbedFactory makeChild, bool deliverToChild, ChildClock childClock)
   : makeChild_(std::move(makeChild)), deliverToChild_(deliverToChild),
     childClock_(childClock) {}
+
+// ENC-1902: see GroupSplit.hpp.
+std::optional<bool> GroupSplit::warmupSatisfied() const noexcept {
+  std::shared_lock lk(mx_);
+  if (unproven_) return false;
+  for (const auto& [_, probe] : probes_) {
+    if (!probe) continue;
+    try {
+      if (!probe()) return false;
+    } catch (...) {
+      return false;
+    }
+  }
+  answered_.store(true, std::memory_order_release);
+  return true;
+}
 
 void GroupSplit::onValue(const StreamValue& sv) {
   auto child = childFor(sv.symbol);
@@ -70,8 +94,11 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
           {{"symbol", symbol}});
         return {};
       }
+      WarmthProbe probe;
       try {
-        it->second = makeChild_(symbol);
+        auto built = makeChild_(symbol);
+        it->second = std::move(built.first);
+        probe      = std::move(built.second);
       } catch (...) {
         // If makeChild_ throws, remove the nullptr entry so the symbol
         // can be retried on the next call rather than being permanently null.
@@ -82,6 +109,9 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
         children_.erase(it);
         return {};
       }
+      // ENC-1902: a child built after the ledger was read is unproven.
+      if (answered_.load(std::memory_order_acquire)) unproven_ = true;
+      probes_[symbol] = std::move(probe);
       // ENC-1841: a clock above this split declared an as-of lookback before
       // any key's child existed; each child gets it as it is built.
       // (mx_ is held exclusively here.)
@@ -95,6 +125,7 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
         } catch (...) {
           auto built = std::move(it->second);
           children_.erase(it);
+          probes_.erase(symbol);
           built->shutdown();
           throw;
         }
@@ -127,6 +158,7 @@ void GroupSplit::shutdown() noexcept {
     if (node) node->shutdown();
   }
   children_.clear();
+  probes_.clear();
 }
 
 } // namespace krn
