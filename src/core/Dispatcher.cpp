@@ -821,6 +821,95 @@ bool Dispatcher::derivedWarmAt(const std::string& symbol, const std::string& fie
   return w && eventTimeNs >= *w;
 }
 
+// ENC-1920 (chart-fill SPEC D-g: history = live; refuse, never approximate).
+// See `IEventComputer::onLateRead`. Runs on the thread that declared the read,
+// before that reader's first read. Only registry computers already built for
+// an event type this stream has ingested are asked: before the stream's first
+// record of a type, its computers see the reader at their first compute
+// anyway. Direct computers (`addComputer`) declare nothing and are not asked.
+void Dispatcher::answerLateRead(const std::string& symbol, const std::string& field) {
+  if (!_store || tlLateReadOwner == this) return;   // no re-entry from an answer
+  struct Candidate {
+    engine::IEventComputer*                              computer;
+    engine::HistoryDepth                                 need;
+    const engine::EventComputerRegistry::OutputNeeds*    outputs;
+    std::string                                          eventType;
+  };
+  std::vector<Candidate> candidates;
+  {
+    std::lock_guard<std::mutex> lk(_computerCacheMx);
+    for (const auto& [type, computers] : _computersByType)
+      for (const auto& c : computers)
+        if (c.computer)
+          candidates.push_back(Candidate{c.computer.get(), c.need, c.outputs.get(), type});
+  }
+  for (const auto& cand : candidates) {
+    std::optional<TypeCount> now;
+    {
+      std::lock_guard<std::mutex> lk(_warmMx);
+      std::string k;
+      k.reserve(symbol.size() + 1 + cand.eventType.size());
+      k.append(symbol).push_back('\x1f');
+      k.append(cand.eventType);
+      if (auto it = _typeCounts.find(k); it != _typeCounts.end()) now = it->second;
+    }
+    if (!now || now->records == 0) continue;   // no data of its type has flowed yet
+
+    engine::LateRead read{symbol, field, _store->retention(symbol, field), now->newestNs};
+    // The answer's writes tell no bucketing clock (see onLateRead): collected
+    // here and dropped, never called under the declaring reader's locks.
+    std::vector<std::shared_ptr<AsOfWatcher>> untold;
+    engine::ComputeContext ctx{ _store, this, _threadPool, now->newestNs, &untold };
+    std::optional<std::int64_t> answer;
+    bool threw = false;
+    {
+      const Dispatcher* saved = tlLateReadOwner;
+      tlLateReadOwner = this;
+      try {
+        answer = cand.computer->onLateRead(read, ctx);
+      } catch (const std::exception& e) {
+        threw = true;
+        util::logger().log(util::LogLevel::Error,
+          "Dispatcher: IEventComputer::onLateRead threw; the key is marked cold",
+          {{"symbol", symbol}, {"field", field}, {"err", e.what()}});
+      } catch (...) {
+        threw = true;
+        util::logger().log(util::LogLevel::Error,
+          "Dispatcher: IEventComputer::onLateRead threw; the key is marked cold",
+          {{"symbol", symbol}, {"field", field}});
+      }
+      tlLateReadOwner = saved;
+    }
+    if (!answer && !threw) continue;   // not its key
+
+    // Warm only when the computer's own declared warm-up is met for this
+    // stream as of its newest record (what that record's compute was judged
+    // by), and then only from the time it says its answer is exact.
+    const std::optional<Before> before =
+        Before{now->records - 1, now->firstNs};
+    const bool warm =
+        !threw && warmFor(cand.need, cand.outputs, field, before, now->newestNs);
+
+    std::lock_guard<std::mutex> lk(_warmMx);
+    auto sit = _keyWarm.find(symbol);
+    if (sit == _keyWarm.end()) {
+      if (_keyWarm.size() >= _maxSymbols) { _keyWarmOverflow = true; continue; }
+      sit = _keyWarm.emplace(symbol, std::unordered_map<std::string, KeyWarm>{}).first;
+    }
+    auto fit = sit->second.find(field);
+    const bool existed = fit != sit->second.end();
+    if (!existed) {
+      if (sit->second.size() >= _maxFieldsPerSymbol) { _keyWarmOverflow = true; continue; }
+      fit = sit->second.emplace(field, KeyWarm{}).first;
+    }
+    KeyWarm& kw = fit->second;
+    if (!warm)          kw.warmSinceNs.reset();                         // cold, never guessed
+    else if (!existed)  kw.warmSinceNs = *answer;
+    else if (kw.warmSinceNs) kw.warmSinceNs = std::max(*kw.warmSinceNs, *answer);
+    // else: a cold writer left it cold; its next warm write warms it.
+  }
+}
+
 void Dispatcher::notifyListeners(const std::string& symbol,
                                  const std::string& field,
                                  double value,

@@ -199,6 +199,21 @@ struct FillDeclaration {
   bool                     outputsDeclared { false };
   std::vector<OutputDepth> outputDepths    {};
 
+  // ENC-1920 — EVENT COMPUTERS ONLY (chart-fill SPEC D-g, history = live).
+  // True iff the computer implements `IEventComputer::onLateRead`: asked
+  // about a key whose reader appeared after the stream's data started
+  // flowing, it writes that key back as far as the reader can look before
+  // the reader's first read, and says from when the answer is exact.
+  //
+  // DEFAULT FALSE, and false is REFUSED, never approximated, for any tree in
+  // which a lazily built node (`buildsLazily`, e.g. a GroupSplit) has a node
+  // below it that reads one of the computer's keys: such a child is built
+  // mid-replay, and without the answer its first read finds the key only if
+  // some other request happened to read it (co-tenancy), so live != fill.
+  // "One of its keys": a listed output when the computer declares its outputs
+  // (`withOutput`), else any key (a computer may write any field).
+  bool answersLateReads { false };
+
   static FillDeclaration replayableWith(HistoryDepth d = {}) {
     FillDeclaration f;
     f.replayable = true;
@@ -237,6 +252,13 @@ struct FillDeclaration {
     FillDeclaration f = *this;
     f.outputsDeclared = true;
     f.outputDepths.push_back(OutputDepth{std::move(field), d});
+    return f;
+  }
+
+  // A copy that declares `answersLateReads` (ENC-1920).
+  FillDeclaration answeringLateReads() const {
+    FillDeclaration f = *this;
+    f.answersLateReads = true;
     return f;
   }
 
