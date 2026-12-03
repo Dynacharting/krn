@@ -128,6 +128,27 @@ struct ComputeContext {
   std::uint64_t readInterestGeneration() const noexcept;
 };
 
+// ENC-1920 — A READ DECLARED AFTER DATA STARTED FLOWING (chart-fill SPEC D-g:
+// history = live; refuse, never approximate). See `IEventComputer::onLateRead`.
+struct LateRead {
+  std::string   streamKey;
+  std::string   field;
+  // How far back the reader can look: the store's retention for the key as
+  // it stands now (`AtomicStore::retention`). Not `declared()`: the reader
+  // reads only the latest value.
+  AsOfRetention retention;
+  // The newest event time this stream has ingested of the computer's event
+  // type (also `ctx.eventTimeNs` for the call; 0 when the stream is untimed).
+  std::int64_t  newestNs { 0 };
+
+  // The oldest event time the reader may read the key as of: `newestNs` when
+  // it reads only the latest, else the retention's cutoff (INT64_MIN: every
+  // version kept).
+  std::int64_t fromNs() const noexcept {
+    return retention.declared() ? retention.cutoffNs(newestNs) : newestNs;
+  }
+};
+
 // Computers materialize derived values (TA, aggregates, etc.) from an inbound
 // event. They may write to AtomicStore and/or notify listeners via the
 // dispatcher.
