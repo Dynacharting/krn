@@ -174,6 +174,13 @@ public:
   //     proven again from the warm values that follow — or never, and then
   //     the barrier's outputs stay cold (answered as no data).
   //
+  // A KNOWN LIMIT, inherent to the barrier: inputs that strictly alternate
+  // (A, B, A, B, … — e.g. two fields both delivered on every tick, a bid/ask
+  // join) never repeat an input, so the phase is never proven and the
+  // barrier's outputs are always cold: such a join fills as no data. Live's
+  // pairing there depends on every record since the stream began. The
+  // fillable form is the KEYED join: window both inputs on one grid.
+  //
   // `warmupSatisfied()` is false while a barrier's phase is unknown or a
   // silence is pending, and for the rest of the replay once a silence follows
   // a satisfied read (NOT monotone: a new symbol's barrier starts unknown).
