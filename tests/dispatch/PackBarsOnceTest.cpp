@@ -11,6 +11,7 @@
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
 #include "krn/nodes/Responder.hpp"
+#include "krn/rt/ThreadPool.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -75,12 +76,22 @@ std::string barsJson(const char* emit, const char* lateness = "") {
          R"(,"l":)" + field("min") + R"(,"c":)" + field("last") + R"(}}}]})";
 }
 
-WireLog run(const std::string& json, const std::vector<Tick>& ticks) {
+// `pooled`: a one-worker pool (deterministic FIFO order), so buildForRequest
+// mints the request's strand as a live subscription has one.
+WireLog run(const std::string& json, const std::vector<Tick>& ticks,
+            bool pooled = false) {
+  std::shared_ptr<rt::ThreadPool> pool;
+  auto prevPool = gThreadPool;
+  if (pooled) {
+    pool        = std::make_shared<rt::ThreadPool>(1);
+    gThreadPool = pool;
+  }
   AtomicStore store;
-  Dispatcher disp(/*threadPool=*/nullptr, &store);
+  Dispatcher disp(pool.get(), &store);
   tree::Deps deps;
   deps.store      = &store;
   deps.dispatcher = &disp;
+  deps.pool       = pool.get();
   WireLog log;
   auto responder = std::make_shared<nodes::Responder>(
       [&log](const server::RequestKey&, const StreamValue& sv) {
@@ -103,8 +114,14 @@ WireLog run(const std::string& json, const std::vector<Tick>& ticks) {
     ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
     disp.onTick(ev);
   }
+  if (pool) pool->drain();
   for (auto& n : chain.keepAlive) if (n) n->shutdown();
   if (chain.head) chain.head->shutdown();
+  if (pool) {
+    pool->drain();
+    pool->shutdown();
+    gThreadPool = prevPool;
+  }
   return log;
 }
 
