@@ -677,3 +677,129 @@ TEST_F(LateReadHook, ALateReaderNeverChangesACoTenantsWarmth) {
   EXPECT_TRUE(before[5]);
 }
 
+
+// ===================== REVIEW PROBES (temporary) =====================
+#include "krn/rt/ThreadPool.hpp"
+#include <thread>
+namespace {
+std::atomic<int> gOutReentered{0};
+std::atomic<int> gOutAnswers{0};
+class OutsidePusher;
+OutsidePusher* gOutInst = nullptr;
+class OutsidePusher final : public engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string& symbol, const engine::FieldSource& fields,
+               engine::ComputeContext& ctx) override {
+    double px = 0;
+    if (!fields.tryGetNumber("px", px)) return;
+    std::lock_guard<std::mutex> lk(mx_);
+    disp_ = ctx.dispatcher; lastT_ = ctx.eventTimeNs; lastPx_ = px;
+    if (ctx.isRead(symbol, "sma")) ctx.setAt(symbol, "sma", px);
+  }
+  // "A computer delivering after compute() returned" (Dispatcher.hpp), under its lock.
+  void pushLater(const std::string& sym) {
+    std::lock_guard<std::mutex> lk(mx_);
+    owner_ = std::this_thread::get_id();
+    disp_->notifyListeners(sym, "sig", lastPx_, lastT_);
+    owner_ = std::thread::id{};
+  }
+  std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
+                                         engine::ComputeContext& ctx) override {
+    if (read.field != "sma") return std::nullopt;
+    if (owner_ == std::this_thread::get_id()) { ++gOutReentered; return std::nullopt; }  // would self-deadlock
+    std::lock_guard<std::mutex> lk(mx_);
+    ++gOutAnswers;
+    ctx.setAt(read.streamKey, "sma", lastPx_);
+    return kMinNs;
+  }
+private:
+  std::mutex mx_;
+  Dispatcher* disp_ = nullptr;
+  std::int64_t lastT_ = 0; double lastPx_ = 0;
+  std::thread::id owner_{};
+};
+
+struct PushA final : engine::IEventComputer {
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string& s, const engine::FieldSource&, engine::ComputeContext& ctx) override {
+    ctx.dispatcher->notifyListeners(s, "a", 1.0);
+  }
+};
+struct Thrower final : engine::IEventComputer {
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string&, const engine::FieldSource&, engine::ComputeContext&) override {
+    throw std::runtime_error("boom");
+  }
+};
+} // namespace
+
+TEST_F(LateReadHook, PROBE_OutsideLoopsPushReentersOnLateReadUnderComputersLock) {
+  gOutReentered = 0; gOutAnswers = 0;
+  engine::EventComputerRegistry::registerFactory(
+      kType, "probe.outside",
+      engine::EventComputerRegistry::Factory{[](const util::Config&) {
+        auto p = std::make_unique<OutsidePusher>(); gOutInst = p.get(); return p; }},
+      engine::ComponentFillFn{[](const util::Config&) {
+        return engine::FillDeclaration::replayableWith(countOf(1)).writingAsOf().answeringLateReads(); }});
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, util::Config{});
+  tree::Deps deps; deps.store = &store; deps.dispatcher = &disp;
+  rapidjson::Document d; d.Parse(kPushSplitPull.c_str());
+  auto sink = std::make_shared<Sink>();
+  auto chain = tree::buildForRequest(d, deps, sink);
+  tick(disp, "BTC", 0);
+  ASSERT_NE(gOutInst, nullptr);
+  gOutInst->pushLater("BTC");
+  EXPECT_EQ(gOutReentered.load(), 0) << "onLateRead was called synchronously from inside the "
+                                        "computer's own (outside-the-loops) push, under its lock";
+  for (auto& nd : chain.keepAlive) if (nd) nd->shutdown();
+  if (chain.head) chain.head->shutdown();
+}
+
+TEST_F(LateReadHook, PROBE_AThrowingComputerDropsAnEarlierComputersPush) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, util::Config{});
+  disp.addComputer(std::make_unique<PushA>());
+  disp.addComputer(std::make_unique<Thrower>());
+  auto sink = std::make_shared<Sink>();
+  disp.registerListener("BTC", "a", sink);
+  EXPECT_ANY_THROW(tick(disp, "BTC", 0));
+  EXPECT_EQ(sink->size(), 1u) << "pre-ENC-1931 the earlier computer's push was delivered";
+}
+
+TEST_F(LateReadHook, PROBE_ClockedSplitOnOwnPushAloneEqualsCoTenant) {
+  registerPushingSma();
+  const std::string json = R"({"key":1,"streamKey":"BTC","field":"sig",
+    "pipeline":[{"type":"GroupSplit","child":{"type":"BucketTime","ms":1000,"child":
+      {"type":"AtomicAccessor","streamKey":"BTC","field":"sma"}}}]})";
+  const auto alone = run(json, kTicks, false, 300);
+  const auto co    = run(json, kTicks, true, 300);
+  EXPECT_FALSE(alone.empty());
+  EXPECT_EQ(alone.size(), co.size());
+  EXPECT_EQ(alone, co);
+}
+
+TEST_F(LateReadHook, PROBE_InlineDagDriveWithPoolSplitOnOwnPush) {
+  registerPushingSma();
+  auto go = [&](bool co) {
+    util::Config cfg; cfg.inlineDagDrive = true;
+    auto pool = std::make_shared<rt::ThreadPool>(4);
+    AtomicStore store;
+    Dispatcher disp(pool.get(), &store, cfg);
+    if (co) EXPECT_TRUE(store.declareRead("BTC", "sma"));
+    tree::Deps deps; deps.store = &store; deps.dispatcher = &disp; deps.pool = pool.get();
+    rapidjson::Document d; d.Parse(kPushSplitPull.c_str());
+    auto sink = std::make_shared<Sink>();
+    auto chain = tree::buildForRequest(d, deps, sink);
+    for (std::size_t i = 0; i < kTicks; ++i) tick(disp, "BTC", i);
+    pool->drain();
+    for (auto& nd : chain.keepAlive) if (nd) nd->shutdown();
+    if (chain.head) chain.head->shutdown();
+    pool->drain();
+    return sink->outs();
+  };
+  const auto a = go(false), c = go(true);
+  EXPECT_EQ(a.size(), kTicks);
+  EXPECT_EQ(a, c);
+}
