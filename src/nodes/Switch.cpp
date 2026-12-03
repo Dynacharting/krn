@@ -6,6 +6,7 @@
 #include <cmath>
 #include <exception>
 #include <functional>
+#include <optional>
 
 namespace krn {
 
@@ -66,8 +67,8 @@ std::shared_ptr<INode> Switch::route(const StreamValue& sv, bool* markCold) {
 
 std::optional<bool> Switch::warmupSatisfied() const noexcept {
   std::lock_guard<std::mutex> lk(mx_);
-  // Only branches that exist can be silent; a missing default drops, and a
-  // dropped value reaches no output in live either.
+  // Only a branch that exists has a downstream to be silent in (a missing
+  // default's slot drops in fill and live alike).
   for (std::size_t b = 0; b < coldSilence_.size(); ++b) {
     const bool exists = b < cases_.size() ? cases_[b] != nullptr : default_ != nullptr;
     if (exists && coldSilence_[b]) return false;
@@ -121,10 +122,13 @@ std::int64_t Switch::asOfChangedUntil(std::int64_t sinceNs) {
 }
 
 std::function<void()> Switch::bindAtClock(const StreamValue& clock) {
-  auto branch = route(clock);
+  bool markCold = false;
+  auto branch = route(clock, &markCold);
   if (!branch) return {};
-  if (branch->samplesAtClock()) return branch->bindAtClock(clock);
-  return [branch = std::move(branch), clock]() { branch->onValue(clock); };
+  // ENC-1902: a pulled sample carries its clock's bit, so a cold clock marks it.
+  StreamValue c = markCold ? coldCopy(clock) : clock;
+  if (branch->samplesAtClock()) return branch->bindAtClock(c);
+  return [branch = std::move(branch), c = std::move(c)]() { branch->onValue(c); };
 }
 
 void Switch::shutdown() noexcept {
