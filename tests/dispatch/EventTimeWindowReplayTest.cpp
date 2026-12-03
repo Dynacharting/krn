@@ -34,6 +34,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -603,22 +605,26 @@ TEST(EventTimeWindowReplay, AMalformedLatenessIsRefusedAtBuild) {
 // A rollup (1m window -> max -> 5m window) counts a re-emitted minute ONCE:
 // the minute's re-emission replaces its earlier view in the 5m bucket.
 TEST(EventTimeWindowReplay, ARollupCountsAReEmittedBucketOnce) {
-  constexpr const char* kRollup = R"({
-    "key":1,"streamKey":"BTC","field":"px",
-    "pipeline":[{"type":"TumblingWindow","periodMs":60000},
-                {"type":"VectorReducer","fn":"max"},
-                {"type":"TumblingWindow","periodMs":300000}]})";
   std::vector<Tick> live = kLive;
   live.push_back({300'000, 40});   // closes minute 2, then the 5m bucket
   live.push_back({360'000, 41});
-  const auto l = runThroughResponder(kRollup, live);
-  const auto r = runThroughResponder(kRollup, inEventTimeOrder(live));
-  ASSERT_EQ(r.merged.size(), 1u);
-  ASSERT_EQ(l.merged.size(), 1u);
-  EXPECT_EQ(std::get<std::vector<double>>(l.merged.at(kT0Ms).value),
-            std::get<std::vector<double>>(r.merged.at(kT0Ms).value));
-  EXPECT_EQ(std::get<std::vector<double>>(l.merged.at(kT0Ms).value),
-            (std::vector<double>{12, 21, 30}));
+  // The 5m bucket = {12, 21, 30}: counted twice, minute 0 would make it 4.
+  // ENC-1470: reduced before the terminal (a raw array is refused).
+  for (const auto& [fn, want] : {std::pair{"count", 3.0}, std::pair{"sum", 63.0}}) {
+    const std::string kRollup = std::string(R"({
+      "key":1,"streamKey":"BTC","field":"px",
+      "pipeline":[{"type":"TumblingWindow","periodMs":60000},
+                  {"type":"VectorReducer","fn":"max"},
+                  {"type":"TumblingWindow","periodMs":300000},
+                  {"type":"VectorReducer","fn":")") + fn + R"("}]})";
+    const auto l = runThroughResponder(kRollup.c_str(), live);
+    const auto r = runThroughResponder(kRollup.c_str(), inEventTimeOrder(live));
+    ASSERT_EQ(r.merged.size(), 1u) << fn;
+    ASSERT_EQ(l.merged.size(), 1u) << fn;
+    EXPECT_EQ(std::get<double>(l.merged.at(kT0Ms).value),
+              std::get<double>(r.merged.at(kT0Ms).value)) << fn;
+    EXPECT_EQ(std::get<double>(l.merged.at(kT0Ms).value), want) << fn;
+  }
 }
 
 TEST(EventTimeWindowReplay, LatenessOnAnIntervalIsRefused) {
