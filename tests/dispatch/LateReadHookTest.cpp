@@ -646,6 +646,40 @@ TEST_F(LateReadHook, AListenerBuiltByAPushHearsFromTheNextTickAloneOrNot) {
   EXPECT_EQ(alone, coTenant);
 }
 
+namespace {
+class PushA final : public engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string& symbol, const engine::FieldSource&,
+               engine::ComputeContext& ctx) override {
+    if (ctx.dispatcher) ctx.dispatcher->notifyListeners(symbol, "a", 1.0);
+  }
+};
+class Thrower final : public engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string&, const engine::FieldSource&,
+               engine::ComputeContext&) override {
+    throw std::runtime_error("compute failed");
+  }
+};
+} // namespace
+
+// A computer that throws does not take the pushes another computer already
+// made this tick with it: they are delivered before the exception goes on,
+// as they were when a push was delivered inline.
+TEST_F(LateReadHook, APushMadeBeforeAComputerThrowsIsStillDelivered) {
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, util::Config{});
+  disp.addComputer(std::make_unique<PushA>(), /*asOfWrites=*/true);
+  disp.addComputer(std::make_unique<Thrower>(), /*asOfWrites=*/true);
+  auto sink = std::make_shared<Sink>();
+  disp.registerListener("BTC", "a", sink);
+  EXPECT_ANY_THROW(tick(disp, "BTC", 0));
+  ASSERT_EQ(sink->size(), 1u);
+  EXPECT_EQ(sink->outs()[0].t, tAt(0));
+}
+
 // Outside the computer loops a push is delivered at once, as before.
 TEST_F(LateReadHook, APushOutsideTheComputerLoopsIsDeliveredAtOnce) {
   AtomicStore store;
