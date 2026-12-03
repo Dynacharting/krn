@@ -530,6 +530,19 @@ void Dispatcher::ingest(const std::string& symbol,
   // cached instance can be entered concurrently by parallel ingress threads.
   // IEventComputer implementations must be concurrency-safe — see the contract
   // on Dispatcher::onTick() in the header.
+  //
+  // ENC-1931: the end of the loops — answer the reads declared in them, then
+  // deliver their pushes. Also run when a computer throws, before the throw
+  // goes on, so the pushes other computers made this tick are still
+  // delivered, as they were when a push was delivered inline.
+  const auto endLoops = [&] {
+    timeScope.reset();
+    for (const auto& [sk, f] : deferredLateReads) answerLateRead(sk, f);   // ENC-1920
+    for (const auto& p : deferredPushes)
+      for (const auto& node : *p.targets) deliver(node, p.out);
+    deferredPushes.clear();
+  };
+  try {
   for (std::size_t i = 0; i < typedComputers.size(); ++i) {
     // ENC-1839: this computer's values (notified or written) are warm iff its
     // own declared warm-up is met for this stream.
@@ -562,11 +575,11 @@ void Dispatcher::ingest(const std::string& symbol,
   for (auto* c : directComputers) {
     c->compute(symbol, fields, ctx);
   }
-  timeScope.reset();
-  for (const auto& [sk, f] : deferredLateReads) answerLateRead(sk, f);   // ENC-1920
-  for (const auto& p : deferredPushes)                                   // ENC-1931
-    for (const auto& node : *p.targets) deliver(node, p.out);
-  deferredPushes.clear();
+  } catch (...) {
+    endLoops();
+    throw;
+  }
+  endLoops();
 
   // Walk, from one listener snapshot, each subscribed field this tick carries
   // together with ALL of its Listeners.

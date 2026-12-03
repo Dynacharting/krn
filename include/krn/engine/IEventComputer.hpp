@@ -228,13 +228,16 @@ public:
   // read it all along) keeps the warmth its real computes gave it: one
   // request's late read never changes what another reads.
   //
-  // A computer is never re-entered mid-compute (ENC-1920, ENC-1931). Its
-  // pushes made inside the Dispatcher's computer loops are delivered after
-  // them, so a reader such a push builds inline (a split headed on one of
-  // your own outputs) declares its read outside every compute and is answered
-  // before its first read, exactly like a reader built by a raw value. A read
-  // declared from inside a compute by other means is answered right after the
-  // loops.
+  // A computer is never re-entered from inside its `compute` (ENC-1920,
+  // ENC-1931). Its pushes made there are delivered after the Dispatcher's
+  // computer loops, so a reader such a push builds inline (a split headed on
+  // one of your own outputs) declares its read outside every compute and is
+  // answered before its first read, exactly like a reader built by a raw
+  // value. A read declared from inside a compute by other means is answered
+  // right after the loops. A push made OUTSIDE `compute` (after it returned,
+  // with the 4-argument `notifyListeners`) is delivered at once, so a reader
+  // it builds is answered synchronously inside that push: do not hold the
+  // lock `onLateRead` takes across such a push.
   //
   // Write the store only. A `notifyListeners` made from here is dropped (it
   // would deliver a value no tick produced), and the writes tell no bucketing
