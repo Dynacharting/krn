@@ -263,7 +263,9 @@ TEST(ReSentBucketReplay, TheShapesThatKeepOneValuePerKeyStillBuild) {
              "node":{"type":"Aggregate","arity":2,"inputs":[
                {"type":"Listener","streamKey":"BTC","field":"px"},
                {"type":"Listener","streamKey":"BTC","field":"qty"}]},
-             "pipeline":[{"type":"TumblingWindow","periodMs":60000}]})",
+             "pipeline":[{"type":"TumblingWindow","periodMs":60000},
+                         // ENC-1470: a raw window's array is not a terminal value.
+                         {"type":"VectorReducer","fn":"max"}]})",
          R"({"key":1,"streamKey":"BTC","field":"px",
              "node":{"type":"Let",
                "bindings":{"x":{"type":"Chain","stages":[
