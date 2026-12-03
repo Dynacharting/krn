@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -197,34 +198,235 @@ inline krn::JoinBy joinByFor(const rapidjson::Value& v,
 } // namespace
 
 //
-// ---------- Record-valued terminals are ACCEPTED (ENC-1700) ----------
+// ---------- A FLAT Record terminal is legal; NESTING is refused (ENC-1470) ----------
 //
-// ENC-1293 (SPEC specs/2026-09-20-krn-join-correctness D7) used to refuse, at
-// build time, any request whose terminal would receive a `krn::Record` — a
-// `Pack`-terminated tree — because embassy's inbound path was scalar-only and
-// would have dropped the JSON object in silence. ENC-1700 removed that check.
-//
-// SPEC specs/2026-11-30-manifest-view-plan/SPEC.md D11: krn is
-// CONSUMER-AGNOSTIC. It does not care who asks and expects nothing; it computes
-// what is requested, `Pack` record terminals included. Whether a consumer can
-// draw a record is the consumer's concern, so there is deliberately no krn-side
-// guard and no session mode here. D2 is why the record must get through: a bar
-// is a krn product, and the record IS the bar. A Record-valued terminal is
+// WHAT IS LEGAL. A request whose terminal receives a FLAT `krn::Record` — a
+// `Pack` whose every field is a scalar — builds and emits (ENC-1700; SPEC
+// specs/2026-11-30-manifest-view-plan D2, D11: the record IS the bar). It is
 // serialised by `util::writeArgTypeJson` as a JSON object on the ordinary
-// `update` frame, with the bucket's `bucketStartMs` beside it when the value is
-// bucketed. Pinned by tests/treebuilder/RecordTerminalTest.cpp and
+// `update` frame, with `bucketStartMs` beside it when bucketed. Pinned by
+// tests/treebuilder/RecordTerminalTest.cpp and
 // `ClientSessionTest.SubscribeEmitsRecordValuedTerminalOnTheWire`.
 //
-// Do not reintroduce a shape analysis that refuses Records "for the consumer's
-// sake": that is exactly the guard D11 rules out.
+// WHAT IS STILL REFUSED, AT BUILD, NAMING THE PATH AND THE SHAPE:
+//   1. a NESTED Record — a `Pack` field whose value is itself a Record;
+//   2. an array inside a Record — a `Pack` field whose value is an array
+//      (a `TumblingWindow`'s vector);
+//   3. an ARRAY-VALUED terminal — a vector reaching the request's terminal.
+// A `Field` projecting a nested Record out (`Pack{q: Pack{..}} -> Field q`) is
+// refused by rule 1, where the nested Record is built: there is no way to make
+// a nested Record for a Field to project except building one.
+//
+// WHY. ENC-1386 (treaty PR #20) ruled the wire shape of a multi-field value:
+// one subscription, one atomic tuple, its field set declared BY NAME, every
+// field a scalar lane. It chose no representation for an array or a nested
+// record — both are in its rejected list. Nick's ruling (2026-12-03 vision
+// call, Q84/R11, on ENC-1470): NO nesting on the wire. The wire is a flat
+// flood of data and the DynaCharting view manifest decides how it is pieced
+// together, so krn does not organise it beforehand. A shape with no
+// representation that is let through anyway becomes a plausible wrong value
+// downstream (ENC-1398, ENC-1344, ENC-1336), so it is refused here instead.
+//
+// WHY NARROW, NOT DELETED, NOT WIDENED. Deleting this re-admits rules 1–3
+// silently. Widening it back to "no Record terminal" (ENC-1293's D7) refuses
+// the flat bar, which D2 requires. Do not do either; a new representation
+// (ENC-1386's successor) is what lifts a rule, one rule at a time.
+//
+// WHAT IT IS. A static walk of the request JSON (`shapeInto`), run before any
+// node is constructed, that asks one question per point of the tree: may a
+// value here be a Record, or an array, and which node made it? It knows the
+// ENGINE's node types. An unknown type (a plugin's) is "neither", so a new
+// type needs no change here and is never refused by it — the walk only ever
+// refuses a shape it is CERTAIN an engine node builds. Its known gap is the
+// same direction: a value whose shape only the runtime knows (a `Worker`'s,
+// a feed field's, a plugin node's) is not refused. Per-field lane KINDS are
+// deliberately not checked (ENC-1386 declared none); only the nesting is.
 
 namespace {
 
 // Guard for the recursive JSON walks below (`findFanInWithUpstream`,
-// `declaredInputIsSelfClocked`). Mirrors JsonValidator::MAX_TREE_DEPTH's role:
-// a guard, not a semantic limit — past it the walk gives up conservatively and
-// `buildOne` still runs and reports the real error.
+// `declaredInputIsSelfClocked`, `shapeInto`). Mirrors
+// JsonValidator::MAX_TREE_DEPTH's role: a guard, not a semantic limit — past
+// it the walk gives up conservatively and `buildOne` still runs and reports
+// the real error.
 constexpr int kMaxShapeDepth = 64;
+
+// What values at one point of the tree MAY be. Each is the path of the node
+// that makes that shape, empty when no value here can be one.
+struct ValueShape {
+  std::string recordAt;   // a krn::Record (built by a `Pack`)
+  std::string arrayAt;    // an array (a `TumblingWindow`'s vector)
+};
+
+// Values from either branch reach the same output.
+ValueShape unite(ValueShape a, const ValueShape& b) {
+  if (a.recordAt.empty()) a.recordAt = b.recordAt;
+  if (a.arrayAt.empty())  a.arrayAt  = b.arrayAt;
+  return a;
+}
+
+// Build-time `Let` scope, so a `Ref` resolves to the shape its binding's
+// producer emits. A binding is fed what the Let is fed (`upstream`), so in one
+// scope its shape is fixed: `walked` caches it, and each binding is walked at
+// most once per scope however many Refs read it. Without the cache, Lets whose
+// bindings each read the previous one k times cost k^n (a 2.4 KB request took
+// 37 s to build; found in ENC-1470's review).
+struct ShapeScope {
+  const rapidjson::Value* bindings { nullptr };
+  ValueShape              upstream;
+  std::string             path;
+  const ShapeScope*       parent   { nullptr };
+  mutable std::unordered_map<const rapidjson::Value*, ValueShape> walked;
+};
+
+std::string nestedRecordMessage(const std::string& packPath, const std::string& field,
+                                const ValueShape& f) {
+  const bool record = !f.recordAt.empty();
+  return "buildForRequest: the Pack at " + packPath + " has field '" + field +
+         "' whose value is " +
+         (record ? "itself a Record (built by the Pack at " + f.recordAt +
+                     "): a NESTED Record"
+                 : "an array (produced by the TumblingWindow at " + f.arrayAt +
+                     "): an ARRAY-VALUED Record field") +
+         ", which is refused. A Record on the wire is flat: one scalar per "
+         "field, its field set declared by name (ENC-1386); nesting has no wire "
+         "representation, and the DynaCharting view manifest, not krn, "
+         "assembles flat streams into one view (ENC-1470, ruling Q84/R11)." +
+         (record ? " Projecting the inner Record out with a Field does not lift "
+                   "this. Put the inner fields on this Pack, or subscribe to the "
+                   "inner Pack on its own."
+                 : " Reduce the window to a scalar first (a VectorReducer).");
+}
+
+std::string arrayTerminalMessage(const std::string& arrayAt) {
+  return "buildForRequest: this request's terminal would receive an array "
+         "(produced by the TumblingWindow at " + arrayAt + "): an ARRAY-VALUED "
+         "terminal, which is refused. A value on the wire is a scalar or a flat "
+         "Record (ENC-1386 chose no representation for an array; ENC-1470, "
+         "ruling Q84/R11). Reduce the window to a scalar before the terminal "
+         "(a VectorReducer), or Pack the reductions into one flat Record.";
+}
+
+// The shape of what `spec` (at `path`) emits, given the shape of what reaches
+// it. Throws on a nested Record or an array-valued Record field.
+ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
+                     const ShapeScope* scope, const std::string& path, int depth) {
+  if (depth > kMaxShapeDepth) return {};
+  if (!spec.IsObject() || !spec.HasMember("type") || !spec["type"].IsString())
+    return {};                       // malformed — buildOne throws its own error
+  const std::string type = spec["type"].GetString();
+  auto sub = [&](const rapidjson::Value& s, const ValueShape& in,
+                 const std::string& p, const ShapeScope* sc = nullptr) {
+    return shapeInto(s, in, sc ? sc : scope, p, depth + 1);
+  };
+  auto arrayMember = [&](const char* key) -> const rapidjson::Value* {
+    auto it = spec.FindMember(key);
+    return (it != spec.MemberEnd() && it->value.IsArray()) ? &it->value : nullptr;
+  };
+
+  // The one engine node that builds a Record. Each field is a declared input,
+  // clocked by what reaches the Pack.
+  if (type == "Pack") {
+    auto it = spec.FindMember("fields");
+    if (it != spec.MemberEnd() && it->value.IsObject())
+      for (auto m = it->value.MemberBegin(); m != it->value.MemberEnd(); ++m) {
+        const std::string name = m->name.IsString() ? m->name.GetString() : "";
+        const ValueShape f = sub(m->value, upstream, path + ".fields." + name);
+        if (!f.recordAt.empty() || !f.arrayAt.empty())
+          throw std::runtime_error(nestedRecordMessage(path, name, f));
+      }
+    return ValueShape{path, ""};
+  }
+
+  // The one engine node that emits an array (vector<double> per bucket).
+  if (type == "TumblingWindow") return ValueShape{"", path};
+
+  // Pass-through: forwards the value it received.
+  if (type == "Filter") return upstream;
+
+  // Threads its stages; the last feeds downstream.
+  if (type == "Chain") {
+    ValueShape cur = upstream;
+    if (const auto* st = arrayMember("stages"))
+      for (rapidjson::SizeType i = 0; i < st->Size(); ++i)
+        cur = sub((*st)[i], cur, path + ".stages[" + std::to_string(i) + "]");
+    return cur;
+  }
+
+  // Every branch emits into the one downstream.
+  if (type == "Tee" || type == "Switch") {
+    const char* key = type == "Tee" ? "outputs" : "cases";
+    ValueShape out;
+    if (const auto* br = arrayMember(key))
+      for (rapidjson::SizeType i = 0; i < br->Size(); ++i)
+        out = unite(out, sub((*br)[i], upstream,
+                             path + "." + key + "[" + std::to_string(i) + "]"));
+    if (type == "Switch" && spec.HasMember("default"))
+      out = unite(out, sub(spec["default"], upstream, path + ".default"));
+    return out;
+  }
+
+  // Forwards its inputs' values, member by member.
+  if (type == "Aggregate") {
+    ValueShape out;
+    if (const auto* in = arrayMember("inputs"))
+      for (rapidjson::SizeType i = 0; i < in->Size(); ++i)
+        out = unite(out, sub((*in)[i], upstream,
+                             path + ".inputs[" + std::to_string(i) + "]"));
+    return out;
+  }
+
+  // One child per group, fed the routed values.
+  if (type == "GroupSplit" || type == "SymbolSplit")
+    return spec.HasMember("child") ? sub(spec["child"], upstream, path + ".child")
+                                   : ValueShape{};
+
+  // A timer samples its child at the clock; the child emits its own value.
+  if (type == "Interval" || type == "BucketTime")
+    return spec.HasMember("child") ? sub(spec["child"], ValueShape{}, path + ".child")
+                                   : ValueShape{};
+
+  if (type == "Let") {
+    ShapeScope s;
+    auto it = spec.FindMember("bindings");
+    s.bindings = (it != spec.MemberEnd() && it->value.IsObject()) ? &it->value : nullptr;
+    s.upstream = upstream;
+    s.path     = path;
+    s.parent   = scope;
+    // Bindings are walked only through the Refs that read them: a binding no
+    // Ref reads is never built (see the Let builder), so it never emits.
+    return spec.HasMember("body") ? sub(spec["body"], upstream, path + ".body", &s)
+                                  : ValueShape{};
+  }
+
+  // A Ref emits what its binding's producer emits. Producers see the OUTER
+  // scope only (see the Let builder), so resolve against `s->parent`.
+  if (type == "Ref") {
+    const std::string name = strOr(spec, "name", "");
+    for (const ShapeScope* s = scope; s && !name.empty(); s = s->parent) {
+      if (!s->bindings || !s->bindings->HasMember(name.c_str())) continue;
+      const rapidjson::Value* producer = &(*s->bindings)[name.c_str()];
+      auto hit = s->walked.find(producer);
+      if (hit != s->walked.end()) return hit->second;
+      ValueShape out = shapeInto(*producer, s->upstream, s->parent,
+                                 s->path + ".bindings." + name, depth + 1);
+      s->walked.emplace(producer, out);
+      return out;
+    }
+    return {};
+  }
+
+  // A Listener forwards whatever reaches it AND emits its own ticks
+  // (src/nodes/Listener.cpp `onValue`; `valueReachesAListener` relies on the
+  // same). Heading a chain, what reaches it is the scalar the walk starts
+  // from; placed after a node, that node's Record or array passes through it.
+  if (type == "Listener") return upstream;
+
+  // Everything else emits a scalar, or a value only the runtime knows
+  // (AtomicAccessor, Worker, Expr, Field, VectorReducer, and every plugin
+  // type). Not refused: the walk refuses only what it is certain of.
+  return {};
+}
 
 } // namespace
 
@@ -1593,10 +1795,8 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
   // spawn threads and call start(), so a late reject leaks live work for a
   // request that is never served (SPEC §1.5).
   //
-  // (D7's Record-terminal check, which used to run right after this one, was
-  // removed by ENC-1700 — see "Record-valued terminals are ACCEPTED" above.
-  // This rule never depended on it: a misplaced `Pack` is refused here for
-  // WHERE it sits, whatever its terminal receives.)
+  // (It runs before the ENC-1470 shape check below: a misplaced `Pack` is
+  // refused here for WHERE it sits, whatever its fields are.)
   {
     const bool hasNode = rq.HasMember("node") && rq["node"].IsObject();
     FanInPlacement found;
@@ -1659,6 +1859,27 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
         }
       }
     }
+  }
+
+  // ENC-1470 — NO NESTING ON THE WIRE: a nested Record, an array-valued Record
+  // field and an array-valued terminal are refused; a flat Record terminal
+  // builds. See "A FLAT Record terminal is legal" above. STRUCTURAL, before
+  // any node exists. The chain is one: head Listener -> `node` -> pipeline
+  // stages -> terminal, so the terminal receives the last stage's shape.
+  {
+    ValueShape intoTerminal;            // the head Listener's: a scalar
+    if (rq.HasMember("node") && rq["node"].IsObject())
+      intoTerminal = shapeInto(rq["node"], intoTerminal, nullptr, "node", 0);
+    for (const char* k : {"pipeline", "stages"}) {
+      if (!rq.HasMember(k) || !rq[k].IsArray()) continue;
+      const auto arr = rq[k].GetArray();
+      for (rapidjson::SizeType i = 0; i < arr.Size(); ++i)
+        intoTerminal = shapeInto(arr[i], intoTerminal, nullptr,
+                                 std::string(k) + "[" + std::to_string(i) + "]", 0);
+      break;                            // mirrors the build loop: first key wins
+    }
+    if (!intoTerminal.arrayAt.empty())
+      throw std::runtime_error(arrayTerminalMessage(intoTerminal.arrayAt));
   }
 
   // Collect every node so callers can keep them alive (all use weak_ptr downstream).

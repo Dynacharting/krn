@@ -223,8 +223,11 @@ TEST(UnkeyedWindowInJoin, AnIntervalUnderAGroupSplitIsRefusedAtBuild) {
 
 // A join of joins: an inner join over an Interval is unkeyed as a whole.
 TEST(UnkeyedWindowInJoin, AnInnerJoinOverAnIntervalIsRefused) {
+  // The inner join is projected to a scalar: a nested Record is refused on
+  // its own (ENC-1470), which would mask the refusal this test pins.
   expectRefused1857(replay(request(packAB(
-    R"({"type":"Pack","fields":{"x":)" + intervalOnQtyClock(1000) + "}}"))));
+    R"({"type":"Chain","stages":[{"type":"Pack","fields":{"x":)" +
+    intervalOnQtyClock(1000) + R"(}},{"type":"Field","name":"x"}]})"))));
 }
 
 // A value read at an Interval's PULSE is that Interval's, unkeyed too: a join
