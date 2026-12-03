@@ -673,6 +673,61 @@ TEST_F(WarmColdFlag, AggregateThatNeverProvesItsPhaseStaysCold) {
   EXPECT_FALSE(r.ledgerSatisfiedAtX0);
 }
 
+namespace {
+// The independent review's counterexamples (ENC-1902): a Filter on one
+// Aggregate input, behind a warming Worker. Before S the inputs strictly
+// alternate; S and S+1 are both `pa`, which proves the barrier's phase;
+// after that they alternate again. `paAt(i)` gives the `pa` value.
+std::string filteredJoin() {
+  return R"({"key":1,"streamKey":"BTC","field":"pa",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"Chain","stages":[{"type":"Listener","field":"pa"},{"type":"Worker","fn":"mean"},
+        {"type":"Filter","when":{"op":"gt","args":[{"ref":"value"},5]}}]},
+      {"type":"Listener","field":"pb"}]}})";
+}
+Payload alternatingAround(std::int64_t S, std::function<double(std::int64_t)> paAt) {
+  return [S, paAt](rapidjson::Document& d, std::size_t ui) {
+    const auto i = static_cast<std::int64_t>(ui);
+    const bool a = i < S ? (i % 2 == 0) : (i == S || (i - S) % 2 == 1);
+    if (a) d.AddMember("pa", paAt(i), d.GetAllocator());
+    else   d.AddMember("pb", priceAt(i), d.GetAllocator());
+  };
+}
+// Never warm-and-wrong: every warm fill output at or after x0 is live's, and
+// here, where the phase can never be proven again after the cold values,
+// there is none — the region is answered as no data.
+void expectNoWarmGuess(const Verdict& v, std::int64_t x0Ms) {
+  EXPECT_FALSE(warmFrom(v.fill, x0Ms));
+  const auto live = view(v.live.outs, x0Ms, false);
+  for (const auto& [at, vals] : view(v.fill.outs, x0Ms, true)) {
+    ASSERT_TRUE(live.count(at)) << "a warm output live does not have, at " << at;
+    EXPECT_EQ(vals, live.at(at)) << "a warm output that differs from live, at " << at;
+  }
+}
+} // namespace
+
+// A cold value that PASSES the Filter where live's warm one is dropped is an
+// extra value at the join: the barrier must not stay "proven".
+TEST_F(WarmColdFlag, AColdValuePassedIntoAnAggregateForgetsItsPhase) {
+  const std::int64_t S = 1'200;
+  const auto v = fillAndLive(filteredJoin(), every(1'000, S + 3'000), (S + 2'400) * 1'000,
+                             1'200'000,
+                             alternatingAround(S, [S](std::int64_t i) { return i >= S ? 10.0 : 0.0; }));
+  expectNoWarmGuess(v, (S + 2'400) * 1'000);
+}
+
+// A cold value DROPPED where live passes it: its silence mark reaches the
+// join as a cold value, and the join must prove its phase again.
+TEST_F(WarmColdFlag, AColdValueDroppedBeforeAnAggregateForgetsItsPhase) {
+  const std::int64_t S = 1'200;
+  const auto v = fillAndLive(
+      filteredJoin(), every(1'000, S + 3'000), (S + 2'400) * 1'000, 1'200'000,
+      alternatingAround(S, [S](std::int64_t i) {
+        return (i == S + 3 || i == S + 5 || i == S + 7) ? 0.0 : 10.0;
+      }));
+  expectNoWarmGuess(v, (S + 2'400) * 1'000);
+}
+
 // SHAPE 2, GroupSplit over a Worker (the ticket's named shape): the child is
 // built inside the replay and warms on its own flag.
 TEST_F(WarmColdFlag, GroupSplitOverAWorkerFillsExactly) {
