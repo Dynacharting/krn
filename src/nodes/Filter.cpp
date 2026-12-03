@@ -35,13 +35,7 @@ void Filter::onValue(const StreamValue& sv) {
   {
     std::lock_guard<std::mutex> lk(mx_);
     if (!pass) {
-      if (!sv.warm) {
-        coldSilence_ = true;
-        // After the ledger was read as satisfied, a silence can sit beside
-        // warm values of another branch merged downstream, unmarked until
-        // the next pass: hold the ledger for the rest of the replay.
-        if (answered_) unproven_ = true;
-      }
+      if (!sv.warm) coldSilence_ = true;
       return;
     }
     markCold = coldSilence_;
@@ -59,9 +53,7 @@ void Filter::onValue(const StreamValue& sv) {
 
 std::optional<bool> Filter::warmupSatisfied() const noexcept {
   std::lock_guard<std::mutex> lk(mx_);
-  if (coldSilence_ || unproven_) return false;
-  answered_ = true;
-  return true;
+  return !coldSilence_;
 }
 
 void Filter::shutdown() noexcept {
