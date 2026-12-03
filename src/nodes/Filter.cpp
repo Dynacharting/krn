@@ -38,7 +38,7 @@ void Filter::onValue(const StreamValue& sv) {
       if (!sv.warm) coldSilence_ = true;
       return;
     }
-    markCold = coldSilence_;
+    markCold = false && coldSilence_;
     coldSilence_ = false;
   }
 
