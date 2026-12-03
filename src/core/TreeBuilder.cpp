@@ -395,6 +395,7 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
     s.parent   = scope;
     // Bindings are walked only through the Refs that read them: a binding no
     // Ref reads is never built (see the Let builder), so it never emits.
+    if (s.bindings) for (auto m = s.bindings->MemberBegin(); m != s.bindings->MemberEnd(); ++m) sub(m->value, upstream, path); // MUTATION
     return spec.HasMember("body") ? sub(spec["body"], upstream, path + ".body", &s)
                                   : ValueShape{};
   }
@@ -407,7 +408,7 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
       if (!s->bindings || !s->bindings->HasMember(name.c_str())) continue;
       const rapidjson::Value* producer = &(*s->bindings)[name.c_str()];
       auto hit = s->walked.find(producer);
-      if (hit != s->walked.end()) return hit->second;
+      (void)hit; // MUTATION
       ValueShape out = shapeInto(*producer, s->upstream, s->parent,
                                  s->path + ".bindings." + name, depth + 1);
       s->walked.emplace(producer, out);
@@ -420,7 +421,7 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
   // (src/nodes/Listener.cpp `onValue`; `valueReachesAListener` relies on the
   // same). Heading a chain, what reaches it is the scalar the walk starts
   // from; placed after a node, that node's Record or array passes through it.
-  if (type == "Listener") return {}; // MUTATION
+  if (type == "Listener") return upstream;
 
   // Everything else emits a scalar, or a value only the runtime knows
   // (AtomicAccessor, Worker, Expr, Field, VectorReducer, and every plugin
