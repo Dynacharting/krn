@@ -15,9 +15,14 @@
 // product, and a `Pack` record IS the bar, so it has to get out of krn.
 //
 // NOT JUST OHLC. The bar is the worked example, not the feature. The feature is
-// "any `Pack` may terminate a request": a joined quote, a nested record, a
-// record behind a pass-through `Filter`, a record per bucket. The generic shapes
-// come first below, then the bucketed bar.
+// "any FLAT `Pack` may terminate a request": a joined quote, a record behind a
+// pass-through `Filter`, a record per bucket. The generic shapes come first
+// below, then the bucketed bar.
+//
+// BUT FLAT ONLY (ENC-1470, Nick's ruling Q84/R11 on ENC-1386): a nested
+// Record, an array inside a Record, an array-valued terminal, and a Field
+// projecting a nested Record are refused at build. Section 1b pins each
+// refusal beside a flat control that still builds.
 //
 // ─────────────────────────────────────────────────────────────────────────────
 // BOTH DIRECTIONS ARE STILL ASSERTED, because a test that can only pass gates
@@ -677,9 +682,10 @@ TEST_F(RecordTerminal, PackExprResponderEmitsTheComputedScalar) {
 // ═══ 4. THE REAL CORPUS ══════════════════════════════════════════════════════
 //
 // `AllCorpusRequestsBuild` (tests/treebuilder/CorpusTest.cpp) is the gate; this
-// says the quantity out loud. Removing a refusal can only widen what builds, so
-// 272 of 272 is the expected count, measured the same way ENC-1293 measured its
-// 0-of-272 refusals.
+// says the quantity out loud: 272 of 272 build, measured the same way ENC-1293
+// measured its 0-of-272 refusals. ENC-1470's nesting refusal changes no
+// verdict here — the corpus has no `Pack` and no `TumblingWindow`, the only
+// engine nodes that make a Record or an array.
 TEST_F(RecordTerminal, EveryCheckedInCorpusRequestBuilds) {
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
   ASSERT_TRUE(ifs.is_open())
