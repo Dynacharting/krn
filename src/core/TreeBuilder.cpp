@@ -1001,7 +1001,7 @@ public:
     if (stopping_.load(std::memory_order_acquire)) return;
     // ENC-1939: this is a fan-out of one value to every input head (a Pack
     // whose fields each own a window), so it is one update to a join below.
-    // removed
+    krn::DeliveryBatch batch;
     for (const auto& w : clockTargets_) {
       // `clockTargets_` is immutable after construction, so no lock is needed
       // here; the strong refs live in `roots_`, and locking the weak_ptr keeps
