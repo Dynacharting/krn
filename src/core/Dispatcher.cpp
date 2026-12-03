@@ -33,6 +33,8 @@ struct IngestTime {
   bool              counted   { false };
   std::uint64_t     records   { 0 };
   std::int64_t      firstNs   { 0 };
+  // ENC-1920: reads declared during the computer loops, answered after them.
+  std::vector<std::pair<std::string, std::string>>* lateReads { nullptr };
 };
 thread_local IngestTime tlIngest{};
 
@@ -449,6 +451,11 @@ void Dispatcher::ingest(const std::string& symbol,
   // the fan-out below stamps its own values explicitly.
   std::optional<IngestTimeScope> timeScope;
   timeScope.emplace(this, eventTimeNs, /*warm=*/false);
+  // ENC-1920: a read declared from inside a computer's own compute (a reader
+  // its push built inline) is answered after the computer loops, never by
+  // re-entering a computer mid-compute.
+  std::vector<std::pair<std::string, std::string>> deferredLateReads;
+  tlIngest.lateReads = &deferredLateReads;
 
   // Per-type cache fed from EventComputerRegistry. First event of a given
   // type instantiates the registered factories; subsequent events reuse the
@@ -533,6 +540,7 @@ void Dispatcher::ingest(const std::string& symbol,
     c->compute(symbol, fields, ctx);
   }
   timeScope.reset();
+  for (const auto& [sk, f] : deferredLateReads) answerLateRead(sk, f);   // ENC-1920
 
   // Walk, from one listener snapshot, each subscribed field this tick carries
   // together with ALL of its Listeners.
@@ -829,6 +837,14 @@ bool Dispatcher::derivedWarmAt(const std::string& symbol, const std::string& fie
 // anyway. Direct computers (`addComputer`) declare nothing and are not asked.
 void Dispatcher::answerLateRead(const std::string& symbol, const std::string& field) {
   if (!_store || tlLateReadOwner == this) return;   // no re-entry from an answer
+  // Declared from inside this Dispatcher's computer loops (a computer's push
+  // built the reader inline): answered once the loops are done, so a
+  // computer is never re-entered mid-compute. The ENC-1900 rule covers the
+  // reader's read inside that push (re-check the generation after a push).
+  if (tlIngest.owner == this && tlIngest.lateReads) {
+    tlIngest.lateReads->emplace_back(symbol, field);
+    return;
+  }
   struct Candidate {
     engine::IEventComputer*                              computer;
     engine::HistoryDepth                                 need;
@@ -905,8 +921,9 @@ void Dispatcher::answerLateRead(const std::string& symbol, const std::string& fi
     KeyWarm& kw = fit->second;
     if (!warm)          kw.warmSinceNs.reset();                         // cold, never guessed
     else if (!existed)  kw.warmSinceNs = *answer;
-    else if (kw.warmSinceNs) kw.warmSinceNs = std::max(*kw.warmSinceNs, *answer);
-    // else: a cold writer left it cold; its next warm write warms it.
+    // else: the key was computed all along. Its warmth came from real
+    // computes and stays as it is, so a late reader never changes what a
+    // co-tenant reads; a cold one is warmed by its next warm write.
   }
 }
 
