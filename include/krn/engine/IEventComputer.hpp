@@ -223,7 +223,15 @@ public:
   // time the reader can ask). The engine marks the key cold before that time,
   // and cold altogether when your declared warm-up is not met for the stream
   // yet: a time you cannot answer is never guessed. If the call throws, the
-  // key is marked cold.
+  // key is marked cold. A key some computer wrote before (another request
+  // read it all along) keeps the warmth its real computes gave it: one
+  // request's late read never changes what another reads.
+  //
+  // A reader declared from inside this Dispatcher's computer loops (built
+  // inline by a computer's own push) is answered right AFTER the loops, never
+  // by re-entering a computer mid-compute; that reader's read inside the push
+  // is governed by `ComputeContext::isRead`'s rule (re-check the generation
+  // after each push).
   //
   // Write the store only. A `notifyListeners` made from here is dropped (it
   // would deliver a value no tick produced), and the writes tell no bucketing
