@@ -45,6 +45,8 @@
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -465,4 +467,84 @@ TEST_F(LateReadHook, TheWalkTreatsAnyKeyAsAnUndeclaredComputersUnderASplit) {
 }
 
 // ---------- found by the review ----------
+
+namespace {
+std::atomic<int> gInCompute{0};
+std::atomic<int> gReentered{0};
+std::atomic<int> gLockBusy{0};
+std::atomic<int> gAnswered{0};
+
+// Holds one plain lock across its compute AND its push of `sig`, as a
+// naturally synchronised computer does.
+class NotifyingSma final : public engine::IEventComputer {
+public:
+  std::string_view eventType() const override { return kType; }
+  void compute(const std::string& symbol, const engine::FieldSource& fields,
+               engine::ComputeContext& ctx) override {
+    double px = 0;
+    if (!fields.tryGetNumber("px", px)) return;
+    std::unique_lock<std::timed_mutex> lk(mx_);
+    gInCompute = 1;
+    hist_.push_back(px);
+    if (ctx.isRead(symbol, "sma")) ctx.setAt(symbol, "sma", px);
+    if (ctx.dispatcher) ctx.dispatcher->notifyListeners(symbol, "sig", px, ctx.eventTimeNs);
+    gInCompute = 0;
+  }
+  std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
+                                         engine::ComputeContext& ctx) override {
+    if (read.field != "sma") return std::nullopt;
+    if (gInCompute) ++gReentered;
+    std::unique_lock<std::timed_mutex> lk(mx_, std::defer_lock);
+    if (!lk.try_lock_for(std::chrono::milliseconds(200))) {
+      ++gLockBusy;
+      throw std::runtime_error("would deadlock");
+    }
+    ++gAnswered;
+    ctx.setAt(read.streamKey, "sma", hist_.back());
+    return kMinNs;
+  }
+private:
+  std::timed_mutex mx_;
+  std::vector<double> hist_;
+};
+} // namespace
+
+// A reader built by the computer's own push, inline, from inside its compute:
+// answered after the computer loops, never by re-entering it mid-compute.
+TEST_F(LateReadHook, AReaderBuiltFromInsideAComputeIsAnsweredAfterItNotReentrantly) {
+  gInCompute = 0; gReentered = 0; gLockBusy = 0; gAnswered = 0;
+  engine::EventComputerRegistry::registerFactory(
+      kType, "lateread.notify",
+      engine::EventComputerRegistry::Factory{
+          [](const util::Config&) { return std::make_unique<NotifyingSma>(); }},
+      engine::ComponentFillFn{[](const util::Config&) {
+        return engine::FillDeclaration::replayableWith(countOf(1)).writingAsOf()
+            .answeringLateReads();
+      }});
+  (void)run(R"({"key":1,"streamKey":"BTC","field":"sig",
+    "pipeline":[{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma"}}]})", 5);
+  EXPECT_EQ(gReentered.load(), 0);
+  EXPECT_EQ(gLockBusy.load(), 0);
+  EXPECT_EQ(gAnswered.load(), 1);
+}
+
+// A key another request read all along keeps its warmth when a late reader's
+// answer is exact only from a later time: one request never changes what
+// another reads.
+TEST_F(LateReadHook, ALateReaderNeverChangesACoTenantsWarmth) {
+  registerComputer();
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, util::Config{});
+  ASSERT_TRUE(store.declareRead("BTC", "sma"));   // the co-tenant
+  for (std::size_t i = 0; i < 10; ++i) tick(disp, "BTC", i);
+  std::vector<bool> before;
+  for (std::size_t i = 0; i < 10; ++i) before.push_back(disp.derivedWarmAt("BTC", "sma", tAt(i)));
+  probe.answer      = Answer::ExactFromLater;
+  probe.exactFromNs = tAt(7);
+  store.declareLookback("BTC", "sma", 2'000 * kMsNs);
+  ASSERT_EQ(calls().size(), 1u);
+  for (std::size_t i = 0; i < 10; ++i)
+    EXPECT_EQ(disp.derivedWarmAt("BTC", "sma", tAt(i)), before[i]) << i;
+  EXPECT_TRUE(before[5]);
+}
 

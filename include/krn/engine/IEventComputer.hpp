@@ -231,7 +231,12 @@ public:
   // along, so an exact answer changes no version a clock saw).
   //
   // CONCURRENCY: as `compute` — it may run on a build thread while `compute`
-  // runs on an ingress thread, so it must be internally synchronised.
+  // runs on an ingress thread, so it must be internally synchronised. Answer
+  // from your OWN state, under your lock: `read.newestNs` and
+  // `ctx.eventTimeNs` are a snapshot, and a concurrent compute may already
+  // have written a newer value, which a write timed at the snapshot must not
+  // replace as the latest. (The warm-up judged from that snapshot can only
+  // be colder than the truth.)
   //
   // DEFAULT: nullopt, so a computer that does not implement it needs no
   // change and behaves exactly as before. Such a computer is refused for a
