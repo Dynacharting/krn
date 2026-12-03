@@ -110,7 +110,6 @@ public:
 
   std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
                                          engine::ComputeContext& ctx) override {
-    if (read.field != "sma") return std::nullopt;
     Probe& p = *gProbe;
     {
       std::lock_guard<std::mutex> lk(p.mx);
@@ -118,6 +117,7 @@ public:
                              read.newestNs, ctx.eventTimeNs,
                              ctx.store && ctx.store->get(read.streamKey, "sma").has_value(),
                              p.sinkSize ? p.sinkSize() : 0});
+      if (read.field != "sma") return std::nullopt;   // not its key
       if (p.answer == Answer::None) return std::nullopt;
       if (p.answer == Answer::Throw) throw std::runtime_error("cannot answer");
     }
