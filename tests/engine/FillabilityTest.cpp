@@ -20,6 +20,7 @@
 #include "krn/engine/IConnector.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
+#include "krn/nodes/Aggregate.hpp"
 #include "krn/nodes/Worker.hpp"
 #include "krn/util/Config.hpp"
 
@@ -647,34 +648,74 @@ TEST(FillabilityTest, HistoryNodeWithoutTheWarmColdFlagIsRefused) {
   }
 }
 
-TEST(FillabilityTest, AggregateIsRefused) {
+// ENC-1902: an Aggregate is fillable (its barrier's phase is proven from the
+// data, Aggregate.hpp) up to the arity the phase tracker covers, and reports.
+TEST(FillabilityTest, AggregateIsFillableUpToTheTrackedArity) {
   ScopedComputers computers;
   auto rq = parse(R"({"streamKey":"S","field":"price",
       "node":{"type":"Aggregate","arity":2,"inputs":[
         {"type":"Listener","field":"price"},{"type":"Listener","field":"qty"}]}})");
   const auto a = analyzeFill(rq, krn::util::Config{});
-  ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
-  EXPECT_EQ(a.refusals[0].culprit, "node type 'Aggregate'");
-  EXPECT_EQ(a.refusals[0].path, "node");
-  EXPECT_NE(a.refusals[0].reason.find("out of phase"), std::string::npos);
+  EXPECT_TRUE(a.fillable()) << describe(a);
+  EXPECT_TRUE(a.nodesReportWarmup);
+
+  std::string inputs;
+  for (std::size_t i = 0; i <= krn::Aggregate::kMaxPhaseArity; ++i)
+    inputs += std::string(i ? "," : "") + R"({"type":"Listener","field":"f)" +
+              std::to_string(i) + R"("})";
+  auto wide = parse(R"({"streamKey":"S","field":"price","node":{"type":"Aggregate","arity":)" +
+                    std::to_string(krn::Aggregate::kMaxPhaseArity + 1) +
+                    R"(,"inputs":[)" + inputs + "]}}");
+  const auto w = analyzeFill(wide, krn::util::Config{});
+  ASSERT_EQ(w.refusals.size(), 1u) << describe(w);
+  EXPECT_EQ(w.refusals[0].culprit, "node type 'Aggregate'");
+  EXPECT_EQ(w.refusals[0].path, "node");
+  EXPECT_NE(w.refusals[0].reason.find("phase is tracked for at most"), std::string::npos)
+      << w.refusals[0].reason;
 }
 
-TEST(FillabilityTest, LazyBuilderOverHistoryIsRefused) {
+// ENC-1902: a lazy builder over history is fillable (it reports its
+// children's warm-up); a plugin lazy builder or value dropper that does not
+// declare it carries silence is refused in a tree that holds history.
+TEST(FillabilityTest, LazyBuilderOverHistoryIsFillable) {
   ScopedComputers computers;
   for (const char* type : {"GroupSplit", "SymbolSplit"}) {
     auto rq = parse(std::string(R"({"streamKey":"S","field":"price","node":{"type":")") +
                     type + R"(","child":{"type":"Worker","fn":"mean"}}})");
     const auto a = analyzeFill(rq, krn::util::Config{});
-    ASSERT_EQ(a.refusals.size(), 1u) << type << describe(a);
-    EXPECT_EQ(a.refusals[0].culprit, std::string("node type '") + type + "'");
-    EXPECT_EQ(a.refusals[0].path, "node");
-    EXPECT_NE(a.refusals[0].reason.find("Worker at node.child"), std::string::npos)
+    EXPECT_TRUE(a.fillable()) << type << describe(a);
+    EXPECT_TRUE(a.nodesReportWarmup) << type;
+  }
+}
+
+TEST(FillabilityTest, APluginLazyBuilderOrDropperThatCarriesNoSilenceIsRefusedWithHistory) {
+  ScopedComputers computers;
+  for (const bool lazy : {true, false}) {
+    const auto plugin = registerPluginNode();
+    auto d = FillDeclaration::replayableWith().trackingWarmth();   // no reportsWarmup
+    (lazy ? d.buildsLazily : d.dropsByValue) = true;
+    NodeTypeRegistry::declareFill(plugin, d);
+    auto rq = parse(R"({"streamKey":"S","field":"price","pipeline":[{"type":")" + plugin +
+                    R"("},{"type":"Worker","fn":"mean"}]})");
+    const auto a = analyzeFill(rq, krn::util::Config{});
+    ASSERT_EQ(a.refusals.size(), 1u) << describe(a);
+    EXPECT_EQ(a.refusals[0].culprit, "node type '" + plugin + "'");
+    EXPECT_NE(a.refusals[0].reason.find("carries the silence"), std::string::npos)
         << a.refusals[0].reason;
 
-    // Over stateless children it is fine.
-    auto ok = parse(std::string(R"({"streamKey":"S","field":"price","node":{"type":")") +
-                    type + R"(","child":{"type":"Expr","expr":{"ref":"value"}}}})");
-    EXPECT_TRUE(analyzeFill(ok, krn::util::Config{}).fillable()) << type;
+    // Over raw values alone (no history in the tree) it is exact.
+    auto alone = parse(R"({"streamKey":"S","field":"price","node":{"type":")" + plugin +
+                       R"("}})");
+    EXPECT_TRUE(analyzeFill(alone, krn::util::Config{}).fillable()) << describe(a);
+
+    // Declaring both makes it fillable beside history.
+    const auto carrying = registerPluginNode();
+    auto both = d;
+    both.reportsWarmup = true;
+    NodeTypeRegistry::declareFill(carrying, both);
+    auto rq2 = parse(R"({"streamKey":"S","field":"price","pipeline":[{"type":")" + carrying +
+                     R"("},{"type":"Worker","fn":"mean"}]})");
+    EXPECT_TRUE(analyzeFill(rq2, krn::util::Config{}).fillable());
   }
 }
 
@@ -821,9 +862,8 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
     ASSERT_TRUE(static_cast<bool>(fn)) << t << " has no fill declaration";
     rapidjson::Document empty;
     empty.SetObject();
-    // Aggregate is the one builtin refused outright (interim, ENC-1839).
-    EXPECT_EQ(fn(empty, krn::util::Config{}).replayable,
-              std::string(t) != "Aggregate") << t;
+    // ENC-1902: none is refused outright any more (Aggregate was, ENC-1839).
+    EXPECT_TRUE(fn(empty, krn::util::Config{}).replayable) << t;
     // ENC-1865: a node reads keys, never an L1 table, so none names a source.
     EXPECT_TRUE(fn(empty, krn::util::Config{}).l1Sources.empty()) << t;
   }
