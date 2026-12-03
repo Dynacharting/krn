@@ -161,11 +161,34 @@ TEST(PackBarsOnce, AReSentBarIsSentWholeNeverPartUpdated) {
     if (k != kT0Ms) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
 }
 
-// Emit on every update keeps its own contract (ENC-1847's as-of join), but
-// live still merges to the fill for the kit.
-TEST(PackBarsOnce, OnUpdateMergesToTheFill) {
+// The ticket's live observation: under `onUpdate` the four reducers' values
+// for one closed minute used to give four records, the first with only `o`
+// from this minute and `h`/`l`/`c` from the minute before. One fanned-out
+// value is one update: each minute is sent once, whole.
+TEST(PackBarsOnce, OnUpdateSendsEachBarOnceWithNoFieldOfThePreviousBar) {
   const auto json = barsJson("onUpdate");
   const auto l = run(json, kInOrder);
   const auto f = run(json, inEventTimeOrder(kInOrder));
   EXPECT_EQ(l.merged(), f.merged());
+  ASSERT_EQ(l.sent.size(), 3u);
+  EXPECT_EQ(l.sent.at(kT0Ms + kMinMs),
+            std::vector<std::string>{"o=20,h=25,l=18,c=22"});
+  for (const auto& [k, sends] : l.sent)
+    EXPECT_EQ(sends.size(), 1u) << "bar " << k << " first: " << sends.front();
+}
+
+// The same under `onUpdate` with the straggler: minute 0 is re-sent once,
+// whole, and the later minutes (which hold their own values for every field)
+// are not touched.
+TEST(PackBarsOnce, OnUpdateReSendsAStragglersBarOnceWhole) {
+  std::vector<Tick> live = kInOrder;
+  live.insert(live.begin() + 9, Tick{59'500, 50});
+  const auto json = barsJson("onUpdate", R"(,"latenessMs":180000)");
+  const auto l = run(json, live);
+  const auto f = run(json, inEventTimeOrder(live));
+  EXPECT_EQ(l.merged(), f.merged());
+  EXPECT_EQ(l.sent.at(kT0Ms),
+            (std::vector<std::string>{"o=10,h=14,l=9,c=11", "o=10,h=50,l=9,c=50"}));
+  for (const auto& [k, sends] : l.sent)
+    if (k != kT0Ms) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
 }

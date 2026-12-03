@@ -205,6 +205,10 @@ private:
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
   std::unordered_map<std::string, SymState> state_;
+  // ENC-1939, guarded by mx_: the join keys with pending records, in first-
+  // changed order, and whether this Pack's flush is registered with the batch.
+  std::vector<std::string> pendingJoinKeys_;
+  bool flushScheduled_{false};
 };
 
 } // namespace krn
