@@ -478,7 +478,7 @@ void Dispatcher::ingest(const std::string& symbol,
   // one is reached from the next tick's pushes on, the rule the raw fan-out
   // below has always had (ENC-1634).
   std::vector<DeferredPush> deferredPushes;
-  tlIngest.pushes = &deferredPushes;
+  // CONTROL tlIngest.pushes = &deferredPushes;
 
   // Per-type cache fed from EventComputerRegistry. First event of a given
   // type instantiates the registered factories; subsequent events reuse the
