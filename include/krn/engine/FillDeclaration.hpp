@@ -86,10 +86,12 @@ struct FillDeclaration {
   bool reportsWarmup { false };
 
   // NODES ONLY — the node builds its sub-nodes when their first value
-  // arrives (GroupSplit), so they may not exist when warm-up is judged. A tree
-  // with such a node and any history-holding node is still refused: a child
-  // built inside the region starts cold, and the per-bucket flag does not yet
-  // cover that (the second slice of ENC-1839).
+  // arrives (GroupSplit), so they may not exist when warm-up is judged: a
+  // child built inside the region starts cold, and may be SILENT where live's
+  // is not. In a tree that holds history such a node must also declare
+  // `tracksWarmth` and `reportsWarmup` — it reports its children's warm-up,
+  // and a child built after the ledger was read (ENC-1902) — or the walk
+  // refuses it.
   bool buildsLazily { false };
 
   // NODES ONLY — ENC-1839 (chart-fill SPEC D-p, M4). The node carries the
@@ -107,10 +109,11 @@ struct FillDeclaration {
   // IS (Filter's predicate, Switch's selector). On a cold value that decision
   // may differ from live's, and a dropped value leaves no cold mark: a window
   // downstream sees only the values that passed and can judge a bucket warm
-  // while it lacks values live put in it. So a tree with such a node and any
-  // history-holding node is refused until silence after a cold value is
-  // represented (the second slice of ENC-1839). Alone, over raw values, it is
-  // exact: raw values are always warm.
+  // while it lacks values live put in it. ENC-1902: in a tree that holds
+  // history such a node must also declare `tracksWarmth` — it sends the next
+  // value it passes (per branch) out cold after dropping a cold one — and
+  // `reportsWarmup` — `warmupSatisfied()` false until it has — or the walk
+  // refuses it. Alone, over raw values, it is exact: raw values are warm.
   bool dropsByValue { false };
 
   // NODES ONLY — what the node reads at execution time, so the walk can follow

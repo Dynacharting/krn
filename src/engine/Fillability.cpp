@@ -15,6 +15,7 @@
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
+#include "krn/nodes/Aggregate.hpp"
 #include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/Worker.hpp"
@@ -101,7 +102,8 @@ struct Walk {
   // warm-up. ENC-1839: such a node must carry the warm/cold flag
   // (`tracksWarmth`); the ones that do may chain freely, because the bit on
   // each value says whether it was built from warm inputs.
-  struct Placed { std::string type, path; };
+  // `carriesSilence` (ENC-1902): it declares `tracksWarmth` and `reportsWarmup`.
+  struct Placed { std::string type, path; bool carriesSilence{false}; };
   std::vector<Placed> historyNodes;
   std::vector<Placed> lazyNodes;
   std::vector<Placed> valueDroppers;   // ENC-1839: FillDeclaration::dropsByValue
@@ -276,8 +278,9 @@ struct Walk {
              "(FillDeclaration::tracksWarmth, StreamValue::warm), so a value it "
              "built from cold inputs could be filled as warm (chart-fill SPEC D-p, "
              "M4, ENC-1839)");
-    if (d.buildsLazily) lazyNodes.push_back({type, path});
-    if (d.dropsByValue) valueDroppers.push_back({type, path});
+    const bool carries = d.tracksWarmth && d.reportsWarmup;
+    if (d.buildsLazily) lazyNodes.push_back({type, path, carries});
+    if (d.dropsByValue) valueDroppers.push_back({type, path, carries});
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) {
       readKeys.insert(k);
@@ -382,30 +385,32 @@ struct Walk {
     // a window after a cold Worker: each emits cold until the values it holds
     // are all warm, and the region evaluator keeps only warm outputs.
     //
-    // STILL REFUSED (the second slice of ENC-1839): a lazy builder over
-    // history. Its children are built when their first value arrives, so a
-    // history node inside one may not exist when the warm-up is judged, and is
-    // then built cold inside the region.
-    if (!historyNodes.empty())
-      for (const auto& l : lazyNodes)
-        refuse("node type '" + l.type + "'", l.path,
-               "it builds its children lazily and this tree holds history (" +
-               historyNodes.front().type + " at " + historyNodes.front().path +
-               "); a child built after the warm-up is judged starts cold, and "
-               "the warm/cold flag does not yet cover a lazily built child "
-               "(ENC-1839, second slice)");
-    // ALSO STILL REFUSED: a node that drops or routes by value in a tree that
-    // holds history. Its decision on a cold value may differ from live's and
-    // leaves no cold mark, so a window after it can judge a bucket warm while
-    // it lacks values live put in it (found in ENC-1839's review).
-    if (!historyNodes.empty())
-      for (const auto& f : valueDroppers)
-        refuse("node type '" + f.type + "'", f.path,
-               "it drops or routes values by what they are and this tree holds "
-               "history (" + historyNodes.front().type + " at " +
-               historyNodes.front().path + "); a cold value it drops leaves no "
-               "cold mark downstream, so a bucket could be filled as warm while "
-               "missing values live has (ENC-1839, second slice)");
+    // ENC-1902 (the second slice): a lazy builder and a node that drops or
+    // routes by value are fillable in a tree that holds history WHEN THEY
+    // CARRY ITS SILENCES. A value dropped cold, or a child built cold inside
+    // the replay, can leave a downstream state short of what live has with no
+    // cold value to show it. The builtins mark it on the next value they pass
+    // (Filter, Switch) and report it to the warm-up ledger until then, and a
+    // GroupSplit reports its children's ledgers and any child built after the
+    // ledger was read; the region evaluator reads the ledger at the region's
+    // lower edge and after the replay's last record. Such a node declares
+    // both `tracksWarmth` and `reportsWarmup`; one that does not (a plugin
+    // type that drops by value and says nothing about silence) is refused.
+    if (!historyNodes.empty()) {
+      auto requireSilenceCarried = [&](const std::vector<Placed>& nodes, const char* what) {
+        for (const auto& n : nodes)
+          if (!n.carriesSilence)
+            refuse("node type '" + n.type + "'", n.path,
+                   std::string("it ") + what + " and this tree holds history (" +
+                   historyNodes.front().type + " at " + historyNodes.front().path +
+                   "), and it does not declare that it carries the silence a cold "
+                   "value leaves (FillDeclaration::tracksWarmth and "
+                   "reportsWarmup), so a bucket could be filled as warm while "
+                   "missing values live has (chart-fill SPEC D-p, M4, ENC-1902)");
+      };
+      requireSilenceCarried(lazyNodes, "builds its children lazily");
+      requireSilenceCarried(valueDroppers, "drops or routes values by what they are");
+    }
 
     out.warmup = planned;
   }
@@ -477,11 +482,16 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 //                              TRACKS WARMTH: a record is warm iff every joined
 //                              value is.
 //   AtomicAccessor             (above) TRACKS WARMTH: its clock's bit.
-//   Aggregate                  NOT REPLAYABLE (interim, ENC-1839): its tuple
-//                              barrier resets on every completion, so a replay
-//                              can stay out of phase with live for good, and
-//                              no local signal shows when they agree.
-//   GroupSplit, SymbolSplit    0, and BUILD LAZILY (see `finish`).
+//   Aggregate                  REPORTS, TRACKS WARMTH (ENC-1902): a barrier
+//                              completion is warm once its phase is proven
+//                              from the data; a keyed tuple iff its values
+//                              are. More than `kMaxPhaseArity` inputs: NOT
+//                              REPLAYABLE.
+//   GroupSplit, SymbolSplit    0, BUILD LAZILY, REPORTS (its children's own
+//                              ledgers, and a child built after the ledger
+//                              was read), TRACKS WARMTH (ENC-1902).
+//   Filter, Switch             0, DROP BY VALUE, REPORTS (a cold silence not
+//                              yet marked), TRACKS WARMTH (ENC-1902).
 //   everything else            0: stateless, or pure wiring.
 void registerBuiltinFillDeclarations() {
   NodeTypeRegistry::declareFill("Listener",
@@ -511,23 +521,39 @@ void registerBuiltinFillDeclarations() {
   }
   NodeTypeRegistry::declareFill("Pack",
       FillDeclaration::replayableReportingWarmup().trackingWarmth());
-  NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::notReplayable(
-      "its tuple barrier resets on every completion, so a replay can stay out "
-      "of phase with live indefinitely and nothing shows when they agree; "
-      "refused until the warm/cold flag covers its barrier (ENC-1839, second "
-      "slice)"));
+  // ENC-1902: the barrier's phase is proven from the data (Aggregate.hpp);
+  // a keyed tuple is warm iff its values are. Wider than the phase tracker
+  // covers, it is refused, never approximated.
+  NodeTypeRegistry::declareFill("Aggregate",
+      [](const rapidjson::Value& v, const util::Config&) {
+        std::size_t arity = 0;
+        if (auto it = v.FindMember("inputs"); it != v.MemberEnd() && it->value.IsArray())
+          arity = it->value.Size();
+        if (auto it = v.FindMember("arity"); it != v.MemberEnd() && it->value.IsUint())
+          arity = std::max<std::size_t>(arity, it->value.GetUint());
+        if (arity > Aggregate::kMaxPhaseArity)
+          return FillDeclaration::notReplayable(
+              "it joins " + std::to_string(arity) + " inputs, and its tuple "
+              "barrier's phase is tracked for at most " +
+              std::to_string(Aggregate::kMaxPhaseArity) + " (ENC-1902), so a "
+              "replay could not tell when it pairs values as live does");
+        return FillDeclaration::replayableReportingWarmup().trackingWarmth();
+      });
 
+  // ENC-1902: a child is built inside the replay; the split reports its
+  // child's own ledger, and any child built after the ledger was read.
   for (const char* t : {"GroupSplit", "SymbolSplit"}) {
-    auto d = FillDeclaration::replayableWith();
+    auto d = FillDeclaration::replayableReportingWarmup().trackingWarmth();
     d.buildsLazily = true;
     NodeTypeRegistry::declareFill(t, d);
   }
   for (const char* t : {"VectorReducer", "Field", "Expr", "Tee", "Chain", "Ref", "Let"})
     NodeTypeRegistry::declareFill(t, FillDeclaration::replayableWith());
-  // ENC-1839: they decide by the value, so a cold one can be dropped where
-  // live keeps it, with no mark left (refused alongside history; see finish).
+  // ENC-1839, ENC-1902: they decide by the value, so a cold one can be
+  // dropped where live keeps it. They mark the silence on the next value
+  // they pass, and report it until then (Filter.hpp, Switch.hpp).
   for (const char* t : {"Filter", "Switch"}) {
-    auto d = FillDeclaration::replayableWith();
+    auto d = FillDeclaration::replayableReportingWarmup().trackingWarmth();
     d.dropsByValue = true;
     NodeTypeRegistry::declareFill(t, d);
   }

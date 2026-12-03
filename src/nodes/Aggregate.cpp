@@ -33,6 +33,73 @@ Aggregate::Aggregate(std::size_t arity,
       "specs/2026-09-20-krn-join-correctness section 5 Q6)");
 }
 
+void Aggregate::Tuple::put(std::size_t port, const StreamValue& sv, std::size_t arity) {
+  if (slots.empty()) slots.resize(arity);
+  if (warm.size() != arity) warm.resize(arity, 0);
+  if (!slots[port].has_value()) ++filled;
+  slots[port] = sv.value;
+  warm[port] = sv.warm ? 1 : 0;
+}
+
+bool Aggregate::Tuple::allWarm() const {
+  for (char w : warm)
+    if (!w) return false;
+  return true;
+}
+
+// ENC-1902: every subset of the ports (2^arity of them) is a candidate.
+void Aggregate::forgetPhase(Phase& ph) const {
+  ph.known = false;
+  if (arity_ > kMaxPhaseArity) {
+    ph.candidates.clear();   // never proven: stepPhase treats it as unknown
+    return;
+  }
+  const std::size_t states = std::size_t{1} << arity_;
+  ph.candidates.assign((states + 63) / 64, 0);
+  for (std::size_t s = 0; s < states; ++s) ph.candidates[s / 64] |= std::uint64_t{1} << (s % 64);
+}
+
+std::pair<bool, bool> Aggregate::stepPhase(Phase& ph, std::size_t port,
+                                           bool realCompletes) const {
+  // Known: one candidate, which is the real state, and moves as it does.
+  if (ph.known) return {realCompletes, realCompletes};
+  // Too wide to track: never proven, so a completion is cold and any value
+  // may be a silence.
+  if (ph.candidates.empty()) return {false, true};
+  const std::size_t states = std::size_t{1} << arity_;
+  const std::size_t full   = states - 1;
+  const std::size_t bit    = std::size_t{1} << port;
+  std::vector<std::uint64_t> next(ph.candidates.size(), 0);
+  bool all = true, some = false;
+  for (std::size_t s = 0; s < states; ++s) {
+    if (!(ph.candidates[s / 64] >> (s % 64) & 1u)) continue;
+    std::size_t t = s | bit;
+    if (t == full) { some = true; t = 0; }
+    else all = false;
+    next[t / 64] |= std::uint64_t{1} << (t % 64);
+  }
+  std::size_t count = 0;
+  for (auto w : next) count += static_cast<std::size_t>(__builtin_popcountll(w));
+  if (count == 1) {
+    ph.known = true;
+    ph.candidates.clear();
+  } else {
+    ph.candidates = std::move(next);
+  }
+  return {all, some};
+}
+
+std::optional<bool> Aggregate::warmupSatisfied() const noexcept {
+  std::lock_guard<std::mutex> lk(mx_);
+  for (const auto& [key, sb] : buf_) {
+    bool barrier = false;
+    for (bool u : sb.unkeyedPort) barrier = barrier || u;
+    if (!barrier) continue;   // keyed: no state carries between keys
+    if (!sb.phase.known || sb.phase.silence) return false;
+  }
+  return true;
+}
+
 std::size_t Aggregate::keptKeys(const std::string& joinKey) const {
   std::lock_guard<std::mutex> lk(mx_);
   auto it = buf_.find(joinKey);
@@ -109,6 +176,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
   std::vector<ArgType> batch;
   std::shared_ptr<INode> p;
   bool late = false;
+  bool outWarm = false;   // ENC-1902: the bit every member of `batch` carries
   {
     std::lock_guard<std::mutex> lk(mx_);
     // Cap distinct symbol count to prevent unbounded map growth. Under
@@ -130,8 +198,10 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         return;
       }
       it->second.slots.resize(arity_);
+      it->second.warm.resize(arity_, 0);
       it->second.unkeyedPort.resize(arity_, false);
       it->second.frontier.resize(arity_);
+      forgetPhase(it->second.phase);   // ENC-1902: live's barrier is unknown
     }
 
     auto& sb = it->second;
@@ -150,17 +220,19 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       if (!late) {
         // The barrier's slots still follow every value, so a join that turns
         // out to have an unkeyed input (below) starts from where it would.
-        if (!sb.slots[portIndex].has_value()) ++sb.filled;
-        sb.slots[portIndex] = sv.value;
+        sb.put(portIndex, sv, arity_);
+        // ENC-1902: the keyed path resets the barrier on its own completions,
+        // which live may make at other values; the phase must be re-proven.
+        forgetPhase(sb.phase);
         if (!sb.frontier[portIndex] || bucket > *sb.frontier[portIndex])
           sb.frontier[portIndex] = bucket;                    // ENC-1851
         auto& t = sb.byKey[bucket];
-        if (t.slots.empty()) t.slots.resize(arity_);
-        if (!t.slots[portIndex].has_value()) ++t.filled;
-        t.slots[portIndex] = sv.value;
+        t.put(portIndex, sv, arity_);
         if (t.filled == arity_) {
           batch.reserve(arity_);
           for (std::size_t i = 0; i < arity_; ++i) batch.push_back(*t.slots[i]);
+          // ENC-1902: the tuple for one key holds only that key's values.
+          outWarm = t.allWarm();
           p = parent_;
           // An emitted tuple's values are consumed by the barrier too, as
           // they were before ENC-1847, so an input that later turns unkeyed
@@ -182,10 +254,18 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // An input whose latest value carries no bucket key: the barrier,
       // exactly as before ENC-1847. Such a join's output is not reliably
       // keyed (it reports no keys), so there is no fill for it to match.
-      if (!sb.slots[portIndex].has_value()) ++sb.filled;
-      sb.slots[portIndex] = sv.value;        // last-value-wins within the tuple
+      sb.put(portIndex, sv, arity_);         // last-value-wins within the tuple
 
-      if (sb.filled < arity_) return;        // tuple not complete yet
+      // ENC-1902: move the candidate barrier states with the real one.
+      const bool completes = sb.filled == arity_;
+      const auto [everyCandidate, someCandidate] = stepPhase(sb.phase, portIndex, completes);
+      if (!completes) {
+        // Live may have completed here: a silence, marked on the next tuple.
+        if (someCandidate) sb.phase.silence = true;
+        return;                              // tuple not complete yet
+      }
+      outWarm = everyCandidate && sb.allWarm() && !sb.phase.silence;
+      sb.phase.silence = false;
 
       // Complete. Emit in DECLARED PORT ORDER, then reset the barrier.
       batch.reserve(arity_);
@@ -221,8 +301,9 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // streamKey under `by:"none"`, where `sv.symbol` is whichever side
       // happened to arrive second and is therefore a race.
       // ENC-1760: and under `sv`'s event time, by the same rule.
+      // ENC-1902: and with the tuple's warm bit (see the header).
       p->onValue(StreamValue{ joinKey, std::move(v), sv.bucketStartMs,
-                              sv.eventTimeNs });
+                              sv.eventTimeNs, 0, {}, outWarm });
     }
   }
 }

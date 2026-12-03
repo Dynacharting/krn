@@ -170,13 +170,21 @@ double priceAt(std::int64_t i) {
 struct Run {
   std::vector<Out> outs;
   bool ledgerSatisfiedAtX0{false};
+  bool ledgerSatisfiedAtEnd{false};   // ENC-1902: read after the last record
 };
+
+// The fields of tick `i` (by default `px` = priceAt(i)).
+using Payload = std::function<void(rapidjson::Document&, std::size_t i)>;
+void defaultPayload(rapidjson::Document& d, std::size_t i) {
+  d.AddMember("px", priceAt(static_cast<std::int64_t>(i)), d.GetAllocator());
+}
 
 // One pool-less evaluation of `json` over the ticks at `ts` (ms offsets from
 // kT0Ms) with offset >= `fromMs`. The warm-up ledger is read just before the
-// first tick at or after `x0Ms`, as the region evaluator reads it.
+// first tick at or after `x0Ms`, and again after the last tick, as the region
+// evaluator reads it (ENC-1902).
 Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::int64_t fromMs,
-           std::int64_t x0Ms) {
+           std::int64_t x0Ms, const Payload& fields = defaultPayload) {
   Run run;
   util::Config cfg;
   AtomicStore store;
@@ -203,7 +211,7 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
     }
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
-    payload->AddMember("px", priceAt(static_cast<std::int64_t>(i)), payload->GetAllocator());
+    fields(*payload, i);
     Event ev;
     ev.symbol      = "BTC";
     ev.type        = gEventType;
@@ -211,6 +219,8 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
     ev.eventTimeNs = (kT0Ms + t) * kMsNs;
     disp.onTick(ev);
   }
+  if (!checked) run.ledgerSatisfiedAtX0 = ledger->status().satisfied();
+  run.ledgerSatisfiedAtEnd = ledger->status().satisfied();
   for (auto& n : chain.keepAlive) if (n) n->shutdown();
   if (chain.head) chain.head->shutdown();
   run.outs = sink->out();
@@ -218,7 +228,7 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
 }
 
 bool warmFrom(const Run& r, std::int64_t x0Ms) {
-  if (!r.ledgerSatisfiedAtX0) return false;
+  if (!r.ledgerSatisfiedAtX0 || !r.ledgerSatisfiedAtEnd) return false;
   for (const Out& o : r.outs)
     if (o.at() >= kT0Ms + x0Ms && !o.warm) return false;
   return true;
@@ -249,21 +259,22 @@ struct Verdict {
 // The region evaluator's loop, driven directly: start at x0 minus the walk's
 // planned span, widen back by `windowMs` while anything at x0 or later is cold.
 Verdict fillAndLive(const std::string& json, const std::vector<std::int64_t>& ts,
-                    std::int64_t x0Ms, std::int64_t windowMs) {
+                    std::int64_t x0Ms, std::int64_t windowMs,
+                    const Payload& fields = defaultPayload) {
   Verdict v;
   rapidjson::Document d;
   d.Parse(json.c_str());
   const auto fa = engine::analyzeFill(d, util::Config{});
   EXPECT_TRUE(fa.fillable()) << json << "\n" << (fa.refusals.empty() ? "" : fa.refusals[0].reason);
   std::int64_t start = x0Ms - fa.warmup.spanNs / kMsNs;
-  v.first = replay(json, ts, start, x0Ms);
+  v.first = replay(json, ts, start, x0Ms, fields);
   v.fill = v.first;
   while (!warmFrom(v.fill, x0Ms) && start > ts.front()) {
     start -= windowMs;
     ++v.widenings;
-    v.fill = replay(json, ts, start, x0Ms);
+    v.fill = replay(json, ts, start, x0Ms, fields);
   }
-  v.live = replay(json, ts, ts.front(), x0Ms);
+  v.live = replay(json, ts, ts.front(), x0Ms, fields);
   return v;
 }
 
@@ -395,8 +406,8 @@ TEST_F(WarmColdFlag, FirstBucketAfterAGapIsColdAndTheFillWidens) {
 }
 
 // The walk: the shapes ENC-1764 refused as chained history are fillable now,
-// because every history node carries the flag. GroupSplit over history and
-// Aggregate stay refused (the second slice).
+// because every history node carries the flag (GroupSplit over history,
+// Aggregate and Filter/Switch beside history too since ENC-1902, below).
 TEST_F(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
   for (const std::string& p :
        {"[" + kWorker + "," + kWorker + "]", "[" + kWin + "," + kLast + "," + kWorker + "]",
@@ -470,25 +481,176 @@ TEST_F(WarmColdFlag, APulledComputerKeyIsColdUntilTheComputerIsWarm) {
   expectFirstAttemptColdAndWrong(v, x0);
 }
 
-// A node that drops by value, in a tree that holds history, is refused: a
-// cold value it drops leaves no mark (the review's counterexample: a Filter
-// between a warming Worker and a window). Over raw values alone it is exact.
-TEST_F(WarmColdFlag, WalkRefusesAValueDropperInATreeWithHistory) {
-  const std::string filter = R"({"type":"Filter","expr":{"gt":[{"ref":"value"},0]}})";
-  {
+// ---------------------------------------------------------------------------
+// ENC-1902 — the second slice: the three shapes ENC-1839 still refused.
+
+namespace {
+
+// Ticks a second apart. Tick `i`'s px: 10 before `p`, 0 from `p` to `q`, 10
+// from `q` on. A Worker's mean over it is positive while its window still
+// reaches before `p`, zero for a while, positive again from `q`.
+Payload stepPx(std::int64_t p, std::int64_t q) {
+  return [p, q](rapidjson::Document& d, std::size_t i) {
+    const auto s = static_cast<std::int64_t>(i);
+    d.AddMember("px", (s < p || s >= q) ? 10.0 : 0.0, d.GetAllocator());
+  };
+}
+
+const std::string kPositive = R"({"op":"gt","args":[{"ref":"value"},0]})";
+
+} // namespace
+
+// SHAPE 3, Filter. The silence a cold value leaves when it is dropped:
+// Worker → Filter(value > 0) → 1-minute window → mean. The unwidened fill
+// starts at p, so its Worker's cold partial means are all 0 and dropped,
+// while live's (whose window still reaches before p) are positive and pass —
+// up to the second before the Worker warms. From q both pass the same warm
+// values, in the SAME minute bucket. Without the mark that bucket holds only
+// warm values, is judged warm, and lacks live's earlier ones; with it, the
+// first value passed after the cold drops goes out cold and the bucket is
+// cold. Widened past the Worker's warm-up, the fill is exact.
+TEST_F(WarmColdFlag, FilterAfterAWarmingWorkerMarksItsSilence) {
+  const std::int64_t x0s = 33 * 60;   // a minute boundary
+  const std::int64_t p = x0s - 60, q = x0s + 940;
+  const auto ts = every(1'000, 3'600);
+  const std::string tree = req("[" + kWorker + R"(,{"type":"Filter","when":)" + kPositive +
+                               "}," + kWin + "," + kMean + "]");
+  const auto v = fillAndLive(tree, ts, x0s * 1'000, 300'000, stepPx(p, q));
+  expectExact(v, x0s * 1'000);
+  expectFirstAttemptColdAndWrong(v, x0s * 1'000);
+  // The bucket the review's shape gets wrong: [x0 + 900 s, x0 + 960 s) holds
+  // live's value at q - 2 and the warm values from q. The unwidened fill's
+  // view of it is cold — the mark, not any value in it, made it so.
+  const std::int64_t at = kT0Ms + (x0s + 900) * 1'000;
+  bool sawIt = false;
+  for (const Out& o : v.first.outs)
+    if (o.at() == at) {
+      sawIt = true;
+      EXPECT_FALSE(o.warm) << "the bucket after a cold drop was judged warm";
+    }
+  EXPECT_TRUE(sawIt);
+}
+
+// The same for a Switch: a cold value routed away leaves a silence on the
+// branch live would have routed it to. One case (value > 0 → case 0); a
+// value <= 0 selects index 1, which has no case and no default: dropped.
+TEST_F(WarmColdFlag, SwitchAfterAWarmingWorkerMarksItsSilence) {
+  const std::int64_t x0s = 33 * 60;
+  const std::int64_t p = x0s - 60, q = x0s + 940;
+  const auto ts = every(1'000, 3'600);
+  const std::string sw = R"({"type":"Switch","select":{"op":"lte","args":[{"ref":"value"},0]},
+      "cases":[{"type":"Chain","stages":[)" + kWin + "," + kMean + "]}]}";
+  const std::string tree = req("[" + kWorker + "," + sw + "]");
+  const auto v = fillAndLive(tree, ts, x0s * 1'000, 300'000, stepPx(p, q));
+  expectExact(v, x0s * 1'000);
+  expectFirstAttemptColdAndWrong(v, x0s * 1'000);
+}
+
+// A cold value dropped with nothing passed after it can mark nothing: only
+// the ledger, read after the replay's last record, sees it.
+TEST_F(WarmColdFlag, AnUnmarkedSilenceHoldsTheLedgerAtTheEnd) {
+  const auto ts = every(1'000, 400);
+  // Every value is 10: a Worker's partial means are 10 too, but cold. The
+  // filter drops everything (value > 100 never holds).
+  const std::string tree = req("[" + kWorker +
+      R"(,{"type":"Filter","when":{"op":"gt","args":[{"ref":"value"},100]}}])");
+  const auto r = replay(tree, ts, 0, 10 * 1'000, stepPx(-1, 0));
+  EXPECT_TRUE(r.outs.empty());
+  EXPECT_FALSE(r.ledgerSatisfiedAtEnd) << "a dropped cold value left no trace";
+}
+
+// SHAPE 1, Aggregate with alternating inputs. Ticks alternate `pa`, `pb`,
+// with an extra `pa` every 41 ticks. Live pairs each pa with the pb after
+// it; a replay that starts on a pb pairs it with the NEXT pa — out of phase,
+// and it stays so until a repeated pa leaves "pa filled" whatever the start.
+// The join proves that from the data and emits cold until then.
+TEST_F(WarmColdFlag, AggregateWithAlternatingInputsFillsExactly) {
+  const auto alt = [](rapidjson::Document& d, std::size_t i) {
+    const bool a = (i % 41 == 39) || (i % 2 == 0);
+    d.AddMember(rapidjson::StringRef(a ? "pa" : "pb"), priceAt(static_cast<std::int64_t>(i)),
+                d.GetAllocator());
+  };
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"pa",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"Listener","field":"pa"},{"type":"Listener","field":"pb"}]}})";
+  const auto ts = every(1'000, 3'000);
+  const std::int64_t x0 = 2'001 * 1'000;   // a pb tick, out of phase
+  const auto v = fillAndLive(tree, ts, x0, 300'000, alt);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// Strictly alternating inputs never prove the phase: a replay cannot tell
+// which pa live paired a pb with, so it never emits warm (answered as no
+// data), whatever it starts from — never a guess.
+TEST_F(WarmColdFlag, AggregateThatNeverProvesItsPhaseStaysCold) {
+  const auto alt = [](rapidjson::Document& d, std::size_t i) {
+    d.AddMember(rapidjson::StringRef(i % 2 == 0 ? "pa" : "pb"),
+                priceAt(static_cast<std::int64_t>(i)), d.GetAllocator());
+  };
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"pa",
+    "node":{"type":"Aggregate","arity":2,"inputs":[
+      {"type":"Listener","field":"pa"},{"type":"Listener","field":"pb"}]}})";
+  const auto ts = every(1'000, 400);
+  const auto r = replay(tree, ts, 101 * 1'000, 200 * 1'000, alt);
+  ASSERT_FALSE(r.outs.empty());
+  for (const Out& o : r.outs) EXPECT_FALSE(o.warm);
+  EXPECT_FALSE(r.ledgerSatisfiedAtX0);
+}
+
+// SHAPE 2, GroupSplit over a Worker (the ticket's named shape): the child is
+// built inside the replay and warms on its own flag.
+TEST_F(WarmColdFlag, GroupSplitOverAWorkerFillsExactly) {
+  const auto ts = every(1'000, 6'000);
+  const std::int64_t x0 = 4'000 * 1'000;
+  const std::string gs = R"({"type":"GroupSplit","child":{"type":"Worker","fn":"mean"}})";
+  const auto v = fillAndLive(req("[" + kWorker + "," + gs + "]"), ts, x0, 500'000);
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// SHAPE 2, the silence no output can flag: a child built inside the region
+// pull-reads a key written every 50 ticks. Live's child was built long ago
+// and samples on every tick; the replay's child, built at the region's lower
+// edge, emits nothing until the key is next written. Every value it does emit
+// is warm and right — only the ledger can see the gap, and it does: the child
+// was built after the ledger was read, so the split reports unsatisfied at
+// the end. Widened, the child is built (and its key written) before the edge.
+TEST_F(WarmColdFlag, GroupSplitChildBuiltInsideTheRegionHoldsTheLedger) {
+  const auto rare = [](rapidjson::Document& d, std::size_t i) {
+    d.AddMember("px", priceAt(static_cast<std::int64_t>(i)), d.GetAllocator());
+    if (i % 50 == 0)
+      d.AddMember("q", priceAt(static_cast<std::int64_t>(i) + 1), d.GetAllocator());
+  };
+  const std::string tree = R"({"key":1,"streamKey":"BTC","field":"px",
+    "pipeline":[{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"q"}}]})";
+  const auto ts = every(1'000, 1'000);
+  const std::int64_t x0 = 525 * 1'000;   // 25 ticks after q was last written
+  const auto v = fillAndLive(tree, ts, x0, 100'000, rare);
+  expectExact(v, x0);
+  EXPECT_GE(v.widenings, 1);
+  // The negative control: the unwidened fill's outputs are all warm, yet it
+  // lacks live's first 25 — and the ledger, read at the end, says so.
+  for (const Out& o : v.first.outs) EXPECT_TRUE(o.warm);
+  EXPECT_TRUE(v.first.ledgerSatisfiedAtX0);
+  EXPECT_FALSE(v.first.ledgerSatisfiedAtEnd);
+  EXPECT_NE(view(v.first.outs, x0, true), view(v.live.outs, x0, false));
+}
+
+// The walk accepts all three shapes beside history now.
+TEST_F(WarmColdFlag, WalkAcceptsTheSecondSliceShapes) {
+  const std::string filter = R"({"type":"Filter","when":)" + kPositive + "}";
+  for (const std::string& json :
+       {req("[" + kWorker + "," + filter + "," + kWin + "," + kLast + "]"),
+        req("[" + kWorker + R"(,{"type":"Switch","select":0,"cases":[)" + kWin + "]}]"),
+        req("[" + kWorker + R"(,{"type":"GroupSplit","child":)" + kWorker + "}]"),
+        std::string(R"({"key":1,"streamKey":"BTC","field":"pa","node":{"type":"Aggregate",
+          "arity":2,"inputs":[{"type":"Listener","field":"pa"},{"type":"Listener","field":"pb"}]}})")}) {
     rapidjson::Document d;
-    d.Parse(req("[" + kWorker + "," + filter + "," + kWin + "," + kLast + "]").c_str());
+    d.Parse(json.c_str());
     const auto fa = engine::analyzeFill(d, util::Config{});
-    ASSERT_FALSE(fa.fillable());
-    bool named = false;
-    for (const auto& r : fa.refusals)
-      if (r.culprit == "node type 'Filter'") named = true;
-    EXPECT_TRUE(named);
-  }
-  {
-    rapidjson::Document d;
-    d.Parse(req("[" + filter + "]").c_str());
-    EXPECT_TRUE(engine::analyzeFill(d, util::Config{}).fillable());
+    EXPECT_TRUE(fa.fillable()) << json << "\n"
+                               << (fa.refusals.empty() ? "" : fa.refusals[0].reason);
   }
 }
 
