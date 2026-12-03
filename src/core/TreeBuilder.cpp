@@ -1,5 +1,6 @@
 #include "krn/TreeBuilder.hpp"
 #include "krn/NodeRegistry.hpp"
+#include "krn/nodes/DeliveryBatch.hpp"
 
 #include <functional>
 #include <algorithm>
@@ -998,6 +999,9 @@ public:
     // (45 of the 52 `node`+`pipeline` corpus entries), which is exactly the
     // pre-ENC-1290 no-op.
     if (stopping_.load(std::memory_order_acquire)) return;
+    // ENC-1939: this is a fan-out of one value to every input head (a Pack
+    // whose fields each own a window), so it is one update to a join below.
+    krn::DeliveryBatch batch;
     for (const auto& w : clockTargets_) {
       // `clockTargets_` is immutable after construction, so no lock is needed
       // here; the strong refs live in `roots_`, and locking the weak_ptr keeps
@@ -1062,6 +1066,7 @@ public:
     }
     if (steps.empty()) return {};
     return [steps = std::move(steps)]() {
+      krn::DeliveryBatch batch;   // ENC-1939: one clock value is one update
       for (auto& s : steps) s();
     };
   }
