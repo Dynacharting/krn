@@ -66,16 +66,33 @@ bool needMet(const engine::HistoryDepth& need, const std::optional<Count>& befor
 // by its single per-computer depth (`warm`). A field missing from a declared
 // list is a declaration defect: NEVER warm (undeclared means cold), so the
 // fill widens until its data runs out and answers no data, never a guess.
+struct Before { std::uint64_t records; std::int64_t firstNs; };
+
+// The warm bit of a value under FIELD from a computer with per-computer need
+// NEED and per-field needs OUTPUTS (null: NEED judges every field), on a
+// record with BEFORE records of its type ahead of it, at eventTimeNs.
+bool warmFor(const engine::HistoryDepth& need,
+             const engine::EventComputerRegistry::OutputNeeds* outputs,
+             const std::string& field, const std::optional<Before>& before,
+             std::int64_t eventTimeNs) {
+  if (!outputs) return needMet(need, before, eventTimeNs);
+  auto it = outputs->find(field);
+  if (it == outputs->end()) return false;
+  return needMet(it->second, before, eventTimeNs);
+}
+
 bool ingestWarmFor(const std::string& field) {
   const auto* m = tlIngest.outputs;
   if (!m) return tlIngest.warm;
-  auto it = m->find(field);
-  if (it == m->end()) return false;
-  struct Before { std::uint64_t records; std::int64_t firstNs; };
   std::optional<Before> before;
   if (tlIngest.counted) before = Before{tlIngest.records, tlIngest.firstNs};
-  return needMet(it->second, before, tlIngest.timeNs);
+  return warmFor({}, m, field, before, tlIngest.timeNs);
 }
+
+// ENC-1920: the Dispatcher whose late-read hook (`answerLateRead`) this thread
+// is inside. Its computers' writes there do not judge the key's warmth (the
+// answer does), and their `notifyListeners` is dropped.
+thread_local const Dispatcher* tlLateReadOwner = nullptr;
 } // namespace
 
 void Dispatcher::addComputer(std::unique_ptr<engine::IEventComputer> c,
@@ -153,6 +170,11 @@ Dispatcher::Dispatcher(rt::ThreadPool* threadPool,
     std::weak_ptr<GateSelf> weak = _gateSelf;
     _store->addLookbackGate(this, [weak](const std::string& sk, const std::string& f) {
       if (auto self = weak.lock()) self->d->refuseNotAsOfComputers(sk, f);
+    });
+    // ENC-1920: a read declared after data started flowing is answered by
+    // the computers before the reader's first read.
+    _store->addReadDeclaredHook(this, [weak](const std::string& sk, const std::string& f) {
+      if (auto self = weak.lock()) self->d->answerLateRead(sk, f);
     });
   }
 }
@@ -760,15 +782,17 @@ std::optional<Dispatcher::TypeCount> Dispatcher::noteIngested(const std::string&
   if (it == _typeCounts.end()) {
     // Bounded like the raw ledger: past it nothing is tracked (cold).
     if (_typeCounts.size() >= _maxSymbols * 16) return std::nullopt;
-    it = _typeCounts.emplace(std::move(k), TypeCount{0, eventTimeNs}).first;
+    it = _typeCounts.emplace(std::move(k), TypeCount{0, eventTimeNs, eventTimeNs}).first;
   }
   const TypeCount before = it->second;
   ++it->second.records;
+  it->second.newestNs = std::max(it->second.newestNs, eventTimeNs);   // ENC-1920
   return before;
 }
 
 void Dispatcher::noteComputerWrite(const std::string& symbol, const std::string& field,
                                    std::int64_t eventTimeNs) {
+  if (tlLateReadOwner == this) return;   // ENC-1920: the answer judges it
   const bool warm = (tlIngest.owner == this) && ingestWarmFor(field);
   std::lock_guard<std::mutex> lk(_warmMx);
   auto sit = _keyWarm.find(symbol);
@@ -797,10 +821,108 @@ bool Dispatcher::derivedWarmAt(const std::string& symbol, const std::string& fie
   return w && eventTimeNs >= *w;
 }
 
+// ENC-1920 (chart-fill SPEC D-g: history = live; refuse, never approximate).
+// See `IEventComputer::onLateRead`. Runs on the thread that declared the read,
+// before that reader's first read. Only registry computers already built for
+// an event type this stream has ingested are asked: before the stream's first
+// record of a type, its computers see the reader at their first compute
+// anyway. Direct computers (`addComputer`) declare nothing and are not asked.
+void Dispatcher::answerLateRead(const std::string& symbol, const std::string& field) {
+  if (!_store || tlLateReadOwner == this) return;   // no re-entry from an answer
+  struct Candidate {
+    engine::IEventComputer*                              computer;
+    engine::HistoryDepth                                 need;
+    const engine::EventComputerRegistry::OutputNeeds*    outputs;
+    std::string                                          eventType;
+  };
+  std::vector<Candidate> candidates;
+  {
+    std::lock_guard<std::mutex> lk(_computerCacheMx);
+    for (const auto& [type, computers] : _computersByType)
+      for (const auto& c : computers)
+        if (c.computer)
+          candidates.push_back(Candidate{c.computer.get(), c.need, c.outputs.get(), type});
+  }
+  for (const auto& cand : candidates) {
+    std::optional<TypeCount> now;
+    {
+      std::lock_guard<std::mutex> lk(_warmMx);
+      std::string k;
+      k.reserve(symbol.size() + 1 + cand.eventType.size());
+      k.append(symbol).push_back('\x1f');
+      k.append(cand.eventType);
+      if (auto it = _typeCounts.find(k); it != _typeCounts.end()) now = it->second;
+    }
+    if (!now || now->records == 0) continue;   // no data of its type has flowed yet
+
+    engine::LateRead read{symbol, field, _store->retention(symbol, field), now->newestNs};
+    // The answer's writes tell no bucketing clock (see onLateRead): collected
+    // here and dropped, never called under the declaring reader's locks.
+    std::vector<std::shared_ptr<AsOfWatcher>> untold;
+    engine::ComputeContext ctx{ _store, this, _threadPool, now->newestNs, &untold };
+    std::optional<std::int64_t> answer;
+    bool threw = false;
+    {
+      const Dispatcher* saved = tlLateReadOwner;
+      tlLateReadOwner = this;
+      try {
+        answer = cand.computer->onLateRead(read, ctx);
+      } catch (const std::exception& e) {
+        threw = true;
+        util::logger().log(util::LogLevel::Error,
+          "Dispatcher: IEventComputer::onLateRead threw; the key is marked cold",
+          {{"symbol", symbol}, {"field", field}, {"err", e.what()}});
+      } catch (...) {
+        threw = true;
+        util::logger().log(util::LogLevel::Error,
+          "Dispatcher: IEventComputer::onLateRead threw; the key is marked cold",
+          {{"symbol", symbol}, {"field", field}});
+      }
+      tlLateReadOwner = saved;
+    }
+    if (!answer && !threw) continue;   // not its key
+
+    // Warm only when the computer's own declared warm-up is met for this
+    // stream as of its newest record (what that record's compute was judged
+    // by), and then only from the time it says its answer is exact.
+    const std::optional<Before> before =
+        Before{now->records - 1, now->firstNs};
+    const bool warm =
+        !threw && warmFor(cand.need, cand.outputs, field, before, now->newestNs);
+
+    std::lock_guard<std::mutex> lk(_warmMx);
+    auto sit = _keyWarm.find(symbol);
+    if (sit == _keyWarm.end()) {
+      if (_keyWarm.size() >= _maxSymbols) { _keyWarmOverflow = true; continue; }
+      sit = _keyWarm.emplace(symbol, std::unordered_map<std::string, KeyWarm>{}).first;
+    }
+    auto fit = sit->second.find(field);
+    const bool existed = fit != sit->second.end();
+    if (!existed) {
+      if (sit->second.size() >= _maxFieldsPerSymbol) { _keyWarmOverflow = true; continue; }
+      fit = sit->second.emplace(field, KeyWarm{}).first;
+    }
+    KeyWarm& kw = fit->second;
+    if (!warm)          kw.warmSinceNs.reset();                         // cold, never guessed
+    else if (!existed)  kw.warmSinceNs = *answer;
+    else if (kw.warmSinceNs) kw.warmSinceNs = std::max(*kw.warmSinceNs, *answer);
+    // else: a cold writer left it cold; its next warm write warms it.
+  }
+}
+
 void Dispatcher::notifyListeners(const std::string& symbol,
                                  const std::string& field,
                                  double value,
                                  std::int64_t eventTimeNs) {
+  // ENC-1920: a late-read answer writes the store only; a value notified
+  // from it was produced by no tick.
+  if (tlLateReadOwner == this) {
+    util::logger().log(util::LogLevel::Warn,
+      "Dispatcher: notifyListeners from IEventComputer::onLateRead dropped "
+      "(a late-read answer writes the store only)",
+      {{"symbol", symbol}, {"field", field}});
+    return;
+  }
   // ENC-1634: deliver straight out of the snapshot; it is immutable, and
   // holding it keeps every target alive exactly as the copied vector did.
   const auto snap = listenerSnapshot(symbol);

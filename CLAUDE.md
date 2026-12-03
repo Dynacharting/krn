@@ -260,6 +260,21 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   record** (`krn/engine/Fillability.hpp`). A plugin lazy builder or dropper beside
   history must declare `tracksWarmth` and `reportsWarmup`, or it is refused. Pinned by
   `tests/dispatch/WarmColdFlagTest.cpp`.
+- **A read declared after data started flowing is answered before its first read (ENC-1920,
+  chart-fill D-g).** A computer with read selection (`ctx.isRead`, ENC-1900) has not computed a
+  key nobody read, and a `GroupSplit` child built mid-stream pulls it at once — so without help
+  its first read depended on whether another request read the same key. On every NEW
+  `declareRead` and every `declareLookback` of a stream that has ingested records of a cached
+  registry computer's event type, the Dispatcher (through the store's read-declared hook) calls
+  `IEventComputer::onLateRead(LateRead, ctx)` synchronously, before the reader's first read;
+  `LateRead::fromNs()` is how far back the reader can look. The computer writes the key
+  (`setAt`/`setVersions`) and returns the time its answer is exact from; the key is cold before
+  it, cold altogether while the computer's declared warm-up is not met, and cold if the answer
+  throws. The answer writes the store only (a `notifyListeners` from it is dropped, and its
+  writes tell no bucketing clock). The default returns nullopt, so a computer needs no change;
+  but the fill walk refuses one that does not declare `FillDeclaration::answersLateReads` when
+  a node below a lazy builder reads one of its keys (a listed output, or any key if it lists
+  none). Pinned by `tests/dispatch/LateReadHookTest.cpp`.
 - **Derived-builtin key shape — `atomicKeyNamespaceByField` (ENC-1008).** `Dispatcher::computeAndStoreAtomics` stores FunctionMap builtins (`mean`, `sum`, `stddev`, … — 56 names) under the **bare** function name by default. That is a single per-symbol slot shared by every field, so two fields of one symbol both driving `mean` overwrite each other and one value is silently lost. Setting `atomicKeyNamespaceByField = true` stores them as `<field>.<fn>` (`lastPrice.mean`) so each source field keeps its own. **Default off**, because the key is a client-supplied wire string — `field` in a WS subscribe is read verbatim by `TreeBuilder` for both `Listener` and `AtomicAccessor` — with no version negotiation. Flipping it breaks an `AtomicAccessor` bound to a bare builtin name — loudly for the 53 names nothing else writes, and **silently for `mean`/`median`/`spread`**, which `MarketTickComputer` also writes over price history and which therefore keep resolving to a *different* value. Listener **push is unchanged** in both states, and outbound WS frames carry no key string at all. Both states are pinned by `tests/dispatch/AtomicKeyNamespaceTest.cpp`; the migration checklist is in krn-common's [`docs/atomic-keys.md`](https://github.com/Dynacharting/krn-common/blob/main/docs/atomic-keys.md#derived-atomic-key-shape--atomickeynamespacebyfield-enc-1008).
 
 ## Configuration
