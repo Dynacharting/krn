@@ -274,7 +274,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         // before that tuple; see Filter.hpp).
         if (someCandidate) {
           sb.phase.silence = true;
-          if (answered_) unproven_ = true;
+          (void)0;
         }
         return;                              // tuple not complete yet
       }
