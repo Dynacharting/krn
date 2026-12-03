@@ -170,13 +170,21 @@ double priceAt(std::int64_t i) {
 struct Run {
   std::vector<Out> outs;
   bool ledgerSatisfiedAtX0{false};
+  bool ledgerSatisfiedAtEnd{false};   // ENC-1902: read after the last record
 };
+
+// The fields of tick `i` (by default `px` = priceAt(i)).
+using Payload = std::function<void(rapidjson::Document&, std::size_t i)>;
+void defaultPayload(rapidjson::Document& d, std::size_t i) {
+  d.AddMember("px", priceAt(static_cast<std::int64_t>(i)), d.GetAllocator());
+}
 
 // One pool-less evaluation of `json` over the ticks at `ts` (ms offsets from
 // kT0Ms) with offset >= `fromMs`. The warm-up ledger is read just before the
-// first tick at or after `x0Ms`, as the region evaluator reads it.
+// first tick at or after `x0Ms`, and again after the last tick, as the region
+// evaluator reads it (ENC-1902).
 Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::int64_t fromMs,
-           std::int64_t x0Ms) {
+           std::int64_t x0Ms, const Payload& fields = defaultPayload) {
   Run run;
   util::Config cfg;
   AtomicStore store;
@@ -203,7 +211,7 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
     }
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
-    payload->AddMember("px", priceAt(static_cast<std::int64_t>(i)), payload->GetAllocator());
+    fields(*payload, i);
     Event ev;
     ev.symbol      = "BTC";
     ev.type        = gEventType;
@@ -211,6 +219,8 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
     ev.eventTimeNs = (kT0Ms + t) * kMsNs;
     disp.onTick(ev);
   }
+  if (!checked) run.ledgerSatisfiedAtX0 = ledger->status().satisfied();
+  run.ledgerSatisfiedAtEnd = ledger->status().satisfied();
   for (auto& n : chain.keepAlive) if (n) n->shutdown();
   if (chain.head) chain.head->shutdown();
   run.outs = sink->out();
@@ -218,7 +228,7 @@ Run replay(const std::string& json, const std::vector<std::int64_t>& ts, std::in
 }
 
 bool warmFrom(const Run& r, std::int64_t x0Ms) {
-  if (!r.ledgerSatisfiedAtX0) return false;
+  if (!r.ledgerSatisfiedAtX0 || !r.ledgerSatisfiedAtEnd) return false;
   for (const Out& o : r.outs)
     if (o.at() >= kT0Ms + x0Ms && !o.warm) return false;
   return true;
@@ -249,21 +259,22 @@ struct Verdict {
 // The region evaluator's loop, driven directly: start at x0 minus the walk's
 // planned span, widen back by `windowMs` while anything at x0 or later is cold.
 Verdict fillAndLive(const std::string& json, const std::vector<std::int64_t>& ts,
-                    std::int64_t x0Ms, std::int64_t windowMs) {
+                    std::int64_t x0Ms, std::int64_t windowMs,
+                    const Payload& fields = defaultPayload) {
   Verdict v;
   rapidjson::Document d;
   d.Parse(json.c_str());
   const auto fa = engine::analyzeFill(d, util::Config{});
   EXPECT_TRUE(fa.fillable()) << json << "\n" << (fa.refusals.empty() ? "" : fa.refusals[0].reason);
   std::int64_t start = x0Ms - fa.warmup.spanNs / kMsNs;
-  v.first = replay(json, ts, start, x0Ms);
+  v.first = replay(json, ts, start, x0Ms, fields);
   v.fill = v.first;
   while (!warmFrom(v.fill, x0Ms) && start > ts.front()) {
     start -= windowMs;
     ++v.widenings;
-    v.fill = replay(json, ts, start, x0Ms);
+    v.fill = replay(json, ts, start, x0Ms, fields);
   }
-  v.live = replay(json, ts, ts.front(), x0Ms);
+  v.live = replay(json, ts, ts.front(), x0Ms, fields);
   return v;
 }
 
@@ -395,8 +406,8 @@ TEST_F(WarmColdFlag, FirstBucketAfterAGapIsColdAndTheFillWidens) {
 }
 
 // The walk: the shapes ENC-1764 refused as chained history are fillable now,
-// because every history node carries the flag. GroupSplit over history and
-// Aggregate stay refused (the second slice).
+// because every history node carries the flag (GroupSplit over history,
+// Aggregate and Filter/Switch beside history too since ENC-1902, below).
 TEST_F(WarmColdFlag, WalkAcceptsChainedHistoryThatCarriesTheFlag) {
   for (const std::string& p :
        {"[" + kWorker + "," + kWorker + "]", "[" + kWin + "," + kLast + "," + kWorker + "]",
