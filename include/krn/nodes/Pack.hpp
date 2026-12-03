@@ -47,7 +47,18 @@ class Pack;
 // emitted under the request's own top-level `streamKey` — see
 // include/krn/nodes/JoinBy.hpp, which carries the whole rationale including
 // SPEC section 5 Q6.
-class Pack final : public INode, public IFanIn {
+//
+// ONE FANNED-OUT VALUE IS ONE UPDATE (ENC-1939). When the fields are fed from
+// one upstream value through a fan-out (the bars kit: one TumblingWindow,
+// four VectorReducers, through a Let's Tee), the fields arrive one after
+// another inside that fan-out's `DeliveryBatch` (krn/nodes/DeliveryBatch.hpp).
+// Pack then emits nothing per field: it notes each record the value changed
+// and emits each of them ONCE when the fan-out has reached every output, with
+// every field as it stands then. Outside a batch it emits inline, as below.
+// So a bar is sent once at its close and once per straggler re-send, never
+// part-updated, under either emit policy.
+class Pack final : public INode, public IFanIn,
+                   public std::enable_shared_from_this<Pack> {
 public:
   // See Aggregate's constructor: `by` defaults to D1's locked default so an
   // omitted argument is pre-ENC-1292 behaviour, and `outStreamKey` is required
@@ -155,7 +166,18 @@ private:
     // Per kept key, the newest event time any field brought for it: the
     // event time of a record re-emitted for that key.
     std::map<std::int64_t, std::int64_t> keyEventNs;
+    // ENC-1939: records changed inside an open DeliveryBatch, not yet sent:
+    // keyed ones by key, and the latest unkeyed one, each with the event time
+    // it is sent at. Kept keys are not evicted while pending.
+    std::map<std::int64_t, std::int64_t> pendingKeyed;
+    std::optional<std::int64_t> pendingLatest;
   };
+
+  std::optional<StreamValue> assemble(const SymState& st, const std::string& joinKey,
+                                      std::optional<std::int64_t> k,
+                                      std::int64_t eventNs) const;
+  void evict(SymState& st);
+  void flushPending();
 
   // The field's value for the join's record under key `k` (OnUpdate's as-of
   // rule); `k` = nullopt is the latest record (an unkeyed arrival).

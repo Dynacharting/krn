@@ -1,4 +1,5 @@
 #include "krn/nodes/Pack.hpp"
+#include "krn/nodes/DeliveryBatch.hpp"
 #include "krn/util/Logger.hpp"
 #include "krn/util/Metrics.hpp"
 #include <algorithm>
@@ -41,6 +42,57 @@ void Pack::addPort(std::shared_ptr<INode> port) {
   ports_.push_back(std::move(port));
 }
 
+// The record `w` names, assembled from every field as it stands now, or
+// nothing if some field has no value for it. onBucketClose joins each field's
+// value FOR the key exactly; onUpdate its value as of the key (nullopt: the
+// latest record, under no key). ENC-1839: warm only when every joined value is.
+std::optional<StreamValue> Pack::assemble(const SymState& st,
+                                          const std::string& joinKey,
+                                          std::optional<std::int64_t> k,
+                                          std::int64_t eventNs) const {
+  const bool exact = (emit_ == EmitPolicy::OnBucketClose);
+  const std::size_t n = names_.size();
+  Record rec;
+  rec.fields.reserve(n);
+  bool warm = true;
+  for (std::size_t i = 0; i < n; ++i) {
+    const Held* v = nullptr;
+    if (exact) {
+      auto f = st.byKey[i].find(*k);
+      if (f != st.byKey[i].end()) v = &f->second;
+    } else {
+      v = asOf(st, i, k);
+    }
+    if (!v) return std::nullopt;
+    warm = warm && v->warm;
+    rec.fields.push_back(RecordField{names_[i], v->value});
+  }
+  return StreamValue{joinKey, ArgType{std::move(rec)}, k ? *k : 0, eventNs, 0, {}, warm};
+}
+
+// Bound the kept keys (ENC-1847, ENC-1851). The oldest key goes once no field
+// can still send it, or past the safety cap; each field keeps its value there
+// as the as-of value of later keys it lacks. ENC-1939: a key a batch has yet
+// to emit stays until its flush (a batch is one value's delivery, so this
+// holds at most that value's keys past the cap).
+void Pack::evict(SymState& st) {
+  const std::size_t n = names_.size();
+  while (!st.keys.empty() &&
+         (st.keys.size() > kMaxHistoryKeys || everyFieldIsPast(st, *st.keys.begin())) &&
+         st.pendingKeyed.count(*st.keys.begin()) == 0) {
+    const std::int64_t oldest = *st.keys.begin();
+    for (std::size_t i = 0; i < n; ++i) {
+      auto f = st.byKey[i].find(oldest);
+      if (f == st.byKey[i].end()) continue;
+      st.floor[i] = std::move(f->second);
+      st.byKey[i].erase(f);
+    }
+    st.keys.erase(st.keys.begin());
+    st.keyEventNs.erase(oldest);
+    st.horizon = oldest;
+  }
+}
+
 void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   if (stopping_.load(std::memory_order_acquire)) return;
   if (idx >= names_.size()) return;
@@ -54,6 +106,7 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   std::vector<StreamValue> outs;
   std::shared_ptr<INode> ds;
   bool late = false;
+  bool scheduleFlush = false;
   {
     std::lock_guard<std::mutex> lk(mx_);
 
@@ -102,29 +155,9 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
         et = std::max(et, sv.eventTimeNs);
       }
 
-      // The record under key `k` (nullopt: the latest record), or nothing if
-      // some field has no value for it.
-      // ENC-1839: `warm` is set to whether every joined value is warm.
-      bool warm = true;
-      auto recordAt = [&](std::optional<std::int64_t> k,
-                          bool exact) -> std::optional<Record> {
-        Record rec;
-        rec.fields.reserve(n);
-        warm = true;
-        for (std::size_t i = 0; i < n; ++i) {
-          const Held* v = nullptr;
-          if (exact) {
-            auto f = st.byKey[i].find(*k);
-            if (f != st.byKey[i].end()) v = &f->second;
-          } else {
-            v = asOf(st, i, k);
-          }
-          if (!v) return std::nullopt;
-          warm = warm && v->warm;
-          rec.fields.push_back(RecordField{names_[i], v->value});
-        }
-        return rec;
-      };
+      // The records this value changed, each with the event time it is sent
+      // at: (key, eventNs), key nullopt = the latest record under no key.
+      std::vector<std::pair<std::optional<std::int64_t>, std::int64_t>> changed;
 
       if (st.filled == n) {
         // ENC-1720 / SPEC D13 — onBucketClose: one complete record per
@@ -150,15 +183,12 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
                 "carries no bucketStartMs; nothing is emitted (feed every field from a bucketed "
                 "source such as TumblingWindow or BucketTime)",
                 {{"symbol", sv.symbol}});
-          } else if (auto rec = recordAt(bucket, /*exact=*/true)) {
-            outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, bucket,
-                                       sv.eventTimeNs, 0, {}, warm});
+          } else {
+            changed.emplace_back(bucket, sv.eventTimeNs);
           }
         } else if (bucket == 0) {
           // combineLatest (ENC-643): the latest record, under no key.
-          if (auto rec = recordAt(std::nullopt, /*exact=*/false))
-            outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, 0,
-                                       sv.eventTimeNs, 0, {}, warm});
+          changed.emplace_back(std::nullopt, sv.eventTimeNs);
         } else {
           // ENC-1847 — OnUpdate, keyed: the record for this key, and for every
           // later key whose record reads this field's value for it (up to the
@@ -171,33 +201,41 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
           // downstream event-time window places a value by its event time.
           for (auto k = st.keys.lower_bound(bucket); k != st.keys.end(); ++k) {
             if (next != mine.end() && *k >= next->first) break;
-            if (auto rec = recordAt(*k, /*exact=*/false))
-              outs.push_back(StreamValue{joinKey, ArgType{std::move(*rec)}, *k,
-                                         *k == bucket ? sv.eventTimeNs
-                                                      : st.keyEventNs[*k],
-                                         0, {}, warm});
+            changed.emplace_back(*k, *k == bucket ? sv.eventTimeNs : st.keyEventNs[*k]);
           }
         }
+      }
+
+      // ENC-1939: inside a fan-out's batch (krn/nodes/DeliveryBatch.hpp) the
+      // other outputs of the same upstream value have not arrived yet, so a
+      // record assembled now would be part-updated. Mark what changed and
+      // emit each changed record ONCE, when the fan-out has delivered to all
+      // of its outputs. Outside a batch nothing else is coming: emit now.
+      if (!changed.empty() && DeliveryBatch::open() && !weak_from_this().expired()) {
+        for (const auto& [k, et] : changed) {
+          if (k) st.pendingKeyed[*k] = et;   // the latest arrival's time
+          else   st.pendingLatest = et;
+        }
+        if (std::find(pendingJoinKeys_.begin(), pendingJoinKeys_.end(), joinKey) ==
+            pendingJoinKeys_.end())
+          pendingJoinKeys_.push_back(joinKey);
+        if (!flushScheduled_) flushScheduled_ = scheduleFlush = true;
+      } else {
+        for (const auto& [k, et] : changed)
+          if (auto o = assemble(st, joinKey, k, et)) outs.push_back(std::move(*o));
         if (!outs.empty()) ds = downstream_;
       }
 
-      // Bound the kept keys (ENC-1847, ENC-1851). The oldest key goes once no
-      // field can still send it, or past the safety cap; each field keeps its
-      // value there as the as-of value of later keys it lacks.
-      while (!st.keys.empty() &&
-             (st.keys.size() > kMaxHistoryKeys || everyFieldIsPast(st, *st.keys.begin()))) {
-        const std::int64_t oldest = *st.keys.begin();
-        for (std::size_t i = 0; i < n; ++i) {
-          auto f = st.byKey[i].find(oldest);
-          if (f == st.byKey[i].end()) continue;
-          st.floor[i] = std::move(f->second);
-          st.byKey[i].erase(f);
-        }
-        st.keys.erase(st.keys.begin());
-        st.keyEventNs.erase(oldest);
-        st.horizon = oldest;
-      }
+      evict(st);
     }
+  }
+
+  if (scheduleFlush) {
+    // Registered outside the lock; the batch runs it on this thread when the
+    // outermost fan-out returns. A Pack gone by then has nothing to send.
+    DeliveryBatch::defer([w = weak_from_this()]() {
+      if (auto self = w.lock()) self->flushPending();
+    });
   }
 
   if (late) {
@@ -213,6 +251,39 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
 
   // ENC-1280: a record belongs to the bucket it was assembled for. ENC-1760:
   // dated by the arriving field's event time.
+  if (ds)
+    for (const auto& o : outs) ds->onValue(o);
+}
+
+// ENC-1939: the batch closed — every output of the fanned-out value has
+// arrived. Each changed record goes out once, keyed records in key order, then
+// the latest unkeyed record, exactly as a single arrival would emit them.
+void Pack::flushPending() {
+  if (stopping_.load(std::memory_order_acquire)) return;
+  std::vector<StreamValue> outs;
+  std::shared_ptr<INode> ds;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    flushScheduled_ = false;
+    std::vector<std::string> joinKeys;
+    joinKeys.swap(pendingJoinKeys_);
+    for (const auto& joinKey : joinKeys) {
+      auto it = state_.find(joinKey);
+      if (it == state_.end()) continue;
+      auto& st = it->second;
+      std::map<std::int64_t, std::int64_t> keyed;
+      keyed.swap(st.pendingKeyed);
+      std::optional<std::int64_t> latest;
+      latest.swap(st.pendingLatest);
+      for (const auto& [k, et] : keyed)
+        if (auto o = assemble(st, joinKey, k, et)) outs.push_back(std::move(*o));
+      if (latest)
+        if (auto o = assemble(st, joinKey, std::nullopt, *latest))
+          outs.push_back(std::move(*o));
+      evict(st);   // what the batch held back
+    }
+    if (!outs.empty()) ds = downstream_;
+  }
   if (ds)
     for (const auto& o : outs) ds->onValue(o);
 }
@@ -258,6 +329,7 @@ void Pack::shutdown() noexcept {
   {
     std::lock_guard<std::mutex> lk(mx_);
     state_.clear();
+    pendingJoinKeys_.clear();
     downstream_.reset();
     ports.swap(ports_);
   }
