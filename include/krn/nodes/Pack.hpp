@@ -47,7 +47,22 @@ class Pack;
 // emitted under the request's own top-level `streamKey` — see
 // include/krn/nodes/JoinBy.hpp, which carries the whole rationale including
 // SPEC section 5 Q6.
-class Pack final : public INode, public IFanIn {
+//
+// ONE FANNED-OUT VALUE IS ONE UPDATE under onBucketClose (ENC-1939). When the
+// fields are fed from one upstream value through a fan-out (the bars kit: one
+// TumblingWindow, four VectorReducers, through a Let's Tee), the fields arrive
+// one after another inside that fan-out's `DeliveryBatch`
+// (krn/nodes/DeliveryBatch.hpp). An onBucketClose Pack then emits nothing per
+// field: it notes each bucket the value changed and emits each of them ONCE
+// when the fan-out has reached every output, with every field as it stands
+// then. Outside a batch it emits inline, as below. So a bar is sent once at
+// its close and once per straggler re-send — before, a re-send through the
+// fan-out went out once per field, the first copies mixing the bar before the
+// straggler with the bar after it. onUpdate is unchanged: combineLatest, one
+// record per field arrival (ENC-1720, manifest-view-plan D13, pinned by
+// tests/treebuilder/RecordTerminalTest.cpp).
+class Pack final : public INode, public IFanIn,
+                   public std::enable_shared_from_this<Pack> {
 public:
   // See Aggregate's constructor: `by` defaults to D1's locked default so an
   // omitted argument is pre-ENC-1292 behaviour, and `outStreamKey` is required
@@ -155,7 +170,18 @@ private:
     // Per kept key, the newest event time any field brought for it: the
     // event time of a record re-emitted for that key.
     std::map<std::int64_t, std::int64_t> keyEventNs;
+    // ENC-1939: records changed inside an open DeliveryBatch, not yet sent:
+    // keyed ones by key, and the latest unkeyed one, each with the event time
+    // it is sent at. Kept keys are not evicted while pending.
+    std::map<std::int64_t, std::int64_t> pendingKeyed;
+    std::optional<std::int64_t> pendingLatest;
   };
+
+  std::optional<StreamValue> assemble(const SymState& st, const std::string& joinKey,
+                                      std::optional<std::int64_t> k,
+                                      std::int64_t eventNs) const;
+  void evict(SymState& st);
+  void flushPending();
 
   // The field's value for the join's record under key `k` (OnUpdate's as-of
   // rule); `k` = nullopt is the latest record (an unkeyed arrival).
@@ -183,6 +209,13 @@ private:
   std::atomic<bool> stopping_{false};
   mutable std::mutex mx_;
   std::unordered_map<std::string, SymState> state_;
+  // ENC-1939, guarded by mx_: the join keys with pending records, in first-
+  // changed order, and whether this Pack's flush is registered with the batch.
+  std::vector<std::string> pendingJoinKeys_;
+  bool flushScheduled_{false};
+  // ENC-1939: this join's rank in a batch's drain, learned from the data:
+  // above every join whose emission has reached it (DeliveryBatch.hpp).
+  std::atomic<int> rank_{0};
 };
 
 } // namespace krn
