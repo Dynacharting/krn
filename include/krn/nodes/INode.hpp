@@ -187,6 +187,12 @@ public:
   //
   // MONOTONE: once true it stays true for the rest of the replay, so an
   // evaluator may also poll after x0 and start emitting where it turns true.
+  // EXCEPT (ENC-1902) a node that carries a silence: a dropper (Filter,
+  // Switch) answers false while a dropped cold value is not yet marked on a
+  // passed one, a GroupSplit while a child is not warm or was built after it
+  // answered true, an Aggregate while its barrier's phase is unproven. The
+  // evaluator reads the ledger again after the replay's last record for
+  // those (`engine::WarmupLedger`).
   // ENC-1839: the answer is judged on the warm/cold bit, not on counts — a
   // node is warm once the state its next output reads holds only warm values
   // (a Worker fed by a cold Worker is not warm merely because it is full), so

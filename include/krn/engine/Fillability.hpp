@@ -116,6 +116,23 @@ struct FillAnalysis {
 //     (`INode::warmupSatisfied()` returned nullopt): a defect in that node
 //     type, so the tree is treated as unfillable, never as satisfied.
 //
+// ENC-1902 — READ IT TWICE: at the region's lower edge, AND AGAIN AFTER THE
+// REPLAY'S LAST RECORD. A node that drops or routes by value (Filter, Switch)
+// marks the silence a dropped cold value leaves on the next value it passes,
+// and a lazily built child (GroupSplit) is covered by its own ledger; but
+// when nothing passes after the silence, or the child is built after the
+// first read, no output can carry it, and only the ledger can. So:
+//
+//   * at the lower edge: widen while `!satisfied()`, as before;
+//   * after the replay's last record: if `!satisfied()` (a `pending` entry),
+//     the region's outputs are not live's: widen and replay again, exactly
+//     as for a cold region bucket. Buckets still affected when the data runs
+//     out are answered as no data (D-p, D-s (ii)). An `unreported` entry is
+//     still unfillable.
+//
+// Such a node's answer is therefore NOT monotone (a later cold drop re-opens
+// it); every other builtin's still is.
+//
 // Entries are named "<type>#<n>", n counting from 0 in build order. Nodes are
 // held weakly; one that has been torn down is skipped. Thread-safe to record
 // into (GroupSplit builds children lazily); `status()` must be called between
@@ -137,6 +154,10 @@ public:
 
   // How many nodes are being tracked.
   std::size_t tracked() const;
+
+  // The config the declarations are evaluated with (ENC-1902: a GroupSplit
+  // child's own ledger is made with it).
+  const util::Config& config() const noexcept { return *cfg_; }
 
 private:
   struct Entry {

@@ -141,6 +141,56 @@ public:
   JoinBy      by()    const noexcept { return by_; }
 
   // ─────────────────────────────────────────────────────────────────────────
+  // ENC-1902 (chart-fill SPEC D-p, M4) — THE WARM/COLD BIT OF A JOIN.
+  //
+  // A KEYED tuple (every input keyed) is warm iff every value in it is: the
+  // tuple for key K holds only values for K, so no state carries between keys.
+  //
+  // The BARRIER (an unkeyed input) carries state from one tuple to the next:
+  // which ports have filled since the last completion. A replay started
+  // part-way through a stream does not know which ports live had filled at
+  // that point, and a wrong guess can stay out of phase with live for good
+  // (strictly alternating inputs pair A2 with B1 instead of A2 with B2,
+  // forever). So the node tracks the SET OF BARRIER STATES live could be in:
+  // at the start, every set of filled ports; each value moves every candidate
+  // the way it moves the real state (fill its port; a full set completes and
+  // empties). The phase is PROVABLY KNOWN once one candidate is left — every
+  // run, whatever it started from, is then in the same state, and since a
+  // filled slot always holds its port's latest value, holds the same values.
+  // A repeated input does that (A, A leaves "A filled" from any start).
+  //
+  //   * A completion is warm iff every candidate completes on this value
+  //     (then live completes here too, on the same latest values), every
+  //     value in the tuple is warm, and no silence is pending (below).
+  //   * A value on which SOME candidate completes but the real state does
+  //     not is a silence: live may have emitted here. It is pending until the
+  //     next completion, which then goes out cold — the Filter's rule.
+  //   * Any keyed value forgets the phase (the keyed path resets the barrier
+  //     on its own completions), so a join that turns unkeyed re-proves it.
+  //   * So does any COLD value on the barrier path: it may be a value live
+  //     never delivered (a Filter upstream passed a cold value live's warm
+  //     one did not), or the silence mark of values live delivered and this
+  //     run dropped. Live's barrier may have moved otherwise, so the phase is
+  //     proven again from the warm values that follow — or never, and then
+  //     the barrier's outputs stay cold (answered as no data).
+  //
+  // A KNOWN LIMIT, inherent to the barrier: inputs that strictly alternate
+  // (A, B, A, B, … — e.g. two fields both delivered on every tick, a bid/ask
+  // join) never repeat an input, so the phase is never proven and the
+  // barrier's outputs are always cold: such a join fills as no data. Live's
+  // pairing there depends on every record since the stream began. The
+  // fillable form is the KEYED join: window both inputs on one grid.
+  //
+  // `warmupSatisfied()` is false while a barrier's phase is unknown or a
+  // silence is pending, and for the rest of the replay once a silence follows
+  // a satisfied read (NOT monotone: a new symbol's barrier starts unknown).
+  // Arity above `kMaxPhaseArity` is never proven in phase: its barrier output
+  // is always cold (the fill walk refuses it, `Aggregate`'s declaration).
+  // Live ignores the bit.
+  static constexpr std::size_t kMaxPhaseArity = 10;
+  std::optional<bool> warmupSatisfied() const noexcept override;
+
+  // ─────────────────────────────────────────────────────────────────────────
   // HOW MANY VALUES HAVE EVER REACHED A FAN-IN ON THE PIPELINE EDGE, PROCESS
   // WIDE. Zero in a correct build. ENC-1291.
   //
@@ -169,8 +219,23 @@ private:
   struct Tuple {
     // Exactly `arity_` slots, one per declared input. Never grows.
     std::vector<std::optional<ArgType>> slots;
+    std::vector<char> warm;   // ENC-1902: each slot's warm bit, parallel
     std::size_t filled = 0;
+    void put(std::size_t port, const StreamValue& sv, std::size_t arity);
+    bool allWarm() const;
   };
+  // ENC-1902: the barrier's phase (see the public comment above).
+  struct Phase {
+    bool known{false};
+    bool silence{false};
+    // While unknown: bit s set iff filled-port set s is a candidate.
+    std::vector<std::uint64_t> candidates;
+  };
+  // Every set of filled ports is a candidate again.
+  void forgetPhase(Phase& ph) const;
+  // Moves the candidates by a value on `port`. `realCompletes`: the real
+  // barrier completes on it. Returns {every candidate completes, some does}.
+  std::pair<bool, bool> stepPhase(Phase& ph, std::size_t port, bool realCompletes) const;
   struct SymBuf : Tuple {
     // ENC-1847: keyed values, one tuple per bucket key, kept after it
     // completes so a re-sent bucket updates and re-emits its own tuple; and
@@ -182,6 +247,7 @@ private:
     // Per input: its latest value carried no bucket key. While any does,
     // the join is the barrier above.
     std::vector<bool>             unkeyedPort;
+    Phase                         phase;   // ENC-1902
   };
 
   static constexpr std::size_t MAX_SYMBOLS = 10000;
@@ -206,6 +272,10 @@ private:
   static std::atomic<std::size_t> pipelineEdgeValues_;
   mutable std::mutex mx_;
   std::unordered_map<std::string, SymBuf> buf_;
+  // ENC-1902: the ledger read this as satisfied; a silence after that holds
+  // it unsatisfied for the rest of the replay. Guarded by mx_.
+  mutable bool answered_{false};
+  bool unproven_{false};
 };
 
 } // namespace krn
