@@ -138,6 +138,10 @@ public:
   // How many nodes are being tracked.
   std::size_t tracked() const;
 
+  // The config the declarations are evaluated with (ENC-1902: a GroupSplit
+  // child's own ledger is made with it).
+  const util::Config& config() const noexcept { return *cfg_; }
+
 private:
   struct Entry {
     std::string           name;

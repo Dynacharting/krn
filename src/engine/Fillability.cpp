@@ -105,6 +105,8 @@ struct Walk {
   std::vector<Placed> historyNodes;
   std::vector<Placed> lazyNodes;
   std::vector<Placed> valueDroppers;   // ENC-1839: FillDeclaration::dropsByValue
+  // ENC-1902: lazy builders and droppers that carry silence ("path\x1ftype").
+  std::set<std::string> silenceCarriers;
 
   void refuse(std::string culprit, std::string path, std::string reason) {
     out.refusals.push_back(
@@ -278,6 +280,8 @@ struct Walk {
              "M4, ENC-1839)");
     if (d.buildsLazily) lazyNodes.push_back({type, path});
     if (d.dropsByValue) valueDroppers.push_back({type, path});
+    if ((d.buildsLazily || d.dropsByValue) && d.tracksWarmth && d.reportsWarmup)
+      silenceCarriers.insert(path + "\x1f" + type);
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) {
       readKeys.insert(k);
@@ -382,30 +386,32 @@ struct Walk {
     // a window after a cold Worker: each emits cold until the values it holds
     // are all warm, and the region evaluator keeps only warm outputs.
     //
-    // STILL REFUSED (the second slice of ENC-1839): a lazy builder over
-    // history. Its children are built when their first value arrives, so a
-    // history node inside one may not exist when the warm-up is judged, and is
-    // then built cold inside the region.
-    if (!historyNodes.empty())
-      for (const auto& l : lazyNodes)
-        refuse("node type '" + l.type + "'", l.path,
-               "it builds its children lazily and this tree holds history (" +
-               historyNodes.front().type + " at " + historyNodes.front().path +
-               "); a child built after the warm-up is judged starts cold, and "
-               "the warm/cold flag does not yet cover a lazily built child "
-               "(ENC-1839, second slice)");
-    // ALSO STILL REFUSED: a node that drops or routes by value in a tree that
-    // holds history. Its decision on a cold value may differ from live's and
-    // leaves no cold mark, so a window after it can judge a bucket warm while
-    // it lacks values live put in it (found in ENC-1839's review).
-    if (!historyNodes.empty())
-      for (const auto& f : valueDroppers)
-        refuse("node type '" + f.type + "'", f.path,
-               "it drops or routes values by what they are and this tree holds "
-               "history (" + historyNodes.front().type + " at " +
-               historyNodes.front().path + "); a cold value it drops leaves no "
-               "cold mark downstream, so a bucket could be filled as warm while "
-               "missing values live has (ENC-1839, second slice)");
+    // ENC-1902 (the second slice): a lazy builder and a node that drops or
+    // routes by value are fillable in a tree that holds history WHEN THEY
+    // CARRY ITS SILENCES. A value dropped cold, or a child built cold inside
+    // the replay, can leave a downstream state short of what live has with no
+    // cold value to show it. The builtins mark it on the next value they pass
+    // (Filter, Switch) and report it to the warm-up ledger until then, and a
+    // GroupSplit reports its children's ledgers and any child built after the
+    // ledger was read; the region evaluator reads the ledger at the region's
+    // lower edge and after the replay's last record. Such a node declares
+    // both `tracksWarmth` and `reportsWarmup`; one that does not (a plugin
+    // type that drops by value and says nothing about silence) is refused.
+    if (!historyNodes.empty()) {
+      auto requireSilenceCarried = [&](const std::vector<Placed>& nodes, const char* what) {
+        for (const auto& n : nodes)
+          if (!silenceCarriers.contains(n.path + "\x1f" + n.type))
+            refuse("node type '" + n.type + "'", n.path,
+                   std::string("it ") + what + " and this tree holds history (" +
+                   historyNodes.front().type + " at " + historyNodes.front().path +
+                   "), and it does not declare that it carries the silence a cold "
+                   "value leaves (FillDeclaration::tracksWarmth and "
+                   "reportsWarmup), so a bucket could be filled as warm while "
+                   "missing values live has (chart-fill SPEC D-p, M4, ENC-1902)");
+      };
+      requireSilenceCarried(lazyNodes, "builds its children lazily");
+      requireSilenceCarried(valueDroppers, "drops or routes values by what they are");
+    }
 
     out.warmup = planned;
   }

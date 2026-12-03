@@ -2181,6 +2181,7 @@ krn::GroupSplit::ChildClock probeChildClock(const rapidjson::Value&     childSpe
   probeDeps.pool         = nullptr;
   probeDeps.strand       = nullptr;
   probeDeps.bindingScope = nullptr;
+  probeDeps.warmup       = nullptr;   // ENC-1902: a probe is not the replay's
   // ENC-1854: the probe stands in for every key's child in the request's join
   // census and hand-out marks, but only once it has built: a probe that fails
   // part-way must leave nothing behind (the real per-key build throws there).
@@ -2873,11 +2874,24 @@ void registerBuiltinNodeTypes() {
         lazyDeps.historyBounds = std::move(moved);
       }
 
-      GroupSplit::Factory f =
+      // ENC-1902 (chart-fill SPEC D-p, M4): in a replay (a warm-up ledger is
+      // kept), each key's child is recorded into a ledger of its own, which
+      // the split asks (`GroupSplit::warmupSatisfied`) and reports through
+      // its own entry in the request's ledger.
+      GroupSplit::ProbedFactory f =
         [childDoc, defaultStreamKey, lazyDeps, downstream](const std::string& sym) {
-          return tree::buildOne(*childDoc,
-                                sym.empty() ? defaultStreamKey : sym,
-                                lazyDeps, downstream);
+          tree::Deps childDeps = lazyDeps;
+          GroupSplit::WarmthProbe probe;
+          if (lazyDeps.warmup) {
+            auto ledger = std::make_shared<engine::WarmupLedger>(lazyDeps.warmup->config());
+            childDeps.warmup = ledger;
+            probe = [ledger] { return ledger->status().satisfied(); };
+          }
+          auto child = tree::buildOne(*childDoc,
+                                      sym.empty() ? defaultStreamKey : sym,
+                                      childDeps, downstream);
+          return std::pair<std::shared_ptr<INode>, GroupSplit::WarmthProbe>{
+              std::move(child), std::move(probe)};
         };
       // ENC-1822: a child whose head would forward an arriving value as a
       // Listener's own data is only materialized per key; the incoming value
