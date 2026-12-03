@@ -34,10 +34,10 @@ DeliveryBatch::~DeliveryBatch() {
   // flush's emission reaches defers into this same drain. Lowest rank first.
   while (!tFlushes.empty()) {
     std::size_t pick = 0;
-    int best = rankOf(tFlushes[0]);
+    int lowest = rankOf(tFlushes[0]);
     for (std::size_t i = 1; i < tFlushes.size(); ++i) {
       const int r = rankOf(tFlushes[i]);
-      if (r < best) { best = r; pick = i; }
+      if (r < lowest) { lowest = r; pick = i; }
     }
     std::function<void()> f = std::move(tFlushes[pick].flush);
     tFlushes.erase(tFlushes.begin() + static_cast<std::ptrdiff_t>(pick));
