@@ -263,7 +263,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // live delivered and this run did not (the silence mark of a value
       // dropped upstream). Either way live's barrier may have moved
       // differently: forget the phase and prove it again (found in review).
-      if (!sv.warm) forgetPhase(sb.phase);
+      (void)0;
       // Move the candidate barrier states with the real one.
       const bool completes = sb.filled == arity_;
       const auto [everyCandidate, someCandidate] = stepPhase(sb.phase, portIndex, completes);
