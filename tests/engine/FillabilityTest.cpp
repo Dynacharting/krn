@@ -880,6 +880,10 @@ TEST(FillabilityTest, EveryBuiltinNodeTypeIsDeclared) {
 // ENC-1839 lifted the chained-history refusal (63 entries): the 39 of them
 // that carried no other refusal became fillable (167 + 39 = 206); the other
 // 24 keep their other refusals.
+// ENC-1902 lifted the Aggregate (52) and lazy-builder (10) refusals: every
+// entry left refused carries a multi-stream or builtin refusal, and those two
+// sets are disjoint, so 272 - 23 - 4 = 245 are fillable (206 + 39). No corpus
+// Aggregate joins more than `Aggregate::kMaxPhaseArity` inputs.
 TEST(FillabilityTest, CorpusVerdicts) {
   ScopedComputers computers;
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
@@ -905,12 +909,12 @@ TEST(FillabilityTest, CorpusVerdicts) {
     }
     multi += m; builtin += b; aggregate += ag; chained += c; lazy += l;
   }
-  EXPECT_EQ(fillable, 206);
+  EXPECT_EQ(fillable, 245);
   EXPECT_EQ(multi, 23);
   EXPECT_EQ(builtin, 4);
-  EXPECT_EQ(aggregate, 52);
+  EXPECT_EQ(aggregate, 0);   // ENC-1902
   EXPECT_EQ(chained, 0);
-  EXPECT_EQ(lazy, 10);
+  EXPECT_EQ(lazy, 0);        // ENC-1902
 }
 
 } // namespace
