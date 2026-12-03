@@ -308,6 +308,22 @@ public:
   // from anywhere else it carries 0 ("no event time"); a caller that knows the
   // time — a computer delivering after `compute()` returned, from
   // `ComputeContext::eventTimeNs` — uses the overload below.
+  //
+  // ENC-1931 — A PUSH FROM INSIDE THE COMPUTER LOOPS IS DELIVERED AFTER THEM.
+  // Inside this Dispatcher's ingest the value is dated, warmed and given its
+  // listener snapshot at the call, and delivered once every computer of the
+  // tick has run (after the late reads declared there are answered, before
+  // the raw fan-out), in call order. A reader the delivery builds (a split
+  // child, pool-less) therefore declares its read outside every compute and
+  // is answered by `IEventComputer::onLateRead` before its first read,
+  // whether or not another request reads the key; and a Listener it builds is
+  // reached from the next tick's pushes on, the raw fan-out's rule. A node
+  // that pulls a key on receiving the push reads every computer's write of
+  // the tick, not only the writes of the computers that ran before the
+  // pusher. If a computer throws, the pushes already made are still delivered
+  // before the exception propagates. Anywhere else the call delivers at once
+  // (and a reader it builds is answered synchronously inside it — see
+  // `IEventComputer::onLateRead`).
   void notifyListeners(const std::string& symbol,
                        const std::string& field,
                        double value);

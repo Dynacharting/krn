@@ -274,7 +274,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   writes tell no bucketing clock). The default returns nullopt, so a computer needs no change;
   but the fill walk refuses one that does not declare `FillDeclaration::answersLateReads` when
   a node below a lazy builder reads one of its keys (a listed output, or any key if it lists
-  none). Pinned by `tests/dispatch/LateReadHookTest.cpp`.
+  none). A push a computer makes inside the computer loops (`notifyListeners`) is delivered
+  after them, with the listener snapshot, time and warm bit it had when made (ENC-1931): a
+  split headed on a computer's own output builds its child outside every compute, so that
+  child is answered before its first read too, and no computer is ever re-entered; a Listener
+  a push builds hears from the next tick's pushes on (the raw fan-out's rule).
+  Pinned by `tests/dispatch/LateReadHookTest.cpp`.
 - **Derived-builtin key shape — `atomicKeyNamespaceByField` (ENC-1008).** `Dispatcher::computeAndStoreAtomics` stores FunctionMap builtins (`mean`, `sum`, `stddev`, … — 56 names) under the **bare** function name by default. That is a single per-symbol slot shared by every field, so two fields of one symbol both driving `mean` overwrite each other and one value is silently lost. Setting `atomicKeyNamespaceByField = true` stores them as `<field>.<fn>` (`lastPrice.mean`) so each source field keeps its own. **Default off**, because the key is a client-supplied wire string — `field` in a WS subscribe is read verbatim by `TreeBuilder` for both `Listener` and `AtomicAccessor` — with no version negotiation. Flipping it breaks an `AtomicAccessor` bound to a bare builtin name — loudly for the 53 names nothing else writes, and **silently for `mean`/`median`/`spread`**, which `MarketTickComputer` also writes over price history and which therefore keep resolving to a *different* value. Listener **push is unchanged** in both states, and outbound WS frames carry no key string at all. Both states are pinned by `tests/dispatch/AtomicKeyNamespaceTest.cpp`; the migration checklist is in krn-common's [`docs/atomic-keys.md`](https://github.com/Dynacharting/krn-common/blob/main/docs/atomic-keys.md#derived-atomic-key-shape--atomickeynamespacebyfield-enc-1008).
 
 ## Configuration

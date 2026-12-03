@@ -106,16 +106,17 @@ struct ComputeContext {
   // generation again.
   //
   // A reader that appears mid-stream is seen at the next compute that checks
-  // the generation. A computer that pushes (`Dispatcher::notifyListeners`)
-  // can build readers by that push (a `GroupSplit` child on a pool-less
-  // Dispatcher), so it re-checks the generation after each push.
+  // the generation. A push (`Dispatcher::notifyListeners`) made inside the
+  // Dispatcher's computer loops is delivered AFTER the loops (ENC-1931), so
+  // no reader is built while a computer computes and the generation does not
+  // move under a compute because of its own push (another thread can move it).
   //
   // A reader built LATER IN THE SAME TICK is not seen by it: computers run
-  // before the Dispatcher delivers the tick's raw fields, so a `GroupSplit`
-  // child built by that delivery (a new key's first value) that pulls or
-  // clocks an output this compute skipped finds it missing or stale on that
-  // first tick, and gets it from the stream's next compute — unless the
-  // computer implements `IEventComputer::onLateRead` (ENC-1920), which the
+  // before the Dispatcher delivers the tick's pushes and raw fields, so a
+  // `GroupSplit` child built by that delivery (a new key's first value) that
+  // pulls or clocks an output this compute skipped finds it missing or stale
+  // on that first tick, and gets it from the stream's next compute — unless
+  // the computer implements `IEventComputer::onLateRead` (ENC-1920), which the
   // Dispatcher calls before that reader's first read. The fill walk refuses a
   // tree whose lazily built node reads a key of a computer that does not
   // declare it (`FillDeclaration::answersLateReads`).
@@ -227,11 +228,16 @@ public:
   // read it all along) keeps the warmth its real computes gave it: one
   // request's late read never changes what another reads.
   //
-  // A reader declared from inside this Dispatcher's computer loops (built
-  // inline by a computer's own push) is answered right AFTER the loops, never
-  // by re-entering a computer mid-compute; that reader's read inside the push
-  // is governed by `ComputeContext::isRead`'s rule (re-check the generation
-  // after each push).
+  // A computer is never re-entered from inside its `compute` (ENC-1920,
+  // ENC-1931). Its pushes made there are delivered after the Dispatcher's
+  // computer loops, so a reader such a push builds inline (a split headed on
+  // one of your own outputs) declares its read outside every compute and is
+  // answered before its first read, exactly like a reader built by a raw
+  // value. A read declared from inside a compute by other means is answered
+  // right after the loops. A push made OUTSIDE `compute` (after it returned,
+  // with the 4-argument `notifyListeners`) is delivered at once, so a reader
+  // it builds is answered synchronously inside that push: do not hold the
+  // lock `onLateRead` takes across such a push.
   //
   // Write the store only. A `notifyListeners` made from here is dropped (it
   // would deliver a value no tick produced), and the writes tell no bucketing

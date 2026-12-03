@@ -95,6 +95,11 @@ Where events come from, end-to-end, using krn-common's market connector as the e
                 │         AtomicValues → store   │
                 │       - notifyListeners(       │
                 │         symbol, "sma_5", v)    │
+                │         (queued; ENC-1931)     │
+                │                                │
+                │  1b. Answer late reads queued  │
+                │     in step 1, then deliver    │
+                │     its queued pushes in order │
                 │                                │
                 │  2. For each raw payload field │
                 │     matching a subscribed      │
