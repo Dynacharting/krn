@@ -15,9 +15,14 @@
 // product, and a `Pack` record IS the bar, so it has to get out of krn.
 //
 // NOT JUST OHLC. The bar is the worked example, not the feature. The feature is
-// "any `Pack` may terminate a request": a joined quote, a nested record, a
-// record behind a pass-through `Filter`, a record per bucket. The generic shapes
-// come first below, then the bucketed bar.
+// "any FLAT `Pack` may terminate a request": a joined quote, a record behind a
+// pass-through `Filter`, a record per bucket. The generic shapes come first
+// below, then the bucketed bar.
+//
+// BUT FLAT ONLY (ENC-1470, Nick's ruling Q84/R11 on ENC-1386): a nested
+// Record, an array inside a Record, an array-valued terminal, and a Field
+// projecting a nested Record are refused at build. Section 1b pins each
+// refusal beside a flat control that still builds.
 //
 // ─────────────────────────────────────────────────────────────────────────────
 // BOTH DIRECTIONS ARE STILL ASSERTED, because a test that can only pass gates
@@ -285,46 +290,133 @@ TEST_F(RecordTerminal, PackBehindAPassThroughFilterEmitsOnlyPassingRecords) {
   teardown(chain);
 }
 
-// A Record whose field is itself a Record: the shape a richer stream (a bar
-// plus its volume profile, a quote plus its book summary) takes.
-TEST_F(RecordTerminal, NestedPackEmitsARecordContainingARecord) {
-  auto sink = std::make_shared<Sink>();
-  auto chain = build(R"({
+// ═══ 1b. NO NESTING ON THE WIRE — refused at build (ENC-1470) ═══════════════
+//
+// Nick's ruling (2026-12-03, Q84/R11) on ENC-1386's wire shape: a Record on
+// the wire is FLAT. A nested Record, an array inside a Record, an array-valued
+// terminal and a Field projecting a nested Record are refused, each with a
+// message naming the shape and the path. Each refusal case below is paired
+// with the closest FLAT shape that must still build, so the gate is shown to
+// be narrow, not a blanket Record refusal (the one ENC-1700 deleted).
+//
+// Falsified (ENC-1470): with the ENC-1470 block in buildForRequest and the
+// Pack-field throw in `shapeInto` deleted, every `...IsRefused` case below
+// goes RED; restored, green.
+
+// The refusal message for `json`, or "" when it built.
+std::string refusalOf(const char* json, const tree::Deps& deps) {
+  rapidjson::Document d;
+  d.Parse(json);
+  if (d.HasParseError()) return "<test JSON is malformed>";
+  try {
+    auto chain = tree::buildForRequest(d, deps, std::make_shared<Sink>());
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+    return "";
+  } catch (const std::exception& ex) {
+    return ex.what();
+  }
+}
+
+void expectRefused(const std::string& msg, std::initializer_list<const char*> names) {
+  ASSERT_FALSE(msg.empty()) << "must be REFUSED at build (ENC-1470), but it built";
+  for (const char* n : names)
+    EXPECT_NE(msg.find(n), std::string::npos) << "message must name '" << n << "': " << msg;
+}
+
+// A Record whose field is itself a Record (a quote inside a trade record).
+TEST_F(RecordTerminal, NestedPackIsRefused) {
+  const std::string msg = refusalOf(R"({
     "key":1,"streamKey":"AAPL","field":"lastPrice",
     "node":{"type":"Pack","fields":{
         "quote":{"type":"Pack","fields":{
           "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
           "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
         "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}}
-  })", sink);
-  ASSERT_NE(chain.head, nullptr);
+  })", deps_);
+  expectRefused(msg, {"NESTED Record", "'quote'", "node.fields.quote"});
+}
 
-  tick("AAPL", {{"bid", 10.0}, {"ask", 11.0}, {"trade", 10.5}});
-  pool_->drain();
+// The same nesting reached through a pass-through, a Chain and a Let binding:
+// the walk follows the value, not the literal JSON nesting.
+TEST_F(RecordTerminal, NestedPackThroughARefIsRefused) {
+  const std::string msg = refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "node":{"type":"Let",
+      "bindings":{"q":{"type":"Pack","fields":{
+          "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
+          "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}},
+      "body":{"type":"Pack","fields":{
+          "quote":{"type":"Chain","stages":[{"type":"Ref","name":"q"},
+                                            {"type":"Filter","when":{"op":"gt","args":[1,0]}}]},
+          "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}}}
+  })", deps_);
+  expectRefused(msg, {"NESTED Record", "'quote'", "node.bindings.q"});
+}
 
-  // The Dispatcher delivers a tick's fields in key order (ask, bid, trade), so
-  // the inner Pack completes on `bid` and the outer one on `trade`: exactly
-  // one outer record. (The field is not called `last`: that is also a builtin
-  // derived atomic the Dispatcher writes and notifies under its bare name
-  // (ENC-1008), so a Listener on it fires more than once per tick.)
-  const auto recs = sink->records();
-  {
-    std::string all;
-    for (const auto& x : recs) all += render(x) + " ";
-    ASSERT_EQ(recs.size(), 1u) << "the outer Pack must complete exactly once: " << all;
-  }
-  const Record& r = recs.back();
-  ASSERT_EQ(r.fields.size(), 2u) << render(r);
-  EXPECT_EQ(r.fields[0].name, "quote");
-  EXPECT_EQ(r.fields[1].name, "trade");
-  const Record* inner = std::get_if<Record>(&r.fields[0].value.value);
-  ASSERT_NE(inner, nullptr) << "field 'quote' must be a nested Record: " << render(r);
-  expectRecord(*inner, {{"ask", 11.0}, {"bid", 10.0}}, "inner quote");
-  const double* trade = std::get_if<double>(&r.fields[1].value.value);
-  ASSERT_NE(trade, nullptr) << render(r);
-  EXPECT_DOUBLE_EQ(*trade, 10.5);
+// The ruling's third item: projecting the inner Record out of a nested Pack
+// does not make it legal — the nested Record is refused where it is built.
+TEST_F(RecordTerminal, FieldProjectingANestedRecordIsRefused) {
+  const std::string msg = refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "pipeline":[
+      {"type":"Pack","fields":{
+        "quote":{"type":"Pack","fields":{
+          "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
+          "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
+        "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}},
+      {"type":"Field","name":"quote"}]
+  })", deps_);
+  expectRefused(msg, {"NESTED Record", "'quote'", "Field"});
+}
 
-  teardown(chain);
+// A window's vector as a Record field.
+TEST_F(RecordTerminal, ArrayValuedPackFieldIsRefused) {
+  const std::string msg = refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"px",
+    "node":{"type":"Pack","fields":{
+        "w":{"type":"TumblingWindow","periodMs":200},
+        "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}
+  })", deps_);
+  expectRefused(msg, {"ARRAY-VALUED Record field", "'w'", "node.fields.w"});
+}
+
+// A window's vector reaching the terminal, directly and through a Let/Ref.
+TEST_F(RecordTerminal, ArrayValuedTerminalIsRefused) {
+  expectRefused(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":200}]
+  })", deps_), {"ARRAY-VALUED terminal", "pipeline[0]"});
+
+  expectRefused(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"px",
+    "node":{"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":200}},
+            "body":{"type":"Chain","stages":[{"type":"Ref","name":"w"},
+                                             {"type":"Filter","when":{"op":"gt","args":[1,0]}}]}}
+  })", deps_), {"ARRAY-VALUED terminal", "node.bindings.w"});
+}
+
+// CONTROLS — the narrow half. Each is the refused shape made flat, and builds.
+TEST_F(RecordTerminal, FlatShapesBesideTheRefusalsStillBuild) {
+  // A Pack field that BUILDS a Record and reduces it to a scalar is flat.
+  EXPECT_EQ(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "node":{"type":"Pack","fields":{
+        "bid":{"type":"Chain","stages":[
+          {"type":"Pack","fields":{
+            "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
+            "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}},
+          {"type":"Field","name":"bid"}]},
+        "trade":{"type":"Listener","streamKey":"AAPL","field":"trade"}}}
+  })", deps_), "");
+  // A window reduced before the terminal.
+  EXPECT_EQ(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"px",
+    "pipeline":[{"type":"TumblingWindow","periodMs":200},
+                {"type":"VectorReducer","fn":"last"}]
+  })", deps_), "");
+  // (The OHLC bar below — a window binding reduced four ways into a flat Pack,
+  // the demo path's shape — is the third control; section 2 builds it.)
 }
 
 // ═══ 2. THE WORKED EXAMPLE — a Pack-terminated OHLC bar per bucket ═══════════
@@ -590,9 +682,10 @@ TEST_F(RecordTerminal, PackExprResponderEmitsTheComputedScalar) {
 // ═══ 4. THE REAL CORPUS ══════════════════════════════════════════════════════
 //
 // `AllCorpusRequestsBuild` (tests/treebuilder/CorpusTest.cpp) is the gate; this
-// says the quantity out loud. Removing a refusal can only widen what builds, so
-// 272 of 272 is the expected count, measured the same way ENC-1293 measured its
-// 0-of-272 refusals.
+// says the quantity out loud: 272 of 272 build, measured the same way ENC-1293
+// measured its 0-of-272 refusals. ENC-1470's nesting refusal changes no
+// verdict here — the corpus has no `Pack` and no `TumblingWindow`, the only
+// engine nodes that make a Record or an array.
 TEST_F(RecordTerminal, EveryCheckedInCorpusRequestBuilds) {
   std::ifstream ifs = krn::testsupport::openCorpusRequests();
   ASSERT_TRUE(ifs.is_open())

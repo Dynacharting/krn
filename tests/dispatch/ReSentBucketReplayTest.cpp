@@ -263,7 +263,8 @@ TEST(ReSentBucketReplay, TheShapesThatKeepOneValuePerKeyStillBuild) {
              "node":{"type":"Aggregate","arity":2,"inputs":[
                {"type":"Listener","streamKey":"BTC","field":"px"},
                {"type":"Listener","streamKey":"BTC","field":"qty"}]},
-             "pipeline":[{"type":"TumblingWindow","periodMs":60000}]})",
+             "pipeline":[{"type":"TumblingWindow","periodMs":60000},
+                         {"type":"VectorReducer","fn":"max"}]})",   // ENC-1470: no raw array terminal
          R"({"key":1,"streamKey":"BTC","field":"px",
              "node":{"type":"Let",
                "bindings":{"x":{"type":"Chain","stages":[

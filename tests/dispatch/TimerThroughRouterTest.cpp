@@ -1055,11 +1055,12 @@ TEST(TimerBesideJoinInput, WrappedInputsAreRefused) {
 TEST(TimerBesideJoinInput, AJoinOfTimersBesideAStoreReadIsRefused) {
   expectRefused1854(replay(R"({"key":1,"streamKey":"BTC","field":"px",
     "node":{"type":"Pack","fields":{
-      "x":{"type":"Pack","fields":{
+      "x":{"type":"Chain","stages":[{"type":"Pack","fields":{
         "a":{"type":"BucketTime","ms":60000,"child":
           {"type":"AtomicAccessor","streamKey":"BTC","field":"px"}},
         "b":{"type":"BucketTime","ms":60000,"child":
           {"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}},
+        {"type":"Field","name":"a"}]},
       "y":{"type":"AtomicAccessor","streamKey":"BTC","field":"qty"}}}})"));
 }
 

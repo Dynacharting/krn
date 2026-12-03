@@ -130,11 +130,13 @@ std::vector<Case> census() {
      "BucketTime: 'latenessMs' must be a non-negative integer"},
     {"B1_BucketTime_too_large", bucketTime(R"(,"latenessMs":5000000000000)", kAA),
      "BucketTime: 'latenessMs' is too large"},
+    // Reduced before the terminal: a raw window is refused as an
+    // array-valued terminal first (ENC-1470).
     {"B1_TumblingWindow_negative",
-     R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":-1})",
+     R"({"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":-1},{"type":"VectorReducer","fn":"last"}]})",
      "TumblingWindow: 'latenessMs' must be a non-negative integer"},
     {"B1_TumblingWindow_too_large",
-     R"({"type":"TumblingWindow","periodMs":60000,"latenessMs":5000000000000})",
+     R"({"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000,"latenessMs":5000000000000},{"type":"VectorReducer","fn":"last"}]})",
      "TumblingWindow: 'latenessMs' is too large"},
 
     // ── B2: `latenessMs` on an Interval ────────────────────────────────────
