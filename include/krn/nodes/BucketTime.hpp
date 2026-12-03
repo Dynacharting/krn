@@ -21,6 +21,11 @@ namespace krn {
 // timestamps-on-the-wire D9), so a "1m bar" means the same minute of DATA to
 // every consumer, in live and in a fill alike.
 //
+// THE GRID MAY BE SHIFTED (ENC-1911). `offsetMs` on the tree is an additive
+// offset on the epoch grid, declared by the view manifest (Nick, 2026-12-03):
+// a weekly bar is Thursday-aligned when nothing is declared, Monday-aligned
+// with `offsetMs: 345600000`. Undeclared is never refused.
+//
 // It reads no clock and owns no thread: its upstream's values move the clock
 // (see `Interval`, which is the same driver without the bucket stamp, for the
 // full rules — the epoch-aligned grid, one pulse per bucket with data and none
@@ -66,9 +71,14 @@ public:
   // "child"), so `shutdown()` shuts it down too — it may hold Listeners
   // subscribed to the Dispatcher. False for a pipeline's downstream, which
   // its builder tears down. `lateness` < 0 means "one period" (the default).
+  // `offset` (ENC-1911): the grid's declared additive offset — buckets start
+  // at `offset + k * period` (epoch ms). 0, the default, is the natural epoch
+  // alignment (a weekly bucket starts Thursday); 4 days starts it on Monday.
+  // Any value; it is reduced modulo the period (`eventtime::normalizeOffsetMs`).
   BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
              bool ownsChild = false,
-             std::chrono::milliseconds lateness = std::chrono::milliseconds(-1));
+             std::chrono::milliseconds lateness = std::chrono::milliseconds(-1),
+             std::chrono::milliseconds offset = std::chrono::milliseconds(0));
 
   // Values dropped for being older than the lateness bound.
   std::uint64_t lateDropped() const noexcept {
