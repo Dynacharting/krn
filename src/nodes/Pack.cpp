@@ -97,6 +97,13 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   if (stopping_.load(std::memory_order_acquire)) return;
   if (idx >= names_.size()) return;
 
+  // ENC-1939: a value another join is emitting makes this join downstream of
+  // it, so it flushes after that one in a batch's drain (DeliveryBatch.hpp).
+  if (const int up = DeliveryBatch::emittingRank(); up >= 0) {
+    int r = rank_.load(std::memory_order_relaxed);
+    while (r <= up && !rank_.compare_exchange_weak(r, up + 1, std::memory_order_relaxed)) {}
+  }
+
   // ENC-1292 / SPEC D1, Q6 — the declared correlation key, and the identity
   // the assembled Record is emitted under. See Aggregate::onPortValue.
   const std::string& joinKey =
@@ -236,9 +243,15 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   if (scheduleFlush) {
     // Registered outside the lock; the batch runs it on this thread when the
     // outermost fan-out returns. A Pack gone by then has nothing to send.
-    DeliveryBatch::defer([w = weak_from_this()]() {
-      if (auto self = w.lock()) self->flushPending();
-    });
+    auto w = weak_from_this();
+    DeliveryBatch::defer(
+      [w]() {
+        auto self = w.lock();
+        return self ? self->rank_.load(std::memory_order_relaxed) : 0;
+      },
+      [w]() {
+        if (auto self = w.lock()) self->flushPending();
+      });
   }
 
   if (late) {
@@ -255,7 +268,10 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
   // ENC-1280: a record belongs to the bucket it was assembled for. ENC-1760:
   // dated by the arriving field's event time.
   if (ds)
-    for (const auto& o : outs) ds->onValue(o);
+    for (const auto& o : outs) {
+      DeliveryBatch::EmitScope scope(rank_.load(std::memory_order_relaxed));
+      ds->onValue(o);
+    }
 }
 
 // ENC-1939: the batch closed — every output of the fanned-out value has
@@ -289,7 +305,10 @@ void Pack::flushPending() {
     if (!outs.empty()) ds = downstream_;
   }
   if (ds)
-    for (const auto& o : outs) ds->onValue(o);
+    for (const auto& o : outs) {
+      DeliveryBatch::EmitScope scope(rank_.load(std::memory_order_relaxed));
+      ds->onValue(o);
+    }
 }
 
 bool Pack::everyFieldIsPast(const SymState& st, std::int64_t k) const {
