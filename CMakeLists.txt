@@ -237,6 +237,7 @@ set(KRN_ENGINE_SOURCES
   src/nodes/Responder.cpp
   src/nodes/Switch.cpp
   src/nodes/Tee.cpp
+  src/nodes/DeliveryBatch.cpp
   src/nodes/TumblingWindow.cpp
   src/nodes/VectorReducer.cpp
   src/nodes/Worker.cpp

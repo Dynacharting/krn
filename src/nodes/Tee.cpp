@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "krn/nodes/Tee.hpp"
+#include "krn/nodes/DeliveryBatch.hpp"
 
 #include <functional>
 
@@ -64,6 +65,7 @@ std::function<void()> Tee::bindAtClock(const StreamValue& clock) {
   }
   if (steps.empty()) return {};
   return [steps = std::move(steps)]() {
+    DeliveryBatch batch;   // ENC-1939: one clock value fanned out is one update
     for (auto& s : steps) s();
   };
 }
@@ -82,6 +84,9 @@ void Tee::onValue(const StreamValue& sv) {
   }
 
   // Each output receives the same value, unchanged — this is the fan-out.
+  // ENC-1939: inside one batch, so a join below that every output reaches
+  // emits once, after all of them (krn/nodes/DeliveryBatch.hpp).
+  DeliveryBatch batch;
   for (const auto& o : outs) {
     if (o) o->onValue(sv);
   }
