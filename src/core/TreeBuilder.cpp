@@ -265,12 +265,17 @@ ValueShape unite(ValueShape a, const ValueShape& b) {
 }
 
 // Build-time `Let` scope, so a `Ref` resolves to the shape its binding's
-// producer emits. A binding is fed what the Let is fed (`upstream`).
+// producer emits. A binding is fed what the Let is fed (`upstream`), so in one
+// scope its shape is fixed: `walked` caches it, and each binding is walked at
+// most once per scope however many Refs read it. Without the cache, Lets whose
+// bindings each read the previous one k times cost k^n (a 2.4 KB request took
+// 37 s to build; found in ENC-1470's review).
 struct ShapeScope {
   const rapidjson::Value* bindings { nullptr };
   ValueShape              upstream;
   std::string             path;
   const ShapeScope*       parent   { nullptr };
+  mutable std::unordered_map<const rapidjson::Value*, ValueShape> walked;
 };
 
 std::string nestedRecordMessage(const std::string& packPath, const std::string& field,
@@ -327,7 +332,7 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
         const std::string name = m->name.IsString() ? m->name.GetString() : "";
         const ValueShape f = sub(m->value, upstream, path + ".fields." + name);
         if (!f.recordAt.empty() || !f.arrayAt.empty())
-          (void)0; // MUTATION: nested gate deleted
+          throw std::runtime_error(nestedRecordMessage(path, name, f));
       }
     return ValueShape{path, ""};
   }
@@ -1866,7 +1871,7 @@ BuiltChain buildForRequest(const rapidjson::Value&      requestJson,
       break;                            // mirrors the build loop: first key wins
     }
     if (!intoTerminal.arrayAt.empty())
-      (void)0; // MUTATION: array gate deleted
+      throw std::runtime_error(arrayTerminalMessage(intoTerminal.arrayAt));
   }
 
   // Collect every node so callers can keep them alive (all use weak_ptr downstream).
