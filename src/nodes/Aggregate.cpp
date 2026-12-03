@@ -33,6 +33,73 @@ Aggregate::Aggregate(std::size_t arity,
       "specs/2026-09-20-krn-join-correctness section 5 Q6)");
 }
 
+void Aggregate::Tuple::put(std::size_t port, const StreamValue& sv, std::size_t arity) {
+  if (slots.empty()) slots.resize(arity);
+  if (warm.size() != arity) warm.resize(arity, 0);
+  if (!slots[port].has_value()) ++filled;
+  slots[port] = sv.value;
+  warm[port] = sv.warm ? 1 : 0;
+}
+
+bool Aggregate::Tuple::allWarm() const {
+  for (char w : warm)
+    if (!w) return false;
+  return true;
+}
+
+// ENC-1902: every subset of the ports (2^arity of them) is a candidate.
+void Aggregate::forgetPhase(Phase& ph) const {
+  ph.known = false;
+  if (arity_ > kMaxPhaseArity) {
+    ph.candidates.clear();   // never proven: stepPhase treats it as unknown
+    return;
+  }
+  const std::size_t states = std::size_t{1} << arity_;
+  ph.candidates.assign((states + 63) / 64, 0);
+  for (std::size_t s = 0; s < states; ++s) ph.candidates[s / 64] |= std::uint64_t{1} << (s % 64);
+}
+
+std::pair<bool, bool> Aggregate::stepPhase(Phase& ph, std::size_t port,
+                                           bool realCompletes) const {
+  // Known: one candidate, which is the real state, and moves as it does.
+  if (ph.known) return {realCompletes, realCompletes};
+  // Too wide to track: never proven, so a completion is cold and any value
+  // may be a silence.
+  if (ph.candidates.empty()) return {false, true};
+  const std::size_t states = std::size_t{1} << arity_;
+  const std::size_t full   = states - 1;
+  const std::size_t bit    = std::size_t{1} << port;
+  std::vector<std::uint64_t> next(ph.candidates.size(), 0);
+  bool all = true, some = false;
+  for (std::size_t s = 0; s < states; ++s) {
+    if (!(ph.candidates[s / 64] >> (s % 64) & 1u)) continue;
+    std::size_t t = s | bit;
+    if (t == full) { some = true; t = 0; }
+    else all = false;
+    next[t / 64] |= std::uint64_t{1} << (t % 64);
+  }
+  std::size_t count = 0;
+  for (auto w : next) count += static_cast<std::size_t>(__builtin_popcountll(w));
+  if (count == 1) {
+    ph.known = true;
+    ph.candidates.clear();
+  } else {
+    ph.candidates = std::move(next);
+  }
+  return {all, some};
+}
+
+std::optional<bool> Aggregate::warmupSatisfied() const noexcept {
+  std::lock_guard<std::mutex> lk(mx_);
+  for (const auto& [key, sb] : buf_) {
+    bool barrier = false;
+    for (bool u : sb.unkeyedPort) barrier = barrier || u;
+    if (!barrier) continue;   // keyed: no state carries between keys
+    if (!sb.phase.known || sb.phase.silence) return false;
+  }
+  return true;
+}
+
 std::size_t Aggregate::keptKeys(const std::string& joinKey) const {
   std::lock_guard<std::mutex> lk(mx_);
   auto it = buf_.find(joinKey);
