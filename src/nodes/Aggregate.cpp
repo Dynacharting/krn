@@ -176,6 +176,7 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
   std::vector<ArgType> batch;
   std::shared_ptr<INode> p;
   bool late = false;
+  bool outWarm = false;   // ENC-1902: the bit every member of `batch` carries
   {
     std::lock_guard<std::mutex> lk(mx_);
     // Cap distinct symbol count to prevent unbounded map growth. Under
@@ -197,8 +198,10 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
         return;
       }
       it->second.slots.resize(arity_);
+      it->second.warm.resize(arity_, 0);
       it->second.unkeyedPort.resize(arity_, false);
       it->second.frontier.resize(arity_);
+      forgetPhase(it->second.phase);   // ENC-1902: live's barrier is unknown
     }
 
     auto& sb = it->second;
@@ -217,17 +220,19 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       if (!late) {
         // The barrier's slots still follow every value, so a join that turns
         // out to have an unkeyed input (below) starts from where it would.
-        if (!sb.slots[portIndex].has_value()) ++sb.filled;
-        sb.slots[portIndex] = sv.value;
+        sb.put(portIndex, sv, arity_);
+        // ENC-1902: the keyed path resets the barrier on its own completions,
+        // which live may make at other values; the phase must be re-proven.
+        forgetPhase(sb.phase);
         if (!sb.frontier[portIndex] || bucket > *sb.frontier[portIndex])
           sb.frontier[portIndex] = bucket;                    // ENC-1851
         auto& t = sb.byKey[bucket];
-        if (t.slots.empty()) t.slots.resize(arity_);
-        if (!t.slots[portIndex].has_value()) ++t.filled;
-        t.slots[portIndex] = sv.value;
+        t.put(portIndex, sv, arity_);
         if (t.filled == arity_) {
           batch.reserve(arity_);
           for (std::size_t i = 0; i < arity_; ++i) batch.push_back(*t.slots[i]);
+          // ENC-1902: the tuple for one key holds only that key's values.
+          outWarm = t.allWarm();
           p = parent_;
           // An emitted tuple's values are consumed by the barrier too, as
           // they were before ENC-1847, so an input that later turns unkeyed
@@ -249,10 +254,18 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // An input whose latest value carries no bucket key: the barrier,
       // exactly as before ENC-1847. Such a join's output is not reliably
       // keyed (it reports no keys), so there is no fill for it to match.
-      if (!sb.slots[portIndex].has_value()) ++sb.filled;
-      sb.slots[portIndex] = sv.value;        // last-value-wins within the tuple
+      sb.put(portIndex, sv, arity_);         // last-value-wins within the tuple
 
-      if (sb.filled < arity_) return;        // tuple not complete yet
+      // ENC-1902: move the candidate barrier states with the real one.
+      const bool completes = sb.filled == arity_;
+      const auto [everyCandidate, someCandidate] = stepPhase(sb.phase, portIndex, completes);
+      if (!completes) {
+        // Live may have completed here: a silence, marked on the next tuple.
+        if (someCandidate) sb.phase.silence = true;
+        return;                              // tuple not complete yet
+      }
+      outWarm = everyCandidate && sb.allWarm() && !sb.phase.silence;
+      sb.phase.silence = false;
 
       // Complete. Emit in DECLARED PORT ORDER, then reset the barrier.
       batch.reserve(arity_);
@@ -288,8 +301,9 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       // streamKey under `by:"none"`, where `sv.symbol` is whichever side
       // happened to arrive second and is therefore a race.
       // ENC-1760: and under `sv`'s event time, by the same rule.
+      // ENC-1902: and with the tuple's warm bit (see the header).
       p->onValue(StreamValue{ joinKey, std::move(v), sv.bucketStartMs,
-                              sv.eventTimeNs });
+                              sv.eventTimeNs, 0, {}, outWarm });
     }
   }
 }
