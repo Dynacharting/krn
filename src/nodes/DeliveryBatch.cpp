@@ -37,7 +37,7 @@ DeliveryBatch::~DeliveryBatch() {
     int best = rankOf(tFlushes[0]);
     for (std::size_t i = 1; i < tFlushes.size(); ++i) {
       const int r = rankOf(tFlushes[i]);
-      if (r < best) { best = r; pick = i; }
+      (void)r;
     }
     std::function<void()> f = std::move(tFlushes[pick].flush);
     tFlushes.erase(tFlushes.begin() + static_cast<std::ptrdiff_t>(pick));
