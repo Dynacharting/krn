@@ -555,32 +555,32 @@ void AtomicStore::declareLookback(const std::string& streamKey, const std::strin
     for (const auto& [owner, gate] : _gates) gates.push_back(gate);
   }
   for (const auto& gate : gates) gate(streamKey, field);
-  [&] {
-  WriterQueueTicket ticket(_writersQueued);
-  std::unique_lock lock(_mutex);
-  ticket.release();
-  auto& live = _lookbacks[streamKey][field];
-  live.push_back(Decl{lookbackNs, std::move(floor)});   // one reference (ENC-1870)
-  const std::int64_t declared = widestOf(live);
-  AsOfRetention kept = retentionOf(live);
-  _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
-  auto skIt = _data.find(streamKey);
-  if (skIt == _data.end()) return;
-  auto it = skIt->second.find(field);
-  if (it == skIt->second.end()) return;
-  Slot& s = it->second;
-  if (s.lookbackNs < 0) {
-    // An existing value becomes the base, in force until a timed version
-    // (its event time was never kept — the documented mid-stream limit).
-    s.versions.clear();
-    s.versions.emplace_back(s.valueEventNs != 0 ? s.valueEventNs : kUntimed, s.value);
-    // Whatever preceded it was never kept: a reader asking for an earlier
-    // time gets this oldest kept version, as after pruning.
-    s.pruned = s.valueEventNs != 0;
-  }
-  // A new declaration only keeps more (its cutoff joins the minimum).
-  s.lookbackNs = declared;
-  s.retention  = std::move(kept);
+  [&] {   // under the lock; the hook below runs after it is released
+    WriterQueueTicket ticket(_writersQueued);
+    std::unique_lock lock(_mutex);
+    ticket.release();
+    auto& live = _lookbacks[streamKey][field];
+    live.push_back(Decl{lookbackNs, std::move(floor)});   // one reference (ENC-1870)
+    const std::int64_t declared = widestOf(live);
+    AsOfRetention kept = retentionOf(live);
+    _lookbackGen.fetch_add(1, std::memory_order_acq_rel);   // ENC-1842
+    auto skIt = _data.find(streamKey);
+    if (skIt == _data.end()) return;
+    auto it = skIt->second.find(field);
+    if (it == skIt->second.end()) return;
+    Slot& s = it->second;
+    if (s.lookbackNs < 0) {
+      // An existing value becomes the base, in force until a timed version
+      // (its event time was never kept — the documented mid-stream limit).
+      s.versions.clear();
+      s.versions.emplace_back(s.valueEventNs != 0 ? s.valueEventNs : kUntimed, s.value);
+      // Whatever preceded it was never kept: a reader asking for an earlier
+      // time gets this oldest kept version, as after pruning.
+      s.pruned = s.valueEventNs != 0;
+    }
+    // A new declaration only keeps more (its cutoff joins the minimum).
+    s.lookbackNs = declared;
+    s.retention  = std::move(kept);
   }();
   // ENC-1920: outside the lock, before the declarer's first read.
   fireReadDeclared(streamKey, field);

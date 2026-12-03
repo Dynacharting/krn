@@ -562,7 +562,13 @@ private:
   struct TypeCount {
     std::uint64_t records{0};
     std::int64_t  firstNs{0};
+    std::int64_t  newestNs{0};   // ENC-1920: the newest event time ingested
   };
+  // ENC-1920: the store's read-declared hook. Asks every cached registry
+  // computer whose event type this stream has ingested to answer the key
+  // (`IEventComputer::onLateRead`) and sets the key's warmth from the
+  // answers. Never throws.
+  void answerLateRead(const std::string& symbol, const std::string& field);
   struct KeyWarm {
     std::optional<std::int64_t> warmSinceNs;
   };
@@ -579,7 +585,7 @@ private:
   // destructor never has to touch a store that may already be gone. The gate
   // is never removed: a dead one stays in the store, inert. Like every other
   // use of a Dispatcher, a build must not overlap its destruction.
-  struct GateSelf { const Dispatcher* d; };
+  struct GateSelf { Dispatcher* d; };   // ENC-1920: the read hook too
   std::shared_ptr<GateSelf> _gateSelf;
 
   // Per-type cache of computers built from EventComputerRegistry. Populated
