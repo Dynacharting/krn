@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
 // Node types
 #include "krn/nodes/Listener.hpp"
@@ -392,12 +393,8 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
     s.upstream = upstream;
     s.path     = path;
     s.parent   = scope;
-    // A binding no Ref reads is never built, but its shape is still checked:
-    // a nested Record is refused wherever it is written.
-    if (s.bindings)
-      for (auto m = s.bindings->MemberBegin(); m != s.bindings->MemberEnd(); ++m)
-        sub(m->value, upstream,
-            path + ".bindings." + (m->name.IsString() ? m->name.GetString() : ""));
+    // Bindings are walked only through the Refs that read them: a binding no
+    // Ref reads is never built (see the Let builder), so it never emits.
     return spec.HasMember("body") ? sub(spec["body"], upstream, path + ".body", &s)
                                   : ValueShape{};
   }
@@ -408,15 +405,26 @@ ValueShape shapeInto(const rapidjson::Value& spec, const ValueShape& upstream,
     const std::string name = strOr(spec, "name", "");
     for (const ShapeScope* s = scope; s && !name.empty(); s = s->parent) {
       if (!s->bindings || !s->bindings->HasMember(name.c_str())) continue;
-      return shapeInto((*s->bindings)[name.c_str()], s->upstream, s->parent,
-                       s->path + ".bindings." + name, depth + 1);
+      const rapidjson::Value* producer = &(*s->bindings)[name.c_str()];
+      auto hit = s->walked.find(producer);
+      if (hit != s->walked.end()) return hit->second;
+      ValueShape out = shapeInto(*producer, s->upstream, s->parent,
+                                 s->path + ".bindings." + name, depth + 1);
+      s->walked.emplace(producer, out);
+      return out;
     }
     return {};
   }
 
+  // A Listener forwards whatever reaches it AND emits its own ticks
+  // (src/nodes/Listener.cpp `onValue`; `valueReachesAListener` relies on the
+  // same). Heading a chain, what reaches it is the scalar the walk starts
+  // from; placed after a node, that node's Record or array passes through it.
+  if (type == "Listener") return upstream;
+
   // Everything else emits a scalar, or a value only the runtime knows
-  // (Listener, AtomicAccessor, Worker, Expr, Field, VectorReducer, and every
-  // plugin type). Not refused: the walk refuses only what it is certain of.
+  // (AtomicAccessor, Worker, Expr, Field, VectorReducer, and every plugin
+  // type). Not refused: the walk refuses only what it is certain of.
   return {};
 }
 

@@ -396,6 +396,61 @@ TEST_F(RecordTerminal, ArrayValuedTerminalIsRefused) {
   })", deps_), {"ARRAY-VALUED terminal", "node.bindings.w"});
 }
 
+// A Listener after a node forwards what reaches it (Listener::onValue), so a
+// Record or an array passes THROUGH it. Found by ENC-1470's review: the walk
+// once treated every Listener as a fresh scalar, and these three built and
+// put a vector / a nested Record on the terminal.
+TEST_F(RecordTerminal, NestingPassedThroughAListenerIsRefused) {
+  expectRefused(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "pipeline":[{"type":"TumblingWindow","periodMs":1000},
+                {"type":"Listener","field":"bid"}]
+  })", deps_), {"ARRAY-VALUED terminal", "pipeline[0]"});
+
+  expectRefused(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "pipeline":[{"type":"Pack","fields":{
+      "p":{"type":"Listener","field":"lastPrice"},
+      "q":{"type":"Chain","stages":[
+        {"type":"Pack","fields":{"a":{"type":"Listener","field":"ask"},
+                                 "b":{"type":"Listener","field":"bid"}}},
+        {"type":"Listener","field":"bid"}]}}}]
+  })", deps_), {"NESTED Record", "'q'"});
+
+  expectRefused(refusalOf(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "node":{"type":"Let",
+      "bindings":{"p":{"type":"Pack","fields":{"a":{"type":"Listener","field":"ask"}}}},
+      "body":{"type":"Pack","fields":{
+        "x":{"type":"Chain","stages":[{"type":"Ref","name":"p"},
+                                      {"type":"Listener","field":"bid"}]},
+        "y":{"type":"Listener","field":"lastPrice"}}}}
+  })", deps_), {"NESTED Record", "'x'", "node.bindings.p"});
+}
+
+// Found by ENC-1470's review: the walk visited every Let binding, unread ones
+// included, with no cache, so Lets whose bindings each read the previous one
+// four times cost 4^n (n=14, 2.4 KB: 37 s). A binding no Ref reads is never
+// built, so the walk no longer visits it, and a read binding is walked once
+// per scope. At n=20 the old walk would not finish (4^20); this builds.
+TEST_F(RecordTerminal, UnreadBindingsAreNotWalkedExponentially) {
+  std::string node = R"({"type":"Listener","streamKey":"AAPL","field":"bid"})";
+  std::string open, close;
+  for (int i = 1; i <= 20; ++i) {
+    const std::string me = "b" + std::to_string(i);
+    std::string producer = R"({"type":"Listener","streamKey":"AAPL","field":"bid"})";
+    if (i > 1) {
+      const std::string ref = R"({"type":"Ref","name":"b)" + std::to_string(i - 1) + R"("})";
+      producer = R"({"type":"Tee","outputs":[)" + ref + "," + ref + "," + ref + "," + ref + "]}";
+    }
+    open += R"({"type":"Let","bindings":{")" + me + R"(":)" + producer + R"(},"body":)";
+    close += "}";
+  }
+  const std::string json = R"({"key":1,"streamKey":"AAPL","field":"lastPrice","node":)" +
+                           open + node + close + "}";
+  EXPECT_EQ(refusalOf(json.c_str(), deps_), "");
+}
+
 // CONTROLS — the narrow half. Each is the refused shape made flat, and builds.
 TEST_F(RecordTerminal, FlatShapesBesideTheRefusalsStillBuild) {
   // A Pack field that BUILDS a Record and reduces it to a scalar is flat.
