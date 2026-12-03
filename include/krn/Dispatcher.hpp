@@ -317,8 +317,13 @@ public:
   // child, pool-less) therefore declares its read outside every compute and
   // is answered by `IEventComputer::onLateRead` before its first read,
   // whether or not another request reads the key; and a Listener it builds is
-  // reached from the next tick's pushes on, the raw fan-out's rule. Anywhere
-  // else the call delivers at once.
+  // reached from the next tick's pushes on, the raw fan-out's rule. A node
+  // that pulls a key on receiving the push reads every computer's write of
+  // the tick, not only the writes of the computers that ran before the
+  // pusher. If a computer throws, the pushes already made are still delivered
+  // before the exception propagates. Anywhere else the call delivers at once
+  // (and a reader it builds is answered synchronously inside it — see
+  // `IEventComputer::onLateRead`).
   void notifyListeners(const std::string& symbol,
                        const std::string& field,
                        double value);
