@@ -15,6 +15,7 @@
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
+#include "krn/nodes/Aggregate.hpp"
 #include "krn/nodes/EventTimeGrid.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/Worker.hpp"
@@ -101,12 +102,11 @@ struct Walk {
   // warm-up. ENC-1839: such a node must carry the warm/cold flag
   // (`tracksWarmth`); the ones that do may chain freely, because the bit on
   // each value says whether it was built from warm inputs.
-  struct Placed { std::string type, path; };
+  // `carriesSilence` (ENC-1902): it declares `tracksWarmth` and `reportsWarmup`.
+  struct Placed { std::string type, path; bool carriesSilence{false}; };
   std::vector<Placed> historyNodes;
   std::vector<Placed> lazyNodes;
   std::vector<Placed> valueDroppers;   // ENC-1839: FillDeclaration::dropsByValue
-  // ENC-1902: lazy builders and droppers that carry silence ("path\x1ftype").
-  std::set<std::string> silenceCarriers;
 
   void refuse(std::string culprit, std::string path, std::string reason) {
     out.refusals.push_back(
@@ -278,10 +278,9 @@ struct Walk {
              "(FillDeclaration::tracksWarmth, StreamValue::warm), so a value it "
              "built from cold inputs could be filled as warm (chart-fill SPEC D-p, "
              "M4, ENC-1839)");
-    if (d.buildsLazily) lazyNodes.push_back({type, path});
-    if (d.dropsByValue) valueDroppers.push_back({type, path});
-    if ((d.buildsLazily || d.dropsByValue) && d.tracksWarmth && d.reportsWarmup)
-      silenceCarriers.insert(path + "\x1f" + type);
+    const bool carries = d.tracksWarmth && d.reportsWarmup;
+    if (d.buildsLazily) lazyNodes.push_back({type, path, carries});
+    if (d.dropsByValue) valueDroppers.push_back({type, path, carries});
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) {
       readKeys.insert(k);
@@ -400,7 +399,7 @@ struct Walk {
     if (!historyNodes.empty()) {
       auto requireSilenceCarried = [&](const std::vector<Placed>& nodes, const char* what) {
         for (const auto& n : nodes)
-          if (!silenceCarriers.contains(n.path + "\x1f" + n.type))
+          if (!n.carriesSilence)
             refuse("node type '" + n.type + "'", n.path,
                    std::string("it ") + what + " and this tree holds history (" +
                    historyNodes.front().type + " at " + historyNodes.front().path +
@@ -483,11 +482,16 @@ FillAnalysis analyzeFill(const rapidjson::Value& request, const util::Config& cf
 //                              TRACKS WARMTH: a record is warm iff every joined
 //                              value is.
 //   AtomicAccessor             (above) TRACKS WARMTH: its clock's bit.
-//   Aggregate                  NOT REPLAYABLE (interim, ENC-1839): its tuple
-//                              barrier resets on every completion, so a replay
-//                              can stay out of phase with live for good, and
-//                              no local signal shows when they agree.
-//   GroupSplit, SymbolSplit    0, and BUILD LAZILY (see `finish`).
+//   Aggregate                  REPORTS, TRACKS WARMTH (ENC-1902): a barrier
+//                              completion is warm once its phase is proven
+//                              from the data; a keyed tuple iff its values
+//                              are. More than `kMaxPhaseArity` inputs: NOT
+//                              REPLAYABLE.
+//   GroupSplit, SymbolSplit    0, BUILD LAZILY, REPORTS (its children's own
+//                              ledgers, and a child built after the ledger
+//                              was read), TRACKS WARMTH (ENC-1902).
+//   Filter, Switch             0, DROP BY VALUE, REPORTS (a cold silence not
+//                              yet marked), TRACKS WARMTH (ENC-1902).
 //   everything else            0: stateless, or pure wiring.
 void registerBuiltinFillDeclarations() {
   NodeTypeRegistry::declareFill("Listener",
@@ -517,23 +521,39 @@ void registerBuiltinFillDeclarations() {
   }
   NodeTypeRegistry::declareFill("Pack",
       FillDeclaration::replayableReportingWarmup().trackingWarmth());
-  NodeTypeRegistry::declareFill("Aggregate", FillDeclaration::notReplayable(
-      "its tuple barrier resets on every completion, so a replay can stay out "
-      "of phase with live indefinitely and nothing shows when they agree; "
-      "refused until the warm/cold flag covers its barrier (ENC-1839, second "
-      "slice)"));
+  // ENC-1902: the barrier's phase is proven from the data (Aggregate.hpp);
+  // a keyed tuple is warm iff its values are. Wider than the phase tracker
+  // covers, it is refused, never approximated.
+  NodeTypeRegistry::declareFill("Aggregate",
+      [](const rapidjson::Value& v, const util::Config&) {
+        std::size_t arity = 0;
+        if (auto it = v.FindMember("inputs"); it != v.MemberEnd() && it->value.IsArray())
+          arity = it->value.Size();
+        if (auto it = v.FindMember("arity"); it != v.MemberEnd() && it->value.IsUint())
+          arity = std::max<std::size_t>(arity, it->value.GetUint());
+        if (arity > Aggregate::kMaxPhaseArity)
+          return FillDeclaration::notReplayable(
+              "it joins " + std::to_string(arity) + " inputs, and its tuple "
+              "barrier's phase is tracked for at most " +
+              std::to_string(Aggregate::kMaxPhaseArity) + " (ENC-1902), so a "
+              "replay could not tell when it pairs values as live does");
+        return FillDeclaration::replayableReportingWarmup().trackingWarmth();
+      });
 
+  // ENC-1902: a child is built inside the replay; the split reports its
+  // child's own ledger, and any child built after the ledger was read.
   for (const char* t : {"GroupSplit", "SymbolSplit"}) {
-    auto d = FillDeclaration::replayableWith();
+    auto d = FillDeclaration::replayableReportingWarmup().trackingWarmth();
     d.buildsLazily = true;
     NodeTypeRegistry::declareFill(t, d);
   }
   for (const char* t : {"VectorReducer", "Field", "Expr", "Tee", "Chain", "Ref", "Let"})
     NodeTypeRegistry::declareFill(t, FillDeclaration::replayableWith());
-  // ENC-1839: they decide by the value, so a cold one can be dropped where
-  // live keeps it, with no mark left (refused alongside history; see finish).
+  // ENC-1839, ENC-1902: they decide by the value, so a cold one can be
+  // dropped where live keeps it. They mark the silence on the next value
+  // they pass, and report it until then (Filter.hpp, Switch.hpp).
   for (const char* t : {"Filter", "Switch"}) {
-    auto d = FillDeclaration::replayableWith();
+    auto d = FillDeclaration::replayableReportingWarmup().trackingWarmth();
     d.dropsByValue = true;
     NodeTypeRegistry::declareFill(t, d);
   }
