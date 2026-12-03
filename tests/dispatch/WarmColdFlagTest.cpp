@@ -32,7 +32,10 @@
 #include "krn/engine/FieldSource.hpp"
 #include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
+#include "krn/Expr.hpp"
+#include "krn/nodes/Filter.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/nodes/Switch.hpp"
 #include "krn/util/Config.hpp"
 
 #include <gtest/gtest.h>
@@ -500,16 +503,10 @@ const std::string kPositive = R"({"op":"gt","args":[{"ref":"value"},0]})";
 
 } // namespace
 
-// SHAPE 3, Filter. The silence a cold value leaves when it is dropped:
-// Worker → Filter(value > 0) → 1-minute window → mean. The unwidened fill
-// starts at p, so its Worker's cold partial means are all 0 and dropped,
-// while live's (whose window still reaches before p) are positive and pass —
-// up to the second before the Worker warms. From q both pass the same warm
-// values, in the SAME minute bucket. Without the mark that bucket holds only
-// warm values, is judged warm, and lacks live's earlier ones; with it, the
-// first value passed after the cold drops goes out cold and the bucket is
-// cold. Widened past the Worker's warm-up, the fill is exact.
-TEST_F(WarmColdFlag, FilterAfterAWarmingWorkerMarksItsSilence) {
+// SHAPE 3, Filter in a tree that holds history: Worker → Filter(value > 0)
+// → 1-minute window → mean. The unwidened fill's Worker is cold and its
+// values are dropped where live's pass; widened past its warm-up, exact.
+TEST_F(WarmColdFlag, FilterBetweenAWorkerAndAWindowFillsExactly) {
   const std::int64_t x0s = 33 * 60;   // a minute boundary
   const std::int64_t p = x0s - 60, q = x0s + 940;
   const auto ts = every(1'000, 3'600);
@@ -518,23 +515,11 @@ TEST_F(WarmColdFlag, FilterAfterAWarmingWorkerMarksItsSilence) {
   const auto v = fillAndLive(tree, ts, x0s * 1'000, 300'000, stepPx(p, q));
   expectExact(v, x0s * 1'000);
   expectFirstAttemptColdAndWrong(v, x0s * 1'000);
-  // The bucket the review's shape gets wrong: [x0 + 900 s, x0 + 960 s) holds
-  // live's value at q - 2 and the warm values from q. The unwidened fill's
-  // view of it is cold — the mark, not any value in it, made it so.
-  const std::int64_t at = kT0Ms + (x0s + 900) * 1'000;
-  bool sawIt = false;
-  for (const Out& o : v.first.outs)
-    if (o.at() == at) {
-      sawIt = true;
-      EXPECT_FALSE(o.warm) << "the bucket after a cold drop was judged warm";
-    }
-  EXPECT_TRUE(sawIt);
 }
 
-// The same for a Switch: a cold value routed away leaves a silence on the
-// branch live would have routed it to. One case (value > 0 → case 0); a
-// value <= 0 selects index 1, which has no case and no default: dropped.
-TEST_F(WarmColdFlag, SwitchAfterAWarmingWorkerMarksItsSilence) {
+// The same for a Switch: one case (value > 0 → case 0); a value <= 0 selects
+// index 1, which has no case and no default: dropped.
+TEST_F(WarmColdFlag, SwitchBetweenAWorkerAndAWindowFillsExactly) {
   const std::int64_t x0s = 33 * 60;
   const std::int64_t p = x0s - 60, q = x0s + 940;
   const auto ts = every(1'000, 3'600);
@@ -544,6 +529,96 @@ TEST_F(WarmColdFlag, SwitchAfterAWarmingWorkerMarksItsSilence) {
   const auto v = fillAndLive(tree, ts, x0s * 1'000, 300'000, stepPx(p, q));
   expectExact(v, x0s * 1'000);
   expectFirstAttemptColdAndWrong(v, x0s * 1'000);
+}
+
+namespace {
+// Tee{raw value, Chain[Worker, <dropper>]} → Worker(mean): the last Worker
+// takes the raw values (always warm) and whatever the dropper passes.
+std::string teeIntoWorker(const std::string& dropper) {
+  return req(R"([{"type":"Tee","outputs":[{"type":"Expr","expr":{"ref":"value"}},
+      {"type":"Chain","stages":[)" + kWorker + "," + dropper + "]}]}," + kWorker + "]");
+}
+const std::string kSwitchPositive =
+    R"({"type":"Switch","select":{"op":"lte","args":[{"ref":"value"},0]},
+        "cases":[{"type":"Expr","expr":{"ref":"value"}}]})";
+
+// THE SILENCE ONLY THE MARK CAN SHOW. A replay started at p: the first
+// Worker's 1000 cold means are 0 and dropped, where live's (reaching back
+// before p) are positive and pass; it warms with mean 0 (dropped by both) and
+// from q = p + 1000 both pass the same warm values. Meanwhile the last Worker
+// took 1000 raw values — all warm — so without a mark it is full and warm by
+// q, while live's window holds the first Worker's values that the replay
+// dropped. At x0 = q + 10 the ledger has nothing pending (q passed), so the
+// value passed at q, marked cold, is the only thing that keeps the last
+// Worker cold. Returns the replay from p.
+Run silenceOnlyTheMarkShows(const std::string& dropper, Verdict* v) {
+  const std::int64_t p = 2'000, q = p + 1'000, x0s = q + 10;
+  const auto ts = every(1'000, x0s + 2'000);
+  const std::string tree = teeIntoWorker(dropper);
+  *v = fillAndLive(tree, ts, x0s * 1'000, (x0s - p) * 1'000, stepPx(p, q));
+  return replay(tree, ts, p * 1'000, x0s * 1'000, stepPx(p, q));
+}
+} // namespace
+
+// Filter, with a Tee merging another branch downstream: the case the review
+// of ENC-1839 found (wrong-but-warm), now cold until widened, then exact.
+TEST_F(WarmColdFlag, FilterSilenceBesideAMergedBranchIsMarkedCold) {
+  Verdict v;
+  const ::Run fromP =
+      silenceOnlyTheMarkShows(R"({"type":"Filter","when":)" + kPositive + "}", &v);
+  const std::int64_t x0 = 3'010 * 1'000;
+  EXPECT_FALSE(warmFrom(fromP, x0)) << "a dropped cold value left the merge warm";
+  EXPECT_NE(view(fromP.outs, x0, false), view(v.live.outs, x0, false))
+      << "the replay from p equals live: this shape proves nothing";
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+TEST_F(WarmColdFlag, SwitchSilenceBesideAMergedBranchIsMarkedCold) {
+  Verdict v;
+  const ::Run fromP = silenceOnlyTheMarkShows(kSwitchPositive, &v);
+  const std::int64_t x0 = 3'010 * 1'000;
+  EXPECT_FALSE(warmFrom(fromP, x0)) << "a routed-away cold value left the merge warm";
+  EXPECT_NE(view(fromP.outs, x0, false), view(v.live.outs, x0, false));
+  expectExact(v, x0);
+  expectFirstAttemptColdAndWrong(v, x0);
+}
+
+// After the ledger has read a dropper as satisfied, a later cold drop holds
+// it unsatisfied for the rest of the replay, even once a value passes (the
+// mark may land after warm outputs of a merged branch; only the end read can
+// catch those). Before any satisfied read, a pass clears it.
+TEST_F(WarmColdFlag, ADropperHoldsTheLedgerOnceReadSatisfied) {
+  rapidjson::Document pred;
+  pred.Parse(kPositive.c_str());
+  auto sink = std::make_shared<Sink>();
+  const StreamValue coldZero{"BTC", 0.0, 0, 1 * kMsNs, 0, {}, false};
+  const StreamValue warmOne{"BTC", 1.0, 0, 2 * kMsNs, 0, {}, true};
+  {
+    Filter f(expr::compile(pred), sink);
+    f.onValue(coldZero);                       // dropped cold: pending
+    EXPECT_EQ(f.warmupSatisfied(), std::optional<bool>(false));
+    f.onValue(warmOne);                        // passed, marked cold
+    EXPECT_EQ(f.warmupSatisfied(), std::optional<bool>(true));
+    ASSERT_EQ(sink->out().size(), 1u);
+    EXPECT_FALSE(sink->out()[0].warm);
+  }
+  {
+    Filter f(expr::compile(pred), sink);
+    EXPECT_EQ(f.warmupSatisfied(), std::optional<bool>(true));   // the read
+    f.onValue(coldZero);
+    f.onValue(warmOne);
+    EXPECT_EQ(f.warmupSatisfied(), std::optional<bool>(false));
+  }
+  {
+    rapidjson::Document sel;
+    sel.Parse(R"({"op":"lte","args":[{"ref":"value"},0]})");
+    Switch s(expr::compile(sel), {sink}, nullptr);
+    EXPECT_EQ(s.warmupSatisfied(), std::optional<bool>(true));   // the read
+    s.onValue(coldZero);                       // index 1: no case, dropped
+    s.onValue(warmOne);                        // case 0, marked cold
+    EXPECT_EQ(s.warmupSatisfied(), std::optional<bool>(false));
+  }
 }
 
 // A cold value dropped with nothing passed after it can mark nothing: only

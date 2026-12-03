@@ -91,12 +91,14 @@ std::pair<bool, bool> Aggregate::stepPhase(Phase& ph, std::size_t port,
 
 std::optional<bool> Aggregate::warmupSatisfied() const noexcept {
   std::lock_guard<std::mutex> lk(mx_);
+  if (unproven_) return false;
   for (const auto& [key, sb] : buf_) {
     bool barrier = false;
     for (bool u : sb.unkeyedPort) barrier = barrier || u;
     if (!barrier) continue;   // keyed: no state carries between keys
     if (!sb.phase.known || sb.phase.silence) return false;
   }
+  answered_ = true;
   return true;
 }
 
@@ -260,8 +262,14 @@ void Aggregate::onPortValue(std::size_t portIndex, const StreamValue& sv) {
       const bool completes = sb.filled == arity_;
       const auto [everyCandidate, someCandidate] = stepPhase(sb.phase, portIndex, completes);
       if (!completes) {
-        // Live may have completed here: a silence, marked on the next tuple.
-        if (someCandidate) sb.phase.silence = true;
+        // Live may have completed here: a silence, marked on the next tuple —
+        // and after a satisfied ledger read, held for the rest of the replay
+        // (a node downstream may merge it with another branch's warm values
+        // before that tuple; see Filter.hpp).
+        if (someCandidate) {
+          sb.phase.silence = true;
+          if (answered_) unproven_ = true;
+        }
         return;                              // tuple not complete yet
       }
       outWarm = everyCandidate && sb.allWarm() && !sb.phase.silence;
