@@ -107,6 +107,12 @@ struct Walk {
   std::vector<Placed> historyNodes;
   std::vector<Placed> lazyNodes;
   std::vector<Placed> valueDroppers;   // ENC-1839: FillDeclaration::dropsByValue
+  // ENC-1920: every atomic key read by a node below a lazily built node
+  // (`buildsLazily`), with the path of its first such reader. Such a reader is
+  // built mid-replay, so a computer that writes the key must answer it
+  // (`FillDeclaration::answersLateReads`).
+  int lazyDepth { 0 };
+  std::map<std::string, std::string> lazyReads;
 
   void refuse(std::string culprit, std::string path, std::string reason) {
     out.refusals.push_back(
@@ -240,29 +246,30 @@ struct Walk {
     planned += d.depth;
   }
 
-  void node(const rapidjson::Value& spec, const std::string& type,
+  // Returns true when the node is accepted and builds its sub-nodes lazily.
+  bool node(const rapidjson::Value& spec, const std::string& type,
             const std::string& path) {
     const std::string culprit = "node type '" + type + "'";
     if (!NodeTypeRegistry::contains(type)) {
       refuse(culprit, path, "it is not a registered node type");
-      return;
+      return false;
     }
     auto fn = NodeTypeRegistry::fillDeclaration(type);
     if (!fn) {
       refuse(culprit, path,
              "it declares neither whether it is replayable nor its history "
              "depth; undeclared means unfillable (chart-fill SPEC §2.4 item 1)");
-      return;
+      return false;
     }
     FillDeclaration d;
-    if (!evaluate(fn, culprit, path, &d, spec, cfg)) return;
+    if (!evaluate(fn, culprit, path, &d, spec, cfg)) return false;
     if (!d.replayable) {
       refuse(culprit, path,
              "it declares itself not replayable" +
              (d.reason.empty() ? std::string() : ": " + d.reason));
-      return;
+      return false;
     }
-    if (!addL1Sources(d, culprit, path)) return;
+    if (!addL1Sources(d, culprit, path)) return false;
     HistoryDepth span;
     span.spanNs = d.depth.spanNs;
     planned += span;
@@ -284,8 +291,10 @@ struct Walk {
     for (const auto& s : d.streams) streams.insert(s);
     for (const auto& k : d.reads) {
       readKeys.insert(k);
+      if (lazyDepth > 0) lazyReads.emplace(k, path);   // ENC-1920
       readKey(k, path);
     }
+    return d.buildsLazily;
   }
 
   // Generic descent: any object with a string `type` is a node; every member
@@ -303,10 +312,14 @@ struct Walk {
       return;
     }
     if (!v.IsObject()) return;
+    bool lazy = false;
     if (auto t = v.FindMember("type"); t != v.MemberEnd() && t->value.IsString())
-      node(v, t->value.GetString(), path);
+      lazy = node(v, t->value.GetString(), path);
+    // ENC-1920: everything below a lazy builder is built lazily.
+    if (lazy) ++lazyDepth;
     for (auto m = v.MemberBegin(); m != v.MemberEnd(); ++m)
       visit(m->value, path + "." + m->name.GetString(), depth + 1);
+    if (lazy) --lazyDepth;
   }
 
   void computers() {
@@ -343,6 +356,30 @@ struct Walk {
                "setVersions), so a live bar that took a late tick would differ "
                "from the fill (chart-fill SPEC M6, ENC-1843)");
         continue;
+      }
+      // ENC-1920 (chart-fill SPEC D-g): a lazily built child reads one of
+      // this computer's keys, and the computer does not answer a read
+      // declared after data started flowing. Live, the child's first read
+      // finds the key only if another request happened to read it, so live
+      // != fill. Refused, never approximated.
+      if (!d.answersLateReads) {
+        const std::pair<const std::string, std::string>* hit = nullptr;
+        for (const auto& r : lazyReads) {
+          bool its = !d.outputsDeclared;   // undeclared: any key may be its
+          for (const auto& o : d.outputDepths)
+            if (o.field == r.first) its = true;
+          if (its) { hit = &r; break; }
+        }
+        if (hit) {
+          refuse(culprit, hit->second,
+                 "a lazily built node reads '" + hit->first + "', which this "
+                 "computer may write, and it does not declare that it answers a "
+                 "read declared after data started flowing "
+                 "(FillDeclaration::answersLateReads, IEventComputer::onLateRead), "
+                 "so the child's first read would depend on what other requests "
+                 "read (chart-fill SPEC D-g, ENC-1920)");
+          continue;
+        }
       }
       if (!addL1Sources(d, culprit, "")) continue;
       if (!d.outputsDeclared) {
