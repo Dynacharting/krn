@@ -219,3 +219,61 @@ TEST(PackBarsOnce, OnBucketCloseOnAStrandSendsEachReSendWhole) {
   for (const auto& [k, sends] : l.sent)
     if (k != kT0Ms) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
 }
+
+namespace {
+
+// The same bars without a Let: each field owns its window, so the request's
+// fan-out of one tick to the four windows is the fan-in's CompositeRoot, not
+// a Tee (independent review of ENC-1939, finding 1).
+std::string barsNoLetJson(const char* lateness) {
+  auto field = [&](const char* fn) {
+    return std::string(R"({"type":"Chain","stages":[{"type":"TumblingWindow","periodMs":60000)") +
+           lateness + R"(},{"type":"VectorReducer","fn":")" + fn + R"("}]})";
+  };
+  return std::string(R"({"key":1,"streamKey":"NEXO","field":"lastPrice","emit":"onBucketClose",)"
+         R"("pipeline":[{"type":"Pack","fields":{)") +
+         R"("o":)" + field("first") + R"(,"h":)" + field("max") +
+         R"(,"l":)" + field("min") + R"(,"c":)" + field("last") + R"(}}]})";
+}
+
+// A Pack below a Pack (through an Expr), every field from one Let binding.
+// The Tee reaches the outer Pack's `x` before the inner Pack's `a`, `b`
+// (review finding 2): the outer must not flush before the inner has.
+const char* kPackBelowPack =
+  R"({"key":1,"streamKey":"NEXO","field":"lastPrice","emit":"onBucketClose","pipeline":[)"
+  R"({"type":"Let","bindings":{"w":{"type":"TumblingWindow","periodMs":60000,"latenessMs":180000}},)"
+  R"("body":{"type":"Pack","fields":{)"
+  R"("x":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},)"
+  R"("y":{"type":"Chain","stages":[{"type":"Pack","fields":{)"
+    R"("a":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"max"}]},)"
+    R"("b":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}},)"
+    R"({"type":"Expr","expr":{"op":"add","args":[{"ref":"a"},{"ref":"b"}]}}]}}}}]})";
+
+std::vector<Tick> withStraggler() {
+  std::vector<Tick> live = kInOrder;
+  live.insert(live.begin() + 9, Tick{59'500, 50});
+  return live;
+}
+
+} // namespace
+
+TEST(PackBarsOnce, WithoutALetEachBarAndEachReSendIsSentOnceWhole) {
+  const auto json = barsNoLetJson(R"(,"latenessMs":180000)");
+  const auto l = run(json, withStraggler());
+  const auto f = run(json, inEventTimeOrder(withStraggler()));
+  EXPECT_EQ(l.merged(), f.merged());
+  EXPECT_EQ(l.sent.at(kT0Ms),
+            (std::vector<std::string>{"o=10,h=14,l=9,c=11", "o=10,h=50,l=9,c=50"}));
+  for (const auto& [k, sends] : l.sent)
+    if (k != kT0Ms) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
+}
+
+TEST(PackBarsOnce, APackBelowAPackFlushesAfterTheInnerOne) {
+  const auto in = run(kPackBelowPack, kInOrder);
+  for (const auto& [k, sends] : in.sent)
+    EXPECT_EQ(sends.size(), 1u) << "bar " << k << " first: " << sends.front();
+  const auto l = run(kPackBelowPack, withStraggler());
+  const auto f = run(kPackBelowPack, inEventTimeOrder(withStraggler()));
+  EXPECT_EQ(l.merged(), f.merged());
+  EXPECT_EQ(l.sent.at(kT0Ms), (std::vector<std::string>{"x=14,y=25", "x=50,y=100"}));
+}
