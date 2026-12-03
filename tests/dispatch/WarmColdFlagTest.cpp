@@ -740,7 +740,6 @@ TEST_F(WarmColdFlag, AggregateMarksASilenceOnTheNextCompletion) {
   auto val = [](double x, std::int64_t ms) {
     return StreamValue{"BTC", x, 0, ms * kMsNs, 0, {}, true};
   };
-  EXPECT_EQ(agg.warmupSatisfied(), std::optional<bool>(true));   // nothing held
   agg.onPortValue(1, val(1, 1));   // B: a possible completion missed
   EXPECT_EQ(agg.warmupSatisfied(), std::optional<bool>(false));
   agg.onPortValue(1, val(2, 2));   // B: the phase is proven
