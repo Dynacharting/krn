@@ -499,7 +499,10 @@ TEST(EventTimeWindowReplay, ALateValueThroughTumblingWindowConvergesWithTheFill)
 
   // minute 0 = {7, 10, 11, 12}, minute 1 = {20, 21}
   for (const auto& [fn, m0, m1] : {std::tuple{"count", 4.0, 2.0},
-                                   std::tuple{"sum", 40.0, 41.0}}) {
+                                   std::tuple{"sum", 40.0, 41.0},
+                                   // in event-time order the straggler is FIRST, so
+                                   // the last value is 12, not the late 7
+                                   std::tuple{"last", 12.0, 21.0}}) {
     const std::string json = windowThen(fn);
     const auto live   = runThroughResponder(json.c_str(), kLive);
     const auto replay = runThroughResponder(json.c_str(), fill);
@@ -571,7 +574,8 @@ TEST(EventTimeWindowReplay, AValuePastTheDeclaredLatenessIsDroppedNotMiscounted)
   // The straggler @5s arrives once the data is at 62s: 57s late, bound 2s.
   // minute 0 = {10, 11, 12} (no 7), minute 1 = {20, 21}
   for (const auto& [fn, m0, m1] : {std::tuple{"count", 3.0, 2.0},
-                                   std::tuple{"sum", 33.0, 41.0}}) {
+                                   std::tuple{"sum", 33.0, 41.0},
+                                   std::tuple{"last", 12.0, 21.0}}) {
     const std::string kTight = windowThen(fn, R"(,"latenessMs":2000)");
     const auto live = runThroughResponder(kTight.c_str(), kLive);
     ASSERT_EQ(live.merged.size(), 2u) << fn;
@@ -610,7 +614,8 @@ TEST(EventTimeWindowReplay, ARollupCountsAReEmittedBucketOnce) {
   live.push_back({360'000, 41});
   // The 5m bucket = {12, 21, 30}: counted twice, minute 0 would make it 4.
   // ENC-1470: reduced before the terminal (a raw array is refused).
-  for (const auto& [fn, want] : {std::pair{"count", 3.0}, std::pair{"sum", 63.0}}) {
+  for (const auto& [fn, want] : {std::pair{"count", 3.0}, std::pair{"sum", 63.0},
+                                  std::pair{"first", 12.0}, std::pair{"last", 30.0}}) {
     const std::string kRollup = std::string(R"({
       "key":1,"streamKey":"BTC","field":"px",
       "pipeline":[{"type":"TumblingWindow","periodMs":60000},
