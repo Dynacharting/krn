@@ -249,9 +249,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   only the fields a tree reads, so a raw-only tree waits for no TA warm-up; an
   `AtomicAccessor` sample of a computer's key takes that key's warmth, a raw key is warm
   (`Dispatcher::derivedWarmAt`, fed by `ComputeContext::setAt`/`setVersions`). A node type that holds history must declare
-  `FillDeclaration::tracksWarmth` or the fill walk refuses it; GroupSplit over history,
-  `Aggregate`, and a value-dropping node (`dropsByValue`: Filter, Switch) in a tree that
-  holds history are still refused. Pinned by `tests/dispatch/WarmColdFlagTest.cpp`.
+  `FillDeclaration::tracksWarmth` or the fill walk refuses it. **Silence** (ENC-1902): a
+  value a node does NOT emit carries no bit, so the nodes that can be silent where live
+  is not mark it. A Filter or Switch that drops a cold value sends its next passed value
+  (per branch) cold. An `Aggregate` proves its barrier's phase from the data (every
+  state live could be in; a cold value forgets it) and is cold until then. A GroupSplit
+  records each child into a ledger of its own. All of them report through
+  `warmupSatisfied()`, and once read as satisfied a later silence holds it false. So the
+  region evaluator reads the `WarmupLedger` at x0 **and again after the replay's last
+  record** (`krn/engine/Fillability.hpp`). A plugin lazy builder or dropper beside
+  history must declare `tracksWarmth` and `reportsWarmup`, or it is refused. Pinned by
+  `tests/dispatch/WarmColdFlagTest.cpp`.
 - **Derived-builtin key shape — `atomicKeyNamespaceByField` (ENC-1008).** `Dispatcher::computeAndStoreAtomics` stores FunctionMap builtins (`mean`, `sum`, `stddev`, … — 56 names) under the **bare** function name by default. That is a single per-symbol slot shared by every field, so two fields of one symbol both driving `mean` overwrite each other and one value is silently lost. Setting `atomicKeyNamespaceByField = true` stores them as `<field>.<fn>` (`lastPrice.mean`) so each source field keeps its own. **Default off**, because the key is a client-supplied wire string — `field` in a WS subscribe is read verbatim by `TreeBuilder` for both `Listener` and `AtomicAccessor` — with no version negotiation. Flipping it breaks an `AtomicAccessor` bound to a bare builtin name — loudly for the 53 names nothing else writes, and **silently for `mean`/`median`/`spread`**, which `MarketTickComputer` also writes over price history and which therefore keep resolving to a *different* value. Listener **push is unchanged** in both states, and outbound WS frames carry no key string at all. Both states are pinned by `tests/dispatch/AtomicKeyNamespaceTest.cpp`; the migration checklist is in krn-common's [`docs/atomic-keys.md`](https://github.com/Dynacharting/krn-common/blob/main/docs/atomic-keys.md#derived-atomic-key-shape--atomickeynamespacebyfield-enc-1008).
 
 ## Configuration
