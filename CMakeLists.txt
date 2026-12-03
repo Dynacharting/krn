@@ -237,6 +237,7 @@ set(KRN_ENGINE_SOURCES
   src/nodes/Responder.cpp
   src/nodes/Switch.cpp
   src/nodes/Tee.cpp
+  src/nodes/DeliveryBatch.cpp
   src/nodes/TumblingWindow.cpp
   src/nodes/VectorReducer.cpp
   src/nodes/Worker.cpp
@@ -505,6 +506,7 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/ReSentBucketReplayTest.cpp
     tests/dispatch/BucketTimeReFireSampleTest.cpp
     tests/dispatch/JoinReSentBucketTest.cpp
+    tests/dispatch/PackBarsOnceTest.cpp
     tests/dispatch/HistoryBoundByLatenessTest.cpp
     tests/dispatch/RollupLatenessTest.cpp
     tests/dispatch/TimerThroughTeeTest.cpp
