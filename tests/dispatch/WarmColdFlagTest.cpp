@@ -33,6 +33,7 @@
 #include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/Expr.hpp"
+#include "krn/nodes/Aggregate.hpp"
 #include "krn/nodes/Filter.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/nodes/Switch.hpp"
@@ -726,6 +727,34 @@ TEST_F(WarmColdFlag, AColdValueDroppedBeforeAnAggregateForgetsItsPhase) {
         return (i == S + 3 || i == S + 5 || i == S + 7) ? 0.0 : 10.0;
       }));
   expectNoWarmGuess(v, (S + 2'400) * 1'000);
+}
+
+// The barrier's rules, on the node itself. From an unknown start: B is a
+// silence (live, had it A filled, completed here); B again proves the phase
+// ("B filled"); A completes — on warm values, every candidate completing, but
+// it carries the silence, so it goes out cold. The next tuple is warm. Before
+// the phase is proven nothing is warm, and the ledger answers accordingly.
+TEST_F(WarmColdFlag, AggregateMarksASilenceOnTheNextCompletion) {
+  auto sink = std::make_shared<Sink>();
+  Aggregate agg(2, sink);
+  auto val = [](double x, std::int64_t ms) {
+    return StreamValue{"BTC", x, 0, ms * kMsNs, 0, {}, true};
+  };
+  EXPECT_EQ(agg.warmupSatisfied(), std::optional<bool>(true));   // nothing held
+  agg.onPortValue(1, val(1, 1));   // B: a possible completion missed
+  EXPECT_EQ(agg.warmupSatisfied(), std::optional<bool>(false));
+  agg.onPortValue(1, val(2, 2));   // B: the phase is proven
+  EXPECT_EQ(agg.warmupSatisfied(), std::optional<bool>(false));   // the silence
+  agg.onPortValue(0, val(3, 3));   // A: completes, carrying the silence
+  agg.onPortValue(1, val(4, 4));
+  agg.onPortValue(0, val(5, 5));   // completes, warm
+  EXPECT_EQ(agg.warmupSatisfied(), std::optional<bool>(true));
+  const auto outs = sink->out();
+  ASSERT_EQ(outs.size(), 4u);   // two tuples, two members each
+  EXPECT_FALSE(outs[0].warm);
+  EXPECT_FALSE(outs[1].warm);
+  EXPECT_TRUE(outs[2].warm);
+  EXPECT_TRUE(outs[3].warm);
 }
 
 // SHAPE 2, GroupSplit over a Worker (the ticket's named shape): the child is

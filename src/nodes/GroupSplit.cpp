@@ -110,7 +110,7 @@ std::shared_ptr<INode> GroupSplit::childFor(const std::string& symbol) {
         return {};
       }
       // ENC-1902: a child built after the ledger was read is unproven.
-      (void)0;
+      if (answered_.load(std::memory_order_acquire)) unproven_ = true;
       probes_[symbol] = std::move(probe);
       // ENC-1841: a clock above this split declared an as-of lookback before
       // any key's child existed; each child gets it as it is built.
