@@ -58,7 +58,7 @@ std::shared_ptr<INode> Switch::route(const StreamValue& sv, bool* markCold) {
     if (branch && slot && b == *slot) continue;
     if (!sv.warm) {
       coldSilence_[b] = 1;
-      (void)0;
+      if (answered_) unproven_ = true;   // see Filter.hpp: after a satisfied read
     }
   }
   if (branch && slot) {
