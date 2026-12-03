@@ -226,6 +226,17 @@ public:
       std::function<void(const std::string& streamKey, const std::string& field)>;
   void addLookbackGate(const void* owner, LookbackGate gate);
 
+  // ENC-1920: READ-DECLARED HOOKS. Called, outside every store lock and on
+  // the declaring thread, after `declareRead` adds a NEW key to the read set
+  // and after every `declareLookback` — i.e. before the declaring reader's
+  // first read. The Dispatcher feeding this store installs one that asks its
+  // event computers to answer the key (`IEventComputer::onLateRead`). Keyed by
+  // `owner` like the gates, never removed (the Dispatcher's goes inert when it
+  // is destroyed). A hook must not throw; one that does is not caught here.
+  using ReadDeclaredHook =
+      std::function<void(const std::string& streamKey, const std::string& field)>;
+  void addReadDeclaredHook(const void* owner, ReadDeclaredHook hook);
+
   /// ENC-1843: true while any lookback declaration is live (on any key).
   bool hasLookbacks() const;
 
@@ -520,6 +531,9 @@ private:
   // ENC-1843: lookback gates by owner. Under `_gatesMutex`.
   std::mutex _gatesMutex;
   std::vector<std::pair<const void*, LookbackGate>> _gates;
+  // ENC-1920: read-declared hooks by owner. Under `_gatesMutex`.
+  std::vector<std::pair<const void*, ReadDeclaredHook>> _readHooks;
+  void fireReadDeclared(const std::string& streamKey, const std::string& field);
 
   // ENC-1627. Guarded by `_readsMutex` until `_readsSealed`; immutable after.
   mutable std::mutex _readsMutex;
