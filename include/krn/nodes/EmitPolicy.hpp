@@ -17,6 +17,8 @@ namespace krn {
 //                                     every field has its new value
 //                                     (ENC-1988, revising D13's per-field
 //                                     emission; krn/nodes/DeliveryBatch.hpp).
+//                                     So are fields that separate Listeners
+//                                     take from ONE input tick (ENC-1996).
 //   "onBucketClose"  (OnBucketClose) — a Pack emits a record for a bucket
 //                                     only once every field's latest value
 //                                     carries that same bucket's
