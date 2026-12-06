@@ -215,13 +215,13 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
 
       // ENC-1939: inside a fan-out's batch (krn/nodes/DeliveryBatch.hpp) the
       // other outputs of the same upstream value have not arrived yet, so a
-      // record assembled now would be part-updated. Under onBucketClose, mark
-      // what changed and emit each changed record ONCE, when the fan-out has
-      // delivered to all of its outputs. Outside a batch nothing else is
-      // coming: emit now. onUpdate is combineLatest and emits per field
-      // arrival, fan-out or not (ENC-1720, manifest-view-plan D13).
-      if (!changed.empty() && emit_ == EmitPolicy::OnBucketClose &&
-          DeliveryBatch::open() && !weak_from_this().expired()) {
+      // record assembled now would be part-updated. Mark what changed and emit
+      // each changed record ONCE, when the fan-out has delivered to all of its
+      // outputs. Outside a batch nothing else is coming: emit now. ENC-1988:
+      // this holds under BOTH policies — onUpdate is still combineLatest, but
+      // one fanned-out value is one update, so it sends one copy per changed
+      // record per value, never one per field (revises ENC-1720 / D13).
+      if (!changed.empty() && DeliveryBatch::open() && !weak_from_this().expired()) {
         for (const auto& [k, et] : changed) {
           if (k) st.pendingKeyed[*k] = et;   // the latest arrival's time
           else   st.pendingLatest = et;
@@ -275,9 +275,8 @@ void Pack::onPortValue(std::size_t idx, const StreamValue& sv) {
 }
 
 // ENC-1939: the batch closed — every output of the fanned-out value has
-// arrived. Each changed record goes out once, in key order. (Only onBucketClose
-// defers, so only keyed records are ever pending; the unkeyed branch is kept so
-// the flush stays complete for whatever `changed` can hold.)
+// arrived. Each changed record goes out once: the keyed ones in key order, then
+// the latest record under no key (onUpdate fed by an unkeyed source, ENC-1988).
 void Pack::flushPending() {
   if (stopping_.load(std::memory_order_acquire)) return;
   std::vector<StreamValue> outs;
