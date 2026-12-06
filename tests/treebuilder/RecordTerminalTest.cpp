@@ -607,18 +607,23 @@ void expectTrueBars(TwoBuckets& r) {
       << "the first bucket completes the Pack exactly once";
 }
 
+// ENC-1988: the default (onUpdate) sends bucket B's bar ONCE, whole — never a
+// part-updated copy first. Reverting the fix sends four, the first three torn.
 TEST_F(RecordTerminalOhlc, OhlcPackTerminalEmitsOneBarPerBucketWithTheBucketEpoch) {
   TwoBuckets r;
   drive(kOhlcRequest, r);
   ASSERT_TRUE(r.ok);
   expectTrueBars(r);
   EXPECT_EQ(r.byBucket[r.bucketB].size(), kRecordsPerLaterBucket)
-      << "Pack's combineLatest emission per later bucket changed — see the "
-         "comment above kOhlcRequest";
+      << "one window emission fanned out to four fields must be ONE onUpdate "
+         "record (ENC-1988) — see the comment above kOhlcRequest";
+  for (const auto& rec : r.byBucket[r.bucketB])
+    expectRecord(rec, {{"o", 10.0}, {"h", 12.0}, {"l", 8.0}, {"c", 11.0}},
+                 "every bar B sent (no part-updated copy)");
 }
 
 // ENC-1720 / SPEC D13: `emit:"onUpdate"` spelled out is the default — the
-// same four records per later bucket, the same last-record bar.
+// same one record per bucket (ENC-1988), the same bar.
 TEST_F(RecordTerminalOhlc, ExplicitOnUpdateIsTheDefaultEmission) {
   TwoBuckets r;
   drive(ohlcRequestWithEmit("onUpdate"), r);
@@ -626,6 +631,63 @@ TEST_F(RecordTerminalOhlc, ExplicitOnUpdateIsTheDefaultEmission) {
   expectTrueBars(r);
   EXPECT_EQ(r.byBucket[r.bucketB].size(), kRecordsPerLaterBucket)
       << "explicit onUpdate must behave exactly as an omitted policy";
+}
+
+// ENC-1988 (3): a change that moves ONE field still emits exactly once. The
+// two fields here are separate Listeners, no fan-out between them, so each
+// tick that carries one of them is one update to one field.
+TEST_F(RecordTerminal, OnUpdateSingleFieldChangeEmitsExactlyOnce) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
+    "key":1,"streamKey":"AAPL","field":"lastPrice",
+    "node":{"type":"Pack","fields":{
+        "ask":{"type":"Listener","streamKey":"AAPL","field":"ask"},
+        "bid":{"type":"Listener","streamKey":"AAPL","field":"bid"}}}
+  })", sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  tick("AAPL", {{"bid", 1000.00}, {"ask", 1000.02}});
+  pool_->drain();
+  ASSERT_EQ(sink->records().size(), 1u);
+  tick("AAPL", {{"ask", 1000.05}});
+  pool_->drain();
+  tick("AAPL", {{"bid", 1000.01}});
+  pool_->drain();
+
+  const auto recs = sink->records();
+  ASSERT_EQ(recs.size(), 3u) << "each single-field tick must emit exactly once";
+  expectRecord(recs[1], {{"ask", 1000.05}, {"bid", 1000.00}}, "after the ask tick");
+  expectRecord(recs[2], {{"ask", 1000.05}, {"bid", 1000.01}}, "after the bid tick");
+
+  teardown(chain);
+}
+
+// ENC-1988 (1), unbucketed: one raw tick fanned out by a Let's Tee to two
+// fields is one update — one record per tick, carrying BOTH fields' post-tick
+// values. Before ENC-1988 every tick after the first sent two, the first with
+// `y` still holding the previous tick's value.
+TEST_F(RecordTerminal, OnUpdateUnbucketedFanOutEmitsOneWholeRecordPerTick) {
+  auto sink = std::make_shared<Sink>();
+  auto chain = build(R"({
+    "key":1,"streamKey":"AAPL","field":"px",
+    "node":{"type":"Let",
+      "bindings":{"p":{"type":"Listener","streamKey":"AAPL","field":"px"}},
+      "body":{"type":"Pack","fields":{
+        "x":{"type":"Ref","name":"p"},
+        "y":{"type":"Ref","name":"p"}}}}
+  })", sink);
+  ASSERT_NE(chain.head, nullptr);
+
+  for (double px : {1.0, 2.0, 3.0}) { tick("AAPL", {{"px", px}}); pool_->drain(); }
+
+  const auto recs = sink->records();
+  ASSERT_EQ(recs.size(), 3u) << "one record per tick through the fan-out";
+  expectRecord(recs[0], {{"x", 1.0}, {"y", 1.0}}, "tick 1");
+  expectRecord(recs[1], {{"x", 2.0}, {"y", 2.0}}, "tick 2");
+  expectRecord(recs[2], {{"x", 3.0}, {"y", 3.0}}, "tick 3");
+  for (const auto& s : sink->seen()) EXPECT_EQ(s.bucketStartMs, 0);
+
+  teardown(chain);
 }
 
 // ENC-1720 / SPEC D13 — THE ACCEPTANCE CASE. `emit:"onBucketClose"`: exactly

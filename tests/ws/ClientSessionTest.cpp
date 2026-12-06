@@ -1081,8 +1081,9 @@ TEST(ClientSessionTest, OhlcPackTerminalPutsTheBarAndItsEpochOnTheWire) {
 
 // ENC-1720 / SPEC specs/2026-11-30-manifest-view-plan D13 — the emit policy
 // over a real socket. Same OHLC request as above plus `"emit":"onBucketClose"`,
-// driven across TWO buckets. Under the default onUpdate the second bucket puts
-// four `update` frames on the wire, three of them torn (ENC-1700); under
+// driven across TWO buckets. Under the default onUpdate the second bucket put
+// four `update` frames on the wire, three of them torn (ENC-1700; one frame
+// since ENC-1988); under
 // onBucketClose the client must receive exactly one frame per bucket, each the
 // true bar stamped with its own bucket, and nothing more.
 TEST(ClientSessionTest, OnBucketCloseOhlcPutsExactlyOneBarPerBucketOnTheWire) {

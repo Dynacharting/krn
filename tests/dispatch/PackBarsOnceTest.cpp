@@ -178,21 +178,33 @@ TEST(PackBarsOnce, AReSentBarIsSentWholeNeverPartUpdated) {
     if (k != kT0Ms) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
 }
 
-// `onUpdate` is NOT changed (ENC-1720, manifest-view-plan D13): combineLatest,
-// one record per field arrival, so a later minute goes out four times and the
-// first copy carries the previous minute's h/l/c. That is the exact pattern
-// ENC-1939 reports from live, which `onBucketClose` cannot produce with data
-// in order — pinned here so the difference between the two stays visible.
-TEST(PackBarsOnce, OnUpdateStillEmitsPerFieldAndMergesToTheFill) {
+// `onUpdate` collapses the fan-out too (ENC-1988, revising ENC-1720 /
+// manifest-view-plan D13's per-field emission): a later minute goes out ONCE,
+// whole. Before, it went out four times and the first copy carried the
+// previous minute's h/l/c ("o=20,h=14,l=9,c=11"), the pattern ENC-1939 reported
+// from live.
+TEST(PackBarsOnce, OnUpdateSendsEachFannedOutBarOnceAndMergesToTheFill) {
   const auto json = barsJson("onUpdate");
   const auto l = run(json, kInOrder);
   const auto f = run(json, inEventTimeOrder(kInOrder));
   EXPECT_EQ(l.merged(), f.merged());
   ASSERT_EQ(l.sent.count(kT0Ms + kMinMs), 1u);
-  const auto& m1 = l.sent.at(kT0Ms + kMinMs);
-  ASSERT_EQ(m1.size(), 4u);
-  EXPECT_EQ(m1.front(), "o=20,h=14,l=9,c=11") << "o from minute 1, h/l/c from minute 0";
-  EXPECT_EQ(m1.back(), "o=20,h=25,l=18,c=22");
+  EXPECT_EQ(l.sent.at(kT0Ms + kMinMs), (std::vector<std::string>{"o=20,h=25,l=18,c=22"}));
+  for (const auto& [k, sends] : l.sent) EXPECT_EQ(sends.size(), 1u) << "bar " << k;
+}
+
+// ENC-1988 on a strand (the live shape): a straggler's re-send under onUpdate
+// goes out once, whole, as under onBucketClose.
+TEST(PackBarsOnce, OnUpdateOnAStrandSendsEachReSendWhole) {
+  std::vector<Tick> live = kInOrder;
+  live.insert(live.begin() + 9, Tick{59'500, 50});
+  const auto json = barsJson("onUpdate", R"(,"latenessMs":180000)");
+  const auto l = run(json, live, /*pooled=*/true);
+  const auto f = run(json, inEventTimeOrder(live));
+  EXPECT_EQ(l.merged(), f.merged());
+  ASSERT_EQ(l.sent.count(kT0Ms), 1u);
+  EXPECT_EQ(l.sent.at(kT0Ms),
+            (std::vector<std::string>{"o=10,h=14,l=9,c=11", "o=10,h=50,l=9,c=50"}));
 }
 
 // The straggler under `onUpdate` still merges to the fill.
