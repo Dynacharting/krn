@@ -2,6 +2,7 @@
 
 #include <limits>
 #include "krn/engine/JsonFieldSource.hpp"
+#include "krn/nodes/DeliveryBatch.hpp"
 #include "krn/util/Logger.hpp"
 
 #include <algorithm>
@@ -325,6 +326,13 @@ void Dispatcher::ingest(const std::string& symbol,
                         const std::string& eventType,
                         const engine::FieldSource& fields,
                         std::int64_t eventTimeNs) {
+  // ENC-1996: one tick is one update to every request DAG it reaches. Every
+  // Listener delivery below (computer pushes, builtins, raw fields) is
+  // collected per strand and posted as ONE task under a DeliveryBatch when
+  // this returns, so a join fed by two Listeners of one tick (Pack{ask, bid})
+  // emits once, whole (krn/nodes/DeliveryBatch.hpp).
+  TickDelivery tickDelivery;
+
   // ENC-1007: publish the RAW injected fields into the AtomicStore before
   // anything derived runs.
   //
