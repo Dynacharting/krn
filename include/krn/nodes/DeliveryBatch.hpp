@@ -14,11 +14,11 @@ namespace krn {
 // were part-updated: under `onBucketClose` the bars kit (one window, four
 // reducers) sent a bar four times for every straggler re-send, three copies
 // mixing the bar before the straggler with the bar after it. No fill produces
-// such a record. (`onUpdate` emits per field arrival by decision — ENC-1720 —
-// and does not use the batch.)
+// such a record. Under `onUpdate` the same tick went out once per field, the
+// early copies part-updated; ENC-1988 put `onUpdate` on the batch too.
 //
 // So a fan-out opens a batch around its deliveries. A node that joins values
-// (an `onBucketClose` `Pack`) and is reached while a batch is open does not emit inline: it
+// (a `Pack`, either policy) and is reached while a batch is open does not emit inline: it
 // records which records changed and registers ONE flush, and the outermost
 // batch runs every flush (in rank order, below) when the fan-out has handed
 // the value to all of its outputs. Each changed record then goes out once,
