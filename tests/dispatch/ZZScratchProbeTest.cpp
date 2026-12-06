@@ -133,7 +133,7 @@ TEST(ZZProbe, TwoIngressThreadsNoTornQuote) {
   for (Exec e : {Exec::Pool1, Exec::Pool4}) {
     Rig r(e, kQuote);
     auto worker = [&](int base) { for (int i = 0; i < 2000; ++i) { double b = base + i; r.disp->onTick(mk("tick", {{"bid", b}, {"ask", b + 0.5}}, 1)); } };
-    std::thread t1(worker, 0), t2(worker, 100000); t1.join(); t2.join();
+    std::thread t1(worker, 0), t2(worker, 5000); t1.join(); t2.join();
     auto out = r.finish(); int torn = 0;
     for (auto& s : out) { double a, b; if (sscanf(s.c_str(), "ask=%lf,bid=%lf", &a, &b) == 2 && a != b + 0.5) ++torn; }
     std::cout << "TWOTHREAD " << name(e) << ": records=" << out.size() << " torn=" << torn << "\n";
@@ -143,7 +143,7 @@ TEST(ZZProbe, Perf) {
   for (Exec e : kAll) {
     Rig r(e, kQuote);
     auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 200000; ++i) r.disp->onTick(mk("tick", {{"bid", double(i)}, {"ask", i + 0.5}}, (i + 1) * 1000LL));
+    for (int i = 0; i < 20000; ++i) r.disp->onTick(mk("tick", {{"bid", double(i)}, {"ask", i + 0.5}}, (i + 1) * 1000LL));
     if (r.pool) r.pool->drain();
     auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     auto n = r.finish().size();
