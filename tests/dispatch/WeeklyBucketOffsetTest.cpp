@@ -84,13 +84,13 @@ std::vector<Tick> fourWeeks() {
   return t;
 }
 
-// Live: every fifth tick arrives 2.5 days late — inside the default lateness
-// (one period, a week), and late enough that some cross into the next week
-// whichever weekday the week starts on.
+// Live: every 21:00 tick arrives 2.5 days late — inside the default lateness
+// (one period, a week). Whichever weekday a week starts on, its LAST tick is a
+// 21:00 one, so each anchor sees a closed week re-fired by a straggler.
 std::vector<Tick> asLive(const std::vector<Tick>& ordered) {
   std::vector<std::pair<std::int64_t, Tick>> arrivals;
   for (std::size_t i = 0; i < ordered.size(); ++i)
-    arrivals.push_back({ordered[i].ms + (i % 5 == 4 ? 60 * kHourMs : 0), ordered[i]});
+    arrivals.push_back({ordered[i].ms + (ordered[i].ms % kDayMs == 21 * kHourMs ? 60 * kHourMs : 0), ordered[i]});
   std::stable_sort(arrivals.begin(), arrivals.end(),
                    [](const auto& a, const auto& b) { return a.first < b.first; });
   std::vector<Tick> out;
@@ -276,7 +276,8 @@ TEST(WeeklyBucketOffset, ANegativeOffsetIsTheSameGridAsItsPositiveResidue) {
 TEST(WeeklyBucketOffset, AnAnchoredWeeklyTreeConvergesLiveWithTheFill) {
   const auto fill = fourWeeks();
   const auto live = asLive(fill);
-  ASSERT_NE(live.front().ms, fill[4].ms);   // the feed really is out of order
+  ASSERT_FALSE(std::is_sorted(live.begin(), live.end(),
+                              [](const Tick& a, const Tick& b) { return a.ms < b.ms; }));
   for (const auto& [extra, offset, weekday] :
        {std::tuple{R"(,"offsetMs":345600000)", kMonday, 1},
         std::tuple{R"(,"offsetMs":259200000)", kSunday, 0},
