@@ -164,8 +164,12 @@ public:
   // event time of its latest value — always fall in ONE downstream bucket, so
   // a re-sent copy replaces its earlier view instead of landing in another
   // bucket and being counted twice.
+  // ENC-1911: `offsetNs` is this window's own grid offset (0 = epoch); the
+  // upstream grid's lattice must also be a sub-lattice of this one's, i.e. the
+  // two offsets differ by a whole number of upstream grid steps.
   static void refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
-                                     const std::string& type, const std::string& path);
+                                     const std::string& type, const std::string& path,
+                                     std::int64_t offsetNs = 0);
 
   // ENC-1853. Throws if a window upstream of the window `spec` (period
   // `periodNs`, of `type` at `path`) can re-send a bucket further back than

@@ -45,7 +45,7 @@ void writeScalar(rapidjson::Writer<rapidjson::StringBuffer>& w,
 
 } // namespace
 
-OutputKey OutputKey::eventTimeBucket(std::int64_t periodMs) {
+OutputKey OutputKey::eventTimeBucket(std::int64_t periodMs, std::int64_t offsetMs) {
   OutputKey k;
   k.name      = "time";
   k.dtype     = Dtype::Int64;
@@ -53,6 +53,7 @@ OutputKey OutputKey::eventTimeBucket(std::int64_t periodMs) {
   k.grid      = OutputKeyScalar::ofInt64(periodMs * kNsPerMs);
   k.eventTime = true;
   k.form      = Form::Full;
+  k.gridOffsetNs = offsetMs * kNsPerMs;   // ENC-1911
   return k;
 }
 
@@ -78,6 +79,13 @@ void validateOutputKey(const OutputKey& k, const std::string& where) {
     throw std::runtime_error(label + " is ORDERED and may not declare labels");
   }
   if (k.grid) checkScalar(*k.grid, k.dtype, /*mustBePositive=*/true, "grid", label);
+  // ENC-1911: a grid offset is a phase within one INT64 grid step.
+  if (k.gridOffsetNs != 0 &&
+      (!k.grid || k.grid->arm != OutputKeyScalar::Arm::Int64 || k.gridOffsetNs < 0 ||
+       k.gridOffsetNs >= k.grid->i64))
+    throw std::runtime_error(label + " declares a grid offset of " +
+                             std::to_string(k.gridOffsetNs) + ", which must lie in "
+                             "[0, grid) of an INT64 grid");
   if (k.compact) {
     checkScalar(k.compact->base, k.dtype, /*mustBePositive=*/false, "compact base", label);
     checkScalar(k.compact->step, k.dtype, /*mustBePositive=*/true, "compact step", label);

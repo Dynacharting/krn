@@ -27,6 +27,7 @@ std::string describe(const OutputKey& k) {
     s += k.grid->arm == OutputKeyScalar::Arm::Int64 ? std::to_string(k.grid->i64)
                                                     : std::to_string(k.grid->f64);
     if (k.eventTime) s += " ns";
+    if (k.gridOffsetNs != 0) s += " offset " + std::to_string(k.gridOffsetNs) + " ns";
   } else {
     s += " no grid";
   }
@@ -374,12 +375,27 @@ void KeyFlowContext::enterScope(const rapidjson::Value& bindings,
 
 void KeyFlowContext::refuseMisalignedRollup(const KeyFlowState& in, std::int64_t periodNs,
                                             const std::string& type,
-                                            const std::string& path) {
+                                            const std::string& path,
+                                            std::int64_t offsetNs) {
   if (periodNs <= 0) return;   // the builder refuses a bad period itself
   for (const auto& k : in.mayKeys) {
     if (!k.eventTime || !k.grid || k.grid->arm != OutputKeyScalar::Arm::Int64) continue;
     const std::int64_t g = k.grid->i64;
-    if (g > 0 && periodNs % g == 0) continue;
+    // ENC-1911: the width divides AND the lattices line up (every boundary of
+    // this window is a boundary of the upstream grid). Offsets are in [0, g)
+    // and [0, period), so the difference cannot overflow.
+    if (g > 0 && periodNs % g == 0 && (offsetNs - k.gridOffsetNs) % g == 0) continue;
+    if (g > 0 && periodNs % g == 0)
+      throw std::runtime_error(
+        "buildForRequest: " + type + " at " + path + " re-buckets values keyed " +
+        describe(k) + (in.declaredAt.empty() ? "" : " (declared at " + in.declaredAt + ")") +
+        " into buckets of " + std::to_string(periodNs) + " ns offset " +
+        std::to_string(offsetNs) + " ns, whose boundaries do not fall on that grid's "
+        "(the declared offsets differ by a part of one upstream bucket). An upstream "
+        "bucket is placed by the event time of its latest value, so a re-sent copy "
+        "(chart-fill SPEC D-g) could land in a different bucket than its first copy "
+        "and be counted twice. Refused rather than approximated (ENC-1911): declare "
+        "offsets that differ by a whole number of upstream buckets");
     throw std::runtime_error(
       "buildForRequest: " + type + " at " + path + " re-buckets values keyed " +
       describe(k) + (in.declaredAt.empty() ? "" : " (declared at " + in.declaredAt + ")") +

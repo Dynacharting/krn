@@ -98,10 +98,13 @@ class BucketSampler {
 public:
   // `latenessMs < 0`: no lateness handling (a late value joins the open
   // bucket). `>= 0`: the declared bound (ENC-1823).
+  // `offsetMs` (ENC-1911): the grid's declared additive offset, any value;
+  // normalized here into [0, periodMs). 0 is the natural epoch alignment.
   BucketSampler(std::int64_t periodMs, bool stampBucket,
-                std::int64_t latenessMs = -1) noexcept
-    : periodMs_(periodMs), stampBucket_(stampBucket),
-      keepsLate_(latenessMs >= 0) {
+                std::int64_t latenessMs = -1,
+                std::int64_t offsetMs = 0) noexcept
+    : periodMs_(periodMs), offsetMs_(normalizeOffsetMs(offsetMs, periodMs)),
+      stampBucket_(stampBucket), keepsLate_(latenessMs >= 0) {
     late_.latenessNs = keepsLate_ ? latenessMs * 1'000'000 : 0;
   }
 
@@ -120,11 +123,11 @@ public:
     if (stopped_) return {};   // nothing binds or fires after reset()
     // ENC-1839: the first bucket this clock sees, and every older one, is
     // cold: data before the replay's first record may have belonged to it.
-    if (!firstIdx_) firstIdx_ = bucketIndex(eventTimeNs, periodMs_);
+    if (!firstIdx_) firstIdx_ = bucketIndex(eventTimeNs, periodMs_, offsetMs_);
 
     // ENC-1823: a value in a bucket the clock has passed.
     if (keepsLate_ && clock_.started &&
-        bucketIndex(eventTimeNs, periodMs_) < clock_.bucket)
+        bucketIndex(eventTimeNs, periodMs_, offsetMs_) < clock_.bucket)
       return onLate(child, childSamplesAtClock, eventTimeNs, clockWarm, bindError,
                     droppedLate);
 
@@ -132,7 +135,7 @@ public:
     // clock value, ahead of anything it closes (they are older buckets).
     std::vector<std::function<void()>> steps = takeRefires();
     std::int64_t firstClosed = 0;
-    if (clock_.advance(eventTimeNs, periodMs_, firstClosed) > 0) {
+    if (clock_.advance(eventTimeNs, periodMs_, firstClosed, offsetMs_) > 0) {
       if (pending_) steps.push_back(std::move(pending_));
       pending_ = nullptr;
       if (keepsLate_) {
@@ -147,7 +150,7 @@ public:
     if (keepsLate_) {
       late_.observe(eventTimeNs);
       // Forget every closed bucket that can no longer receive a value.
-      const std::int64_t oldest = late_.oldestKept(periodMs_);
+      const std::int64_t oldest = late_.oldestKept(periodMs_, offsetMs_);
       closedLastNs_.erase(closedLastNs_.begin(), closedLastNs_.lower_bound(oldest));
       closedWarm_.erase(closedWarm_.begin(), closedWarm_.lower_bound(oldest));
       // ENC-1871: and tell the store how far back this clock can still ask.
@@ -178,7 +181,7 @@ public:
     // it only grows. Published before the bind, which reads as of it exactly.
     if (floor_ && !keepsLate_) floor_->advanceTo(bucketEventNs_);
     StreamValue pulse{"", 0.0,
-                      stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
+                      stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_, offsetMs_) : 0,
                       bucketEventNs_, 0, {}, pulseWarm(clock_.bucket, bucketWarm_)};
     // Bound under the lock so two clock calls cannot leave an older sample
     // pending. The child is a leaf read (or a deferred push): it never calls
@@ -250,7 +253,7 @@ public:
     std::lock_guard<std::mutex> lk(mx_);
     if (stopped_ || !clock_.started || eventTimeNs > bucketEventNs_) return;
     if (keepsLate_ && droppedLate &&
-        bucketIndex(eventTimeNs, periodMs_) < late_.oldestKept(periodMs_))
+        bucketIndex(eventTimeNs, periodMs_, offsetMs_) < late_.oldestKept(periodMs_, offsetMs_))
       *droppedLate = true;
     // Without lateness `closedLastNs_` is empty: `resample` re-takes the open
     // bar's pending sample only (ENC-1885).
@@ -291,7 +294,7 @@ private:
       if (droppedLate) *droppedLate = true;
       return sequence(takeRefires());   // ENC-1869: still a clock value
     }
-    const std::int64_t idx = bucketIndex(eventTimeNs, periodMs_);
+    const std::int64_t idx = bucketIndex(eventTimeNs, periodMs_, offsetMs_);
     // An accepted value's bucket is >= oldestKept, so a missing entry is a
     // closed bucket that had no data: this value is its first and its last.
     std::int64_t& last = closedLastNs_[idx];
@@ -307,7 +310,7 @@ private:
       // last event this value now is has anything new to say (ENC-1823).
       std::vector<std::function<void()>> steps = takeRefires();
       if (newestOfItsBucket) {
-        StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(idx, periodMs_) : 0,
+        StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(idx, periodMs_, offsetMs_) : 0,
                           eventTimeNs, 0, {}, pulseWarm(idx, cw->second)};
         steps.push_back([c = child, p = std::move(pulse)]() { c->onValue(p); });
       }
@@ -367,20 +370,20 @@ private:
       return {};
     };
     // A bar whose last event is at or after `sinceNs` lies in its bucket or later.
-    for (auto it = closedLastNs_.lower_bound(bucketIndex(sinceNs, periodMs_));
+    for (auto it = closedLastNs_.lower_bound(bucketIndex(sinceNs, periodMs_, offsetMs_));
          it != closedLastNs_.end(); ++it) {
       const std::int64_t lastNs = it->second;
       if (lastNs == 0 || lastNs < sinceNs) continue;
       const bool changed = lastNs < until || (ownIdx && it->first == *ownIdx);
       if (!changed) continue;
-      StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(it->first, periodMs_) : 0,
+      StreamValue pulse{"", 0.0, stampBucket_ ? bucketStartMs(it->first, periodMs_, offsetMs_) : 0,
                         lastNs, 0, {}, pulseWarm(it->first, closedBucketWarm(it->first))};
       // An empty bind is an answer ("nothing then"): it replaces, too.
       refires_[it->first] = bindOne(pulse);
     }
     if (clock_.started && bucketEventNs_ != 0) {
       StreamValue open{"", 0.0,
-                       stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_) : 0,
+                       stampBucket_ ? bucketStartMs(clock_.bucket, periodMs_, offsetMs_) : 0,
                        bucketEventNs_, 0, {}, pulseWarm(clock_.bucket, bucketWarm_)};
       pending_ = bindOne(open);
     }
@@ -414,6 +417,7 @@ private:
   }
 
   const std::int64_t periodMs_;
+  const std::int64_t offsetMs_;   // ENC-1911: normalized, in [0, periodMs_)
   const bool stampBucket_;
   const bool keepsLate_;
   mutable std::mutex mx_;

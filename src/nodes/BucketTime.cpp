@@ -39,13 +39,15 @@ void BucketTime::onSampledWrite(std::int64_t eventTimeNs) {
 }
 
 BucketTime::BucketTime(std::chrono::milliseconds period, std::shared_ptr<INode> child,
-                       bool ownsChild, std::chrono::milliseconds lateness)
+                       bool ownsChild, std::chrono::milliseconds lateness,
+                       std::chrono::milliseconds offset)
   : periodMs_(period.count()),
     child_(std::move(child)),
     childSamplesAtClock_(child_ && child_->samplesAtClock()),
     ownsChild_(ownsChild),
     sampler_(periodMs_, /*stampBucket=*/true,
-             lateness.count() < 0 ? period.count() : lateness.count())
+             lateness.count() < 0 ? period.count() : lateness.count(),
+             offset.count())
 {
   // A timer (or a clock hop binding one) on the bind path would be re-bound
   // on every value with only the latest bind kept: its pulses would be lost
