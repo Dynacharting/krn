@@ -114,8 +114,10 @@ public:
 // The scope also opens a `DeliveryBatch` on the ingress thread itself, which
 // covers a DAG with no strand at all (a pool-less Dispatcher, the fill
 // replay): its Listeners deliver inline, under that batch, and a join below
-// them flushes when the tick ends. The inline strand (`inlineDagDrive`) runs
-// its one task at the tick's end on this thread, under the same batch.
+// them flushes when the tick ends. The inline strand (`inlineDagDrive`) is not
+// collected: it already runs on this thread, so its deliveries run at once,
+// under the same batch, exactly when the pool-less ones do — a GroupSplit a
+// computer's push heads builds its child before the raw fan-out, in both.
 //
 // What it does NOT cover: a Listener on the legacy bare-pool path (a pool and
 // no strand). Each of its values is an independent pool task with no order
@@ -128,8 +130,9 @@ public:
 // its own deliveries, posts them when IT ends, and its batch is ISOLATED —
 // it sets aside every flush pending on this thread, drains only its own as
 // the outermost batch, and puts the others back. (A join that already holds
-// a pending outer record when the inner tick reaches it still sends both in
-// the outer flush, the pre-ENC-1996 Tee behaviour.)
+// a pending outer record when the inner tick reaches it folds the inner
+// update into that outer flush, as it would inside a Tee's batch; a nested
+// tick comes from a computer, before any delivery, so no in-tree path does.)
 //
 // A delivery that throws is logged and the rest of the tick's deliveries
 // still run, as each did when it was its own strand task. A sample a pull node
