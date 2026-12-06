@@ -118,6 +118,12 @@ public:
 // collected: it already runs on this thread, so its deliveries run at once,
 // under the same batch, exactly when the pool-less ones do — a GroupSplit a
 // computer's push heads builds its child before the raw fan-out, in both.
+// Like pool-less, it promises one record per tick under ONE ingress thread
+// (the `inlineDagDrive` contract): with two ingress threads one tick's
+// deliveries may run in two threads' batches, and a join may tear, as a
+// pool-less DAG fed from two threads always could. Likewise a tick ingested
+// from inside a node's `onValue` (no in-tree node does) queues behind the
+// running inline task and joins the enclosing tick's update.
 //
 // What it does NOT cover: a Listener on the legacy bare-pool path (a pool and
 // no strand). Each of its values is an independent pool task with no order
