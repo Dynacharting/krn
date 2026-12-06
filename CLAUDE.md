@@ -213,7 +213,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture including 
   computer-notified, and through every node. The engine reads no timestamp out of a payload.
   **The window nodes run on that event time, never a clock (ENC-1761, D-f).** `TumblingWindow`,
   `BucketTime` and `Interval` own no thread and need no pool: the event time of each value
-  delivered to them moves their clock across an epoch-aligned grid (`krn/nodes/EventTimeGrid.hpp`),
+  delivered to them moves their clock across an epoch-aligned grid (`krn/nodes/EventTimeGrid.hpp`; a `BucketTime` may shift it by a declared `offsetMs`, e.g. 4 days for Monday weeks — undeclared stays epoch/Thursday, ENC-1911),
   a bucket closes only when later data passes it, and `BucketTime`/`Interval` fire once per bucket
   that had data, sampled as of that bucket's last value (no look-ahead when clocked on the ingress
   thread; an empty bucket fires nothing — flat bars come from a joined heartbeat source). A timer
