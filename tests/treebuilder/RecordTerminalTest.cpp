@@ -488,20 +488,18 @@ TEST_F(RecordTerminal, FlatShapesBesideTheRefusalsStillBuild) {
 //   * every record carries that bucket's grid-aligned epoch (`bucketStartMs`),
 //     which `Pack` takes from the field that completed it (ENC-1280).
 //
-// What is MEASURED and pinned as-is, not endorsed: `Pack` is combineLatest
-// (ENC-643) — once complete it emits on EVERY field arrival. In the first bucket
-// that is one record (the fourth reducer completes it). In every later bucket
-// it is four, and the first three mix the new bucket's leading fields with the
-// previous bucket's trailing ones while already carrying the new bucket's stamp.
-// The last record per bucket is the true bar. A consumer that keys on
-// `bucketStartMs` and keeps the last value per bucket draws correct bars; one
-// that appends every frame draws three torn bars per bucket. That is a Pack
-// semantics question, raised on ENC-1700 rather than changed here (changing
-// what a stored graph means is not this ticket's to decide). ENC-1720 (SPEC
-// D13) answered it as REQUEST specification, not a change to Pack: this
-// default (`emit` omitted, or "onUpdate") still emits `kRecordsPerLaterBucket`,
-// and a request that declares `"emit":"onBucketClose"` gets exactly one
-// complete bar per bucket — both pinned below on this same request.
+// ONE COPY PER BAR PER TICK, under every policy (ENC-1988, Nick 2026-12-06).
+// The window's one emission per bucket reaches the four reducers through the
+// Let's Tee, one after another. Until ENC-1988 an onUpdate `Pack` (combineLatest,
+// ENC-643) emitted on each of those field arrivals: one record in the first
+// bucket, FOUR in every later one, the first three mixing the new bucket's
+// leading fields with the previous bucket's trailing ones (a new open with the
+// old high/low/close) — bars that never existed. ENC-1720 (SPEC D13) had pinned
+// that per-field emission for onUpdate and given onBucketClose one bar per
+// bucket; ENC-1939 collapsed the fan-out for onBucketClose only. ENC-1988 revises
+// D13: the fan-out is one update for onUpdate too, so this request now sends
+// `kRecordsPerLaterBucket` = 1 record per bucket under the default, explicit
+// onUpdate and onBucketClose alike — each pinned below on this same request.
 constexpr const char* kOhlcRequest = R"({
   "key":1,"streamKey":"AAPL","field":"px",
   "node":{"type":"Let",
@@ -513,7 +511,7 @@ constexpr const char* kOhlcRequest = R"({
       "c":{"type":"Chain","stages":[{"type":"Ref","name":"w"},{"type":"VectorReducer","fn":"last"}]}}}}
 })";
 constexpr std::int64_t kOhlcPeriodMs          = 200;
-constexpr std::size_t  kRecordsPerLaterBucket = 4;
+constexpr std::size_t  kRecordsPerLaterBucket = 1;   // ENC-1988 (was 4)
 
 // ENC-1720 / SPEC D13: the same request with an explicit emit policy. The
 // policy is a top-level request member, so it is spliced in front of "key".
