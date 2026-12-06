@@ -52,6 +52,15 @@ struct OutputKey {
   Form                            form { Form::Full };   // what the records carry
   std::optional<OutputKeyCompact> compact;     // offered compact form, if any
   std::vector<std::string>        labels;      // CATEGORICAL only
+  // ENC-1911 — where the grid's lattice sits: bucket starts are
+  // `gridOffsetNs + k * grid`, with 0 <= gridOffsetNs < grid. An event-time
+  // window's declared additive offset (`offsetMs`); 0 is the epoch alignment.
+  // NOT on the wire: treaty's StreamKey carries the grid only, and the records
+  // carry absolute key values, so a consumer sees the phase in the data. It is
+  // compared here so two branches on differently-shifted grids are different
+  // keys (refused at a merge), and a rollup checks the phase as well as the
+  // width (`KeyFlowContext::refuseMisalignedRollup`).
+  std::int64_t                    gridOffsetNs { 0 };
 
   friend bool operator==(const OutputKey&, const OutputKey&) = default;
 
@@ -61,8 +70,9 @@ struct OutputKey {
   // bucket as `StreamValue::bucketStartMs`; the `Responder` puts it on the
   // `update` frame's `keyValues` in this key's unit, `bucketStartMs *
   // 1'000'000` ns, which is exact because every such grid is a whole number of
-  // milliseconds (ENC-1834).
-  static OutputKey eventTimeBucket(std::int64_t periodMs);
+  // milliseconds (ENC-1834). `offsetMs` (ENC-1911) is the grid's declared
+  // offset, already normalized into [0, periodMs).
+  static OutputKey eventTimeBucket(std::int64_t periodMs, std::int64_t offsetMs = 0);
 };
 
 // Throws std::runtime_error naming the rule when `k` breaks one of treaty's

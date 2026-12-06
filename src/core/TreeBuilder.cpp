@@ -124,6 +124,32 @@ inline std::int64_t periodMsOf(const rapidjson::Value& v) {
   return 0;
 }
 
+// ENC-1911 (chart-fill: declared, not hard-coded): a BucketTime's grid offset,
+// DECLARED on the node as `offsetMs` — an additive shift of the epoch grid, so
+// a weekly bar starts Monday with 345600000 (4 days after the epoch's
+// Thursday) and Sunday with 259200000. Absent => 0, the natural epoch
+// alignment, never refused (Nick, 2026-12-03). Present => an integer, any sign
+// (it is the same grid modulo the period), normalized into [0, periodMs); a
+// mistyped offset is refused rather than silently read as 0. `periodMs` must
+// already be validated positive.
+inline std::int64_t offsetMsOf(const rapidjson::Value& v, std::int64_t periodMs,
+                               const char* who) {
+  auto it = v.FindMember("offsetMs");
+  if (it == v.MemberEnd()) return 0;
+  if (!it->value.IsInt64())
+    throw std::runtime_error(std::string(who) +
+      ": 'offsetMs' must be an integer (milliseconds added to the epoch-aligned grid)");
+  return krn::eventtime::normalizeOffsetMs(it->value.GetInt64(), periodMs);
+}
+
+// ENC-1911: only BucketTime takes a grid offset today. A window that does not
+// honour one refuses it by name instead of silently bucketing on the epoch grid.
+inline void refuseOffsetUnsupported(const rapidjson::Value& v, const char* who) {
+  if (v.HasMember("offsetMs"))
+    throw std::runtime_error(std::string(who) +
+      ": 'offsetMs' is not supported (only BucketTime declares a grid offset, ENC-1911)");
+}
+
 inline void refusePeriodTooLarge(std::int64_t ms, const char* who, const char* key) {
   if (ms > krn::eventtime::kMaxPeriodMs)
     throw std::runtime_error(std::string(who) + ": '" + key + "' exceeds maximum (" +
@@ -2522,6 +2548,7 @@ void registerBuiltinNodeTypes() {
         throw std::runtime_error("Interval: 'latenessMs' is not supported (an Interval "
           "stamps no bucket to re-emit under; use BucketTime)");
       refusePeriodTooLarge(ms, "Interval", "ms");   // ENC-1898
+      refuseOffsetUnsupported(v, "Interval");   // ENC-1911
 
       auto child = downstream;
       if (v.HasMember("child")) {
@@ -2562,6 +2589,7 @@ void registerBuiltinNodeTypes() {
 
       // Read before the child is built, so a bad bound leaks no Listener.
       const std::int64_t latenessMs = latenessMsOf(v, "BucketTime");
+      const std::int64_t offsetMs = offsetMsOf(v, ms, "BucketTime");   // ENC-1911
 
       auto child = downstream;
       if (v.HasMember("child")) {
@@ -2578,7 +2606,8 @@ void registerBuiltinNodeTypes() {
         refuseReadBehindClock("BucketTime", child, downstream, deps);
         auto node = std::make_shared<BucketTime>(std::chrono::milliseconds(ms), child,
             /*ownsChild=*/child != downstream,
-            std::chrono::milliseconds(latenessMs));
+            std::chrono::milliseconds(latenessMs),
+            std::chrono::milliseconds(offsetMs));
         tree::markWindowHandsOut(deps, "BucketTime", v);   // ENC-1854, ENC-1857
         return node;
       } catch (...) {
@@ -2601,6 +2630,7 @@ void registerBuiltinNodeTypes() {
       if (ms <= 0)
         throw std::runtime_error("TumblingWindow: positive 'periodMs' required");
       refusePeriodTooLarge(ms, "TumblingWindow", "periodMs");   // ENC-1898
+      refuseOffsetUnsupported(v, "TumblingWindow");   // ENC-1911
       refuseReadAfterWindow(downstream, deps);   // ENC-1852
       tree::markWindowHandsOut(deps, "TumblingWindow", v);   // ENC-1854, ENC-1857
 
@@ -2616,13 +2646,23 @@ void registerBuiltinNodeTypes() {
   // none. The period is read exactly as the builders read it; a missing or
   // out-of-range one declares nothing here and the builder refuses it.
   {
+    // ENC-1911: a BucketTime's key carries its declared grid offset; a
+    // mistyped one declares nothing here and the builder refuses it.
+    const krn::engine::NodeOutputKeysFn bucketTimeKey =
+      [](const rapidjson::Value& v) -> std::vector<OutputKey> {
+        const std::int64_t ms = periodMsOf(v);
+        if (ms <= 0 || ms > krn::eventtime::kMaxPeriodMs) return {};
+        auto o = v.FindMember("offsetMs");
+        if (o != v.MemberEnd() && !o->value.IsInt64()) return {};
+        return {OutputKey::eventTimeBucket(ms, offsetMsOf(v, ms, "BucketTime"))};
+      };
     const krn::engine::NodeOutputKeysFn eventTimeBucketKey =
       [](const rapidjson::Value& v) -> std::vector<OutputKey> {
         const std::int64_t ms = periodMsOf(v);
         if (ms <= 0 || ms > krn::eventtime::kMaxPeriodMs) return {};
         return {OutputKey::eventTimeBucket(ms)};
       };
-    NodeTypeRegistry::declareOutputKeys("BucketTime", eventTimeBucketKey);
+    NodeTypeRegistry::declareOutputKeys("BucketTime", bucketTimeKey);
     NodeTypeRegistry::declareOutputKeys("TumblingWindow", eventTimeBucketKey);
   }
 

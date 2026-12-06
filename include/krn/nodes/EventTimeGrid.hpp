@@ -20,25 +20,51 @@ namespace krn::eventtime {
 //
 // `eventTimeNs == 0` is "no event time" (StreamValue's sentinel) and never
 // reaches these functions: the nodes skip it before asking.
+//
+// ENC-1911 — A DECLARED OFFSET. The epoch grid puts a weekly bucket on
+// Thursday (1 Jan 1970 was one). A window may declare an ADDITIVE offset
+// (`offsetMs`, Nick 2026-12-03) that shifts its whole grid: boundaries at
+// `offset + k * period`. Undeclared is 0 — the natural epoch alignment, never
+// refused. The engine names no weekday: "weeks start Monday" is the manifest's
+// `offsetMs = 4 days`, Sunday is 3 days. `offsetMs` is normalized into
+// [0, period) by `normalizeOffsetMs`, which is exact (it is the same grid).
+// Every function below takes it, defaulting to 0, so an undeclared window's
+// arithmetic is byte-for-byte what it was.
+
+// `offsetMs` reduced into [0, periodMs): an offset of a whole number of
+// periods is the same grid. `periodMs` must be positive.
+inline std::int64_t normalizeOffsetMs(std::int64_t offsetMs,
+                                      std::int64_t periodMs) noexcept {
+  if (periodMs <= 0) return 0;
+  std::int64_t r = offsetMs % periodMs;
+  if (r < 0) r += periodMs;
+  return r;
+}
 
 // floor(eventTimeNs / period), with floor (not truncating) division so a
 // pre-epoch instant falls in the bucket that contains it. `periodMs` must be
 // positive: TreeBuilder refuses a non-positive period (and one past
 // `kMaxPeriodMs`, below), and a directly-constructed node with one never
 // fires. A period past ~9.2e12 ms would overflow `periodNs`; nothing builds one.
+// `offsetMs` (ENC-1911) is a normalized offset in [0, periodMs): the instant is
+// measured from the shifted grid's origin. With a period <= `kMaxPeriodMs` the
+// subtraction cannot overflow for any real event time.
 inline std::int64_t bucketIndex(std::int64_t eventTimeNs,
-                                std::int64_t periodMs) noexcept {
+                                std::int64_t periodMs,
+                                std::int64_t offsetMs = 0) noexcept {
   const std::int64_t periodNs = periodMs * 1'000'000;
-  std::int64_t q = eventTimeNs / periodNs;
-  if ((eventTimeNs % periodNs) != 0 && eventTimeNs < 0) --q;
+  const std::int64_t t = eventTimeNs - offsetMs * 1'000'000;
+  std::int64_t q = t / periodNs;
+  if ((t % periodNs) != 0 && t < 0) --q;
   return q;
 }
 
 // Epoch-ms start of bucket `index` — the bar identity carried on
 // `StreamValue::bucketStartMs` (ENC-1280, timestamps-on-the-wire D9).
 inline std::int64_t bucketStartMs(std::int64_t index,
-                                  std::int64_t periodMs) noexcept {
-  return index * periodMs;
+                                  std::int64_t periodMs,
+                                  std::int64_t offsetMs = 0) noexcept {
+  return index * periodMs + offsetMs;
 }
 
 // The clock of an event-time window: which grid bucket the data's time is in.
@@ -54,9 +80,10 @@ struct BucketClock {
   // An untimed value (0) and a value older than the clock move nothing: the
   // clock never runs backwards.
   std::int64_t advance(std::int64_t eventTimeNs, std::int64_t periodMs,
-                       std::int64_t& firstClosed) noexcept {
+                       std::int64_t& firstClosed,
+                       std::int64_t offsetMs = 0) noexcept {
     if (eventTimeNs == 0 || periodMs <= 0) return 0;
-    const std::int64_t idx = bucketIndex(eventTimeNs, periodMs);
+    const std::int64_t idx = bucketIndex(eventTimeNs, periodMs, offsetMs);
     if (!started) {
       started = true;
       bucket  = idx;
@@ -101,8 +128,9 @@ struct Lateness {
     return eventTimeNs >= cutoffNs();
   }
   // The oldest closed bucket that can still receive a value.
-  std::int64_t oldestKept(std::int64_t periodMs) const noexcept {
-    return bucketIndex(cutoffNs(), periodMs);
+  std::int64_t oldestKept(std::int64_t periodMs,
+                          std::int64_t offsetMs = 0) const noexcept {
+    return bucketIndex(cutoffNs(), periodMs, offsetMs);
   }
 };
 
