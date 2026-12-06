@@ -509,7 +509,6 @@ if (KRN_BUILD_TESTS)
     tests/dispatch/JoinReSentBucketTest.cpp
     tests/dispatch/PackBarsOnceTest.cpp
     tests/dispatch/PackOneTickTest.cpp
-    tests/dispatch/ZZScratchProbeTest.cpp
     tests/dispatch/HistoryBoundByLatenessTest.cpp
     tests/dispatch/RollupLatenessTest.cpp
     tests/dispatch/TimerThroughTeeTest.cpp

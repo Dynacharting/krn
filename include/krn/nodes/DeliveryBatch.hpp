@@ -73,6 +73,21 @@ public:
   private:
     int prev_;
   };
+
+  // ENC-1996: an OUTERMOST batch even when others are open on this thread —
+  // for a scope that is a different update from whatever encloses it (a
+  // nested tick). It sets aside the pending flushes, depth and emitting rank,
+  // drains its own as the outermost batch, then restores them.
+  class Isolated {
+  public:
+    Isolated();
+    ~Isolated();
+    Isolated(const Isolated&) = delete;
+    Isolated& operator=(const Isolated&) = delete;
+  private:
+    struct Saved;
+    std::unique_ptr<Saved> saved_;
+  };
 };
 
 // ENC-1996 — ONE INPUT TICK IS ONE UPDATE, also across separate Listeners.
@@ -107,24 +122,41 @@ public:
 // at all (ENC-1005), so no batch can span them; `buildForRequest` gives every
 // pooled DAG a strand, so a request never takes that path.
 //
-// Nests; only the outermost scope on a thread posts. A sample a pull node
+// EVERY TICK IS ITS OWN BOUNDARY. A tick ingested while another is open on
+// this thread (a computer that calls the Dispatcher from `compute`, ENC-791)
+// is a different tick, so it never joins the outer one: its scope collects
+// its own deliveries, posts them when IT ends, and its batch is ISOLATED —
+// it sets aside every flush pending on this thread, drains only its own as
+// the outermost batch, and puts the others back. (A join that already holds
+// a pending outer record when the inner tick reaches it still sends both in
+// the outer flush, the pre-ENC-1996 Tee behaviour.)
+//
+// A delivery that throws is logged and the rest of the tick's deliveries
+// still run, as each did when it was its own strand task. A sample a pull node
 // takes at the clock (`bindAtClock`) is still taken when the Listener is
 // reached, mid-tick — only the delivery it returns is collected.
+//
+// One tick, one update, literally: two values for the SAME key in one tick (a
+// computer's push and the raw field, or a flat builtin two fields write,
+// ENC-1008) reach a join as one update holding the last of them.
 class TickDelivery {
 public:
-  TickDelivery() noexcept;
+  TickDelivery();
   ~TickDelivery();
   TickDelivery(const TickDelivery&) = delete;
   TickDelivery& operator=(const TickDelivery&) = delete;
 
   // Collect `fn` for `strand`, to run in one task with the tick's other
-  // deliveries to it when the outermost scope ends. Returns false (and does
-  // nothing, leaving `fn` intact) when no scope is open on this thread: post
-  // it yourself.
+  // deliveries to it when the innermost open scope ends. Returns false (and
+  // does nothing, leaving `fn` intact) when no scope is open on this thread:
+  // post it yourself.
   static bool post(const std::shared_ptr<rt::Strand>& strand, std::function<void()>&& fn);
 
 private:
-  DeliveryBatch batch_;   // the strandless (inline) deliveries of this tick
+  struct Groups;
+  DeliveryBatch::Isolated batch_;   // the strandless (inline) deliveries
+  std::unique_ptr<Groups> groups_;
+  TickDelivery*           prev_;
 };
 
 } // namespace krn

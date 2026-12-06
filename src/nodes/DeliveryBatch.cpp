@@ -53,7 +53,43 @@ DeliveryBatch::~DeliveryBatch() {
         "DeliveryBatch: flush threw", {{"err", "unknown"}});
     }
   }
+}
+} // namespace
+
+DeliveryBatch::DeliveryBatch() noexcept { ++tDepth; }
+
+DeliveryBatch::~DeliveryBatch() {
+  if (tDepth != 1) { --tDepth; return; }
+  drainOutermost();
   tDepth = 0;
+}
+
+// ENC-1996: see DeliveryBatch.hpp. Nothing to set aside in the common case
+// (no batch open on this thread), so that costs no allocation.
+struct DeliveryBatch::Isolated::Saved {
+  int                  depth;
+  int                  emitRank;
+  std::vector<Pending> flushes;
+};
+
+DeliveryBatch::Isolated::Isolated() {
+  if (tDepth != 0 || !tFlushes.empty() || tEmitRank != -1) {
+    saved_ = std::make_unique<Saved>(Saved{tDepth, tEmitRank, std::move(tFlushes)});
+    tFlushes.clear();
+    tEmitRank = -1;
+  }
+  tDepth = 1;
+}
+
+DeliveryBatch::Isolated::~Isolated() {
+  drainOutermost();
+  if (saved_) {
+    tDepth    = saved_->depth;
+    tEmitRank = saved_->emitRank;
+    tFlushes  = std::move(saved_->flushes);
+  } else {
+    tDepth = 0;
+  }
 }
 
 bool DeliveryBatch::open() noexcept { return tDepth > 0; }
