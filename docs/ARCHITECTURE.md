@@ -440,7 +440,9 @@ The `Responder` stamps it per `(request, streamKey)` as
 event time except inside a burst at one nanosecond, and it **strictly rises**
 on every frame of a stream. A consumer keeps, per bucket key, the frame with
 the higher watermark and never trusts arrival order: a bucket can be sent
-again — an `onUpdate` Pack emits on every field arrival, and an
+again — an `onUpdate` Pack emits on every update (one record per changed bar
+per value fanned out to its fields, ENC-1988; fields from separate sources
+each emit on arrival), and an
 `onBucketClose` Pack re-emits a bucket a late straggler completes (a closed
 bucket is only logical). **Absent** while the stream has seen no event time.
 

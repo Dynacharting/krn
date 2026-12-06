@@ -9,10 +9,14 @@ namespace krn {
 // request asks for and stays consumer-agnostic (D11).
 //
 // Wire spelling: the optional top-level request member `"emit"`, one of
-//   "onUpdate"       (OnUpdate)      — the default, and byte-identical to every
-//                                     request before ENC-1720: a complete Pack
-//                                     emits on EVERY field arrival
-//                                     (combineLatest, ENC-643).
+//   "onUpdate"       (OnUpdate)      — the default: a complete Pack emits on
+//                                     every UPDATE (combineLatest, ENC-643).
+//                                     Fields one value reaches through a
+//                                     fan-out (a Let's Tee) are one update:
+//                                     one record per changed record, after
+//                                     every field has its new value
+//                                     (ENC-1988, revising D13's per-field
+//                                     emission; krn/nodes/DeliveryBatch.hpp).
 //   "onBucketClose"  (OnBucketClose) — a Pack emits a record for a bucket
 //                                     only once every field's latest value
 //                                     carries that same bucket's
@@ -32,7 +36,10 @@ namespace krn {
 // Why it exists (ENC-1700's finding): under onUpdate, a Pack{o,h,l,c} over a
 // TumblingWindow emits up to four records per later bucket; the first three
 // mix the new bucket's leading fields with the previous bucket's trailing
-// ones while already carrying the new bucket's stamp.
+// ones while already carrying the new bucket's stamp. (Since ENC-1988 the
+// shared-window form sends one record per tick under onUpdate, so those torn
+// per-field copies are gone; onBucketClose still differs by sending a bar once,
+// at its close, rather than on every tick that moves it.)
 //
 // The policy applies to EVERY `Pack` the request builds (nested ones and those
 // inside `Let` bindings or `GroupSplit` children included). A request that
