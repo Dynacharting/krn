@@ -103,7 +103,8 @@ struct Merged { std::int64_t watermarkNs; double value; std::int64_t eventTimeNs
 // Per bucket key, the record with the HIGHER watermark wins (DynaCharting's
 // per-key merge, ENC-1784).
 std::map<std::int64_t, Merged> run(const std::string& bucketTimeExtra,
-                                   const std::vector<Tick>& ticks) {
+                                   const std::vector<Tick>& ticks,
+                                   std::size_t* sends = nullptr) {
   AtomicStore store;
   Dispatcher disp(/*threadPool=*/nullptr, &store);
   tree::Deps deps;
@@ -111,7 +112,8 @@ std::map<std::int64_t, Merged> run(const std::string& bucketTimeExtra,
   deps.dispatcher = &disp;
   std::map<std::int64_t, Merged> merged;
   auto responder = std::make_shared<nodes::Responder>(
-      [&merged](const server::RequestKey&, const StreamValue& sv) {
+      [&merged, sends](const server::RequestKey&, const StreamValue& sv) {
+        if (sends) ++*sends;
         const double* d = std::get_if<double>(&sv.value);
         ASSERT_NE(d, nullptr);
         auto it = merged.find(sv.bucketStartMs);
@@ -279,8 +281,12 @@ TEST(WeeklyBucketOffset, AnAnchoredWeeklyTreeConvergesLiveWithTheFill) {
        {std::tuple{R"(,"offsetMs":345600000)", kMonday, 1},
         std::tuple{R"(,"offsetMs":259200000)", kSunday, 0},
         std::tuple{"", std::int64_t{0}, 4}}) {
-    const auto l = run(extra, live);
-    const auto r = run(extra, fill);
+    std::size_t liveSends = 0, fillSends = 0;
+    const auto l = run(extra, live, &liveSends);
+    const auto r = run(extra, fill, &fillSends);
+    EXPECT_EQ(fillSends, r.size()) << extra << ": in order, each week fires once";
+    EXPECT_GT(liveSends, l.size())
+        << extra << ": no straggler re-fired its closed week, so this proves nothing";
     expectBarsOnWeekday(r, weekday, extra);
     expectEqualsOracle(r, fill, offset, extra);   // the fill is the oracle
     ASSERT_EQ(l.size(), r.size()) << extra;
