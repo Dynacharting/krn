@@ -167,7 +167,7 @@ bool TickDelivery::post(const std::shared_ptr<rt::Strand>& strand,
   TickDelivery* t = tCurrentTick;
   // An inline strand runs on this thread, under this tick's batch: deliver at
   // once, exactly when a pool-less DAG would (DeliveryBatch.hpp).
-  if (!t || !strand || strand->isInline()) return false;
+  if (!t || !strand) return false;   // FALSIFY
   if (!t->groups_) t->groups_ = std::make_unique<Groups>();
   auto& g = *t->groups_;
   auto it = g.of.find(strand.get());
