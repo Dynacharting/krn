@@ -1,6 +1,9 @@
 // include/krn/nodes/DeliveryBatch.hpp
 #pragma once
 #include <functional>
+#include <memory>
+
+namespace krn::rt { class Strand; }
 
 namespace krn {
 
@@ -70,6 +73,57 @@ public:
   private:
     int prev_;
   };
+};
+
+// ENC-1996 — ONE INPUT TICK IS ONE UPDATE, also across separate Listeners.
+//
+// A `Tee` is not the only fan-out. The Dispatcher hands ONE tick to every
+// Listener on every field it carries, one after another, on the ingress
+// thread; a quote updates the `ask` Listener and the `bid` Listener together.
+// A Pack joining them (`Pack{ask, bid}`) used to see two updates and send a
+// torn `{new ask, old bid}` before the whole record, because each Listener
+// posted its OWN strand task and no `DeliveryBatch` spanned the two.
+//
+// So the Dispatcher holds a `TickDelivery` around one tick's whole ingest
+// (computer pushes, builtins, raw fields). While it is open on this thread a
+// strand-bearing Listener does not post its delivery: it hands it to
+// `TickDelivery::post`, which collects the tick's deliveries per strand, in
+// order. When the tick ends, each strand gets ONE task that runs that strand's
+// deliveries in the order they were made, inside a `DeliveryBatch` — so a join
+// below two Listeners of one request DAG (which share its strand) emits each
+// changed record once, after every Listener has delivered. A strand's tasks
+// already ran one at a time in post order; the tick's deliveries were
+// consecutive in it from this thread, and now they are one task, so nothing
+// another ingress thread posts can land between them either.
+//
+// The scope also opens a `DeliveryBatch` on the ingress thread itself, which
+// covers a DAG with no strand at all (a pool-less Dispatcher, the fill
+// replay): its Listeners deliver inline, under that batch, and a join below
+// them flushes when the tick ends. The inline strand (`inlineDagDrive`) runs
+// its one task at the tick's end on this thread, under the same batch.
+//
+// What it does NOT cover: a Listener on the legacy bare-pool path (a pool and
+// no strand). Each of its values is an independent pool task with no order
+// at all (ENC-1005), so no batch can span them; `buildForRequest` gives every
+// pooled DAG a strand, so a request never takes that path.
+//
+// Nests; only the outermost scope on a thread posts. A sample a pull node
+// takes at the clock (`bindAtClock`) is still taken when the Listener is
+// reached, mid-tick — only the delivery it returns is collected.
+class TickDelivery {
+public:
+  TickDelivery() noexcept;
+  ~TickDelivery();
+  TickDelivery(const TickDelivery&) = delete;
+  TickDelivery& operator=(const TickDelivery&) = delete;
+
+  // Collect `fn` for `strand`, to run in one task with the tick's other
+  // deliveries to it when the outermost scope ends. Returns false (and does
+  // nothing) when no scope is open on this thread: post it yourself.
+  static bool post(const std::shared_ptr<rt::Strand>& strand, std::function<void()> fn);
+
+private:
+  DeliveryBatch batch_;   // the strandless (inline) deliveries of this tick
 };
 
 } // namespace krn
