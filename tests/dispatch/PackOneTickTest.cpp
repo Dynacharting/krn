@@ -111,8 +111,11 @@ std::vector<std::string> run(Exec exec, const std::string& json,
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     auto& al = payload->GetAllocator();
-    for (const auto& [k, v] : fields)
-      payload->AddMember(rapidjson::Value(k.c_str(), al), v, al);
+    for (const auto& [k, v] : fields) {
+      rapidjson::Value key(k.c_str(), al);
+      rapidjson::Value val(v);
+      payload->AddMember(key, val, al);
+    }
     Event ev;
     ev.symbol      = "AAPL";
     ev.payload     = payload;
