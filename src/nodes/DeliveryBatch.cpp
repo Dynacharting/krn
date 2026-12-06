@@ -70,8 +70,11 @@ struct DeliveryBatch::Isolated::Saved {
 
 DeliveryBatch::Isolated::Isolated() {
   if (tDepth != 0 || !tFlushes.empty() || tEmitRank != -1) {
-    saved_ = std::make_unique<Saved>(Saved{tDepth, tEmitRank, std::move(tFlushes)});
-    tFlushes.clear();
+    // Allocate before moving anything out, so a bad_alloc loses no flush.
+    saved_ = std::make_unique<Saved>();
+    saved_->depth    = tDepth;
+    saved_->emitRank = tEmitRank;
+    saved_->flushes.swap(tFlushes);
     tEmitRank = -1;
   }
   tDepth = 1;
@@ -162,7 +165,9 @@ TickDelivery::~TickDelivery() {
 bool TickDelivery::post(const std::shared_ptr<rt::Strand>& strand,
                         std::function<void()>&& fn) {
   TickDelivery* t = tCurrentTick;
-  if (!t || !strand) return false;
+  // An inline strand runs on this thread, under this tick's batch: deliver at
+  // once, exactly when a pool-less DAG would (DeliveryBatch.hpp).
+  if (!t || !strand || strand->isInline()) return false;
   if (!t->groups_) t->groups_ = std::make_unique<Groups>();
   auto& g = *t->groups_;
   auto it = g.of.find(strand.get());

@@ -391,6 +391,46 @@ TEST(PackOneTick, AThrowingDeliveryDoesNotDropTheTicksOthers) {
   }
 }
 
+// A computer on "tick" that pushes sig = px*10 for the same tick.
+struct SigPusher final : engine::IEventComputer {
+  std::string_view eventType() const override { return "tick"; }
+  void compute(const std::string& s, const engine::FieldSource& f,
+               engine::ComputeContext& ctx) override {
+    double px = 0;
+    f.tryGetNumber("px", px);
+    ctx.dispatcher->notifyListeners(s, "sig", px * 10);
+  }
+};
+
+// A GroupSplit headed by a computer's push builds its child when the push
+// arrives, which is before the tick's raw fan-out takes its listener snapshot,
+// so the child hears that tick's raw values. The inline strand delivers at
+// once (as pool-less does) rather than at the tick's end. (Second review: the
+// inline strand lost the first tick and diverged from pool-less.)
+TEST(PackOneTick, APushHeadedSplitsChildHearsItsFirstTickInline) {
+  const char* listenerChild = R"({"key":1,"streamKey":"AAPL","field":"sig",
+    "pipeline":[{"type":"GroupSplit","child":{"type":"Listener","field":"px"}}]})";
+  const char* packChild = R"({"key":1,"streamKey":"AAPL","field":"sig",
+    "pipeline":[{"type":"GroupSplit","child":{"type":"Pack","fields":{
+       "ask":{"type":"Listener","field":"ask"},"bid":{"type":"Listener","field":"bid"}}}}]})";
+  for (Exec e : {Exec::Inline, Exec::PoolLess}) {
+    SCOPED_TRACE(name(e));
+    {
+      Rig r(e, listenerChild, [](Dispatcher& d) { d.addComputer(std::make_unique<SigPusher>()); });
+      for (int i = 1; i <= 3; ++i) r.disp->onTick(mk("tick", {{"px", double(i)}}, i * 1'000'000));
+      EXPECT_EQ(r.finish(), (std::vector<std::string>{"1", "2", "3"}));
+    }
+    {
+      Rig r(e, packChild, [](Dispatcher& d) { d.addComputer(std::make_unique<SigPusher>()); });
+      for (int i = 1; i <= 3; ++i)
+        r.disp->onTick(mk("tick", {{"px", double(i)}, {"bid", double(i)}, {"ask", i + 0.5}},
+                          i * 1'000'000));
+      EXPECT_EQ(r.finish(), (std::vector<std::string>{
+                               "ask=1.5,bid=1", "ask=2.5,bid=2", "ask=3.5,bid=3"}));
+    }
+  }
+}
+
 // Two ingress threads on one DAG: every record is still one whole quote.
 TEST(PackOneTick, TwoIngressThreadsSendNoTornQuote) {
   for (Exec e : {Exec::Pool1, Exec::Pool4}) {
