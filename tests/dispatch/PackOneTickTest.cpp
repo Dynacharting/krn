@@ -16,14 +16,22 @@
 #include "krn/Event.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/engine/IEventComputer.hpp"
 #include "krn/nodes/INode.hpp"
+#include "krn/nodes/Listener.hpp"
+#include "krn/rt/Strand.hpp"
 #include "krn/rt/ThreadPool.hpp"
 #include "krn/util/Config.hpp"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <thread>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -236,6 +244,175 @@ TEST(PackOneTick, ThreeListenersAndATeeStillSendOneRecordPerTick) {
   for (Exec e : kAll) {
     SCOPED_TRACE(name(e));
     EXPECT_EQ(run(e, json, ticks), want);
+  }
+}
+
+// ─── Shapes found by the ENC-1996 adversarial review ─────────────────────────
+
+Event mk(const std::string& type, const Fields& f, std::int64_t t) {
+  auto p = std::make_shared<rapidjson::Document>();
+  p->SetObject();
+  auto& al = p->GetAllocator();
+  for (const auto& [k, v] : f) {
+    rapidjson::Value key(k.c_str(), al);
+    rapidjson::Value val(v);
+    p->AddMember(key, val, al);
+  }
+  Event ev;
+  ev.symbol      = "AAPL";
+  ev.type        = type;
+  ev.payload     = p;
+  ev.eventTimeNs = t;
+  return ev;
+}
+
+// A request built in executor shape `exec`, with a hook to add computers.
+struct Rig {
+  std::shared_ptr<rt::ThreadPool> pool, prev;
+  AtomicStore                     store;
+  std::unique_ptr<Dispatcher>     disp;
+  std::shared_ptr<Sink>           sink = std::make_shared<Sink>();
+  tree::BuiltChain                chain;
+  Rig(Exec e, const char* json, const std::function<void(Dispatcher&)>& pre = {}) {
+    prev = gThreadPool;
+    if (e == Exec::Pool1 || e == Exec::Pool4) {
+      pool        = std::make_shared<rt::ThreadPool>(e == Exec::Pool1 ? 1 : 4);
+      gThreadPool = pool;
+    }
+    util::Config cfg;
+    cfg.inlineDagDrive = (e == Exec::Inline);
+    disp = std::make_unique<Dispatcher>(pool.get(), &store, cfg);
+    if (pre) pre(*disp);
+    tree::Deps deps;
+    deps.store      = &store;
+    deps.dispatcher = disp.get();
+    deps.pool       = pool.get();
+    rapidjson::Document d;
+    d.Parse(json);
+    chain = tree::buildForRequest(d, deps, sink);
+  }
+  std::vector<std::string> finish() {
+    if (pool) pool->drain();
+    for (auto& n : chain.keepAlive) if (n) n->shutdown();
+    if (chain.head) chain.head->shutdown();
+    if (pool) { pool->drain(); pool->shutdown(); gThreadPool = prev; }
+    std::vector<std::string> out;
+    for (const auto& sv : sink->seen()) out.push_back(show(sv.value));
+    return out;
+  }
+};
+
+const char* kPx = R"({"key":1,"streamKey":"AAPL","field":"px","pipeline":[
+  {"type":"Pack","fields":{"px":{"type":"Listener","streamKey":"AAPL","field":"px"}}}]})";
+
+// A computer on "outer" ticks that ingests an "inner" tick (px=100) from its
+// own compute — re-entering the Dispatcher is supported (ENC-791/M8).
+struct ReEnter final : engine::IEventComputer {
+  std::string_view eventType() const override { return "outer"; }
+  void compute(const std::string&, const engine::FieldSource&,
+               engine::ComputeContext& ctx) override {
+    ctx.dispatcher->onTick(mk("inner", {{"px", 100}}, ctx.eventTimeNs));
+  }
+};
+
+// A tick ingested inside another is a DIFFERENT tick: it sends its own record
+// and is never folded into the outer one. (Review finding 1: the inner tick's
+// record was lost in every shape.)
+TEST(PackOneTick, ATickNestedInAnotherSendsItsOwnRecord) {
+  for (Exec e : kAll) {
+    SCOPED_TRACE(name(e));
+    Rig r(e, kPx, [](Dispatcher& d) { d.addComputer(std::make_unique<ReEnter>()); });
+    r.disp->onTick(mk("outer", {{"px", 1}}, 1'000'000));
+    r.disp->onTick(mk("outer", {{"px", 2}}, 2'000'000));
+    EXPECT_EQ(r.finish(), (std::vector<std::string>{"px=100", "px=1", "px=100", "px=2"}));
+  }
+}
+
+// A computer on "tick" that pushes px=7 for the same tick as the raw px.
+struct Pusher final : engine::IEventComputer {
+  std::string_view eventType() const override { return "tick"; }
+  void compute(const std::string& s, const engine::FieldSource&,
+               engine::ComputeContext& ctx) override {
+    ctx.dispatcher->notifyListeners(s, "px", 7.0);
+  }
+};
+
+// One tick, one update, literally (review finding 2, kept by design): two
+// values for the SAME key in one tick — a computer's push, then the raw field
+// — reach the join as one update holding the last of them. A plain Listener
+// still sees both values.
+TEST(PackOneTick, TwoValuesForOneKeyInOneTickAreOneUpdate) {
+  for (Exec e : kAll) {
+    SCOPED_TRACE(name(e));
+    Rig r(e, kPx, [](Dispatcher& d) { d.addComputer(std::make_unique<Pusher>()); });
+    r.disp->onTick(mk("tick", {{"px", 1}}, 1'000'000));
+    r.disp->onTick(mk("tick", {{"px", 2}}, 2'000'000));
+    EXPECT_EQ(r.finish(), (std::vector<std::string>{"px=1", "px=2"}));
+  }
+  for (Exec e : kAll) {
+    SCOPED_TRACE(name(e));
+    Rig r(e, R"({"key":1,"streamKey":"AAPL","field":"px"})",
+          [](Dispatcher& d) { d.addComputer(std::make_unique<Pusher>()); });
+    r.disp->onTick(mk("tick", {{"px", 1}}, 1'000'000));
+    r.disp->onTick(mk("tick", {{"px", 2}}, 2'000'000));
+    EXPECT_EQ(r.finish(), (std::vector<std::string>{"7", "1", "7", "2"}));
+  }
+}
+
+class Thrower final : public INode {
+public:
+  std::atomic<int> n{0};
+  void onValue(const StreamValue&) override { ++n; throw std::runtime_error("boom"); }
+  void shutdown() noexcept override {}
+};
+
+// A delivery that throws is logged and the tick's other deliveries to the same
+// DAG still run, as they did when each was its own strand task. (Review
+// finding 3: the sibling got nothing.)
+TEST(PackOneTick, AThrowingDeliveryDoesNotDropTheTicksOthers) {
+  for (bool inl : {false, true}) {
+    SCOPED_TRACE(inl ? "inline strand" : "pooled strand");
+    auto pool = inl ? nullptr : std::make_shared<rt::ThreadPool>(1);
+    AtomicStore store;
+    Dispatcher  disp(pool.get(), &store, util::Config{});
+    auto strand = inl ? rt::Strand::makeInline() : std::make_shared<rt::Strand>(pool.get());
+    auto thr  = std::make_shared<Thrower>();
+    auto sink = std::make_shared<Sink>();
+    auto la = nodes::Listener::Create("AAPL", "ask", thr, pool.get(), &disp, strand).value();
+    auto lb = nodes::Listener::Create("AAPL", "bid", sink, pool.get(), &disp, strand).value();
+    for (int i = 0; i < 3; ++i)
+      disp.onTick(mk("tick", {{"ask", 1.0 + i}, {"bid", 0.5 + i}}, (i + 1) * 1'000'000));
+    if (pool) pool->drain();
+    EXPECT_EQ(thr->n.load(), 3);
+    EXPECT_EQ(sink->seen().size(), 3u);
+    la->shutdown();
+    lb->shutdown();
+    if (pool) { pool->drain(); pool->shutdown(); }
+  }
+}
+
+// Two ingress threads on one DAG: every record is still one whole quote.
+TEST(PackOneTick, TwoIngressThreadsSendNoTornQuote) {
+  for (Exec e : {Exec::Pool1, Exec::Pool4}) {
+    SCOPED_TRACE(name(e));
+    Rig r(e, kQuote);
+    auto feed = [&](int base) {
+      for (int i = 0; i < 1000; ++i) {
+        const double b = base + i;
+        r.disp->onTick(mk("tick", {{"bid", b}, {"ask", b + 0.5}}, 1));
+      }
+    };
+    std::thread t1(feed, 0), t2(feed, 5000);
+    t1.join();
+    t2.join();
+    const auto out = r.finish();
+    EXPECT_EQ(out.size(), 2000u);
+    int torn = 0;
+    for (const auto& s : out) {
+      double a = 0, b = 0;
+      if (std::sscanf(s.c_str(), "ask=%lf,bid=%lf", &a, &b) != 2 || a != b + 0.5) ++torn;
+    }
+    EXPECT_EQ(torn, 0);
   }
 }
 

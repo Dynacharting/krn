@@ -26,14 +26,10 @@ int rankOf(const Pending& p) {
     return 0;
   }
 }
-} // namespace
 
-DeliveryBatch::DeliveryBatch() noexcept { ++tDepth; }
-
-DeliveryBatch::~DeliveryBatch() {
-  if (tDepth != 1) { --tDepth; return; }
-  // Outermost: drain with the batch still open (depth stays 1), so what a
-  // flush's emission reaches defers into this same drain. Lowest rank first.
+// Outermost: drain with the batch still open (depth stays 1), so what a
+// flush's emission reaches defers into this same drain. Lowest rank first.
+void drainOutermost() {
   while (!tFlushes.empty()) {
     std::size_t pick = 0;
     int lowest = rankOf(tFlushes[0]);
@@ -53,7 +49,43 @@ DeliveryBatch::~DeliveryBatch() {
         "DeliveryBatch: flush threw", {{"err", "unknown"}});
     }
   }
+}
+} // namespace
+
+DeliveryBatch::DeliveryBatch() noexcept { ++tDepth; }
+
+DeliveryBatch::~DeliveryBatch() {
+  if (tDepth != 1) { --tDepth; return; }
+  drainOutermost();
   tDepth = 0;
+}
+
+// ENC-1996: see DeliveryBatch.hpp. Nothing to set aside in the common case
+// (no batch open on this thread), so that costs no allocation.
+struct DeliveryBatch::Isolated::Saved {
+  int                  depth;
+  int                  emitRank;
+  std::vector<Pending> flushes;
+};
+
+DeliveryBatch::Isolated::Isolated() {
+  if (tDepth != 0 || !tFlushes.empty() || tEmitRank != -1) {
+    saved_ = std::make_unique<Saved>(Saved{tDepth, tEmitRank, std::move(tFlushes)});
+    tFlushes.clear();
+    tEmitRank = -1;
+  }
+  tDepth = 1;
+}
+
+DeliveryBatch::Isolated::~Isolated() {
+  drainOutermost();
+  if (saved_) {
+    tDepth    = saved_->depth;
+    tEmitRank = saved_->emitRank;
+    tFlushes  = std::move(saved_->flushes);
+  } else {
+    tDepth = 0;
+  }
 }
 
 bool DeliveryBatch::open() noexcept { return tDepth > 0; }
@@ -78,25 +110,41 @@ struct StrandGroup {
   std::shared_ptr<rt::Strand>        strand;
   std::vector<std::function<void()>> fns;
 };
-thread_local int                                     tTickDepth = 0;
-thread_local std::vector<StrandGroup>                tGroups;   // first-posted order
-thread_local std::unordered_map<rt::Strand*, std::size_t> tGroupOf;
+thread_local TickDelivery* tCurrentTick = nullptr;
+
+// One delivery of the group; a throw is logged and the rest still run, as
+// each did when it was its own strand task (Strand::drain).
+void runOne(const std::function<void()>& f) {
+  try {
+    if (f) f();
+  } catch (const std::exception& ex) {
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "TickDelivery: delivery threw", {{"err", ex.what()}});
+  } catch (...) {
+    krn::util::logger().log(krn::util::LogLevel::Error,
+      "TickDelivery: delivery threw", {{"err", "unknown"}});
+  }
+}
 } // namespace
 
-TickDelivery::TickDelivery() noexcept { ++tTickDepth; }
+// This tick's deliveries per strand, in first-posted order.
+struct TickDelivery::Groups {
+  std::vector<StrandGroup>                     list;
+  std::unordered_map<rt::Strand*, std::size_t> of;
+};
+
+TickDelivery::TickDelivery() : prev_(tCurrentTick) { tCurrentTick = this; }
 
 TickDelivery::~TickDelivery() {
-  if (--tTickDepth != 0) return;
-  // Take the groups first: a task an inline strand runs right here may reach
-  // another Dispatcher's ingest, which opens a scope of its own.
-  std::vector<StrandGroup> groups;
-  groups.swap(tGroups);
-  tGroupOf.clear();
-  for (auto& g : groups) {
+  // Close this scope first: a task an inline strand runs right here may reach
+  // an ingest, which opens a scope of its own.
+  tCurrentTick = prev_;
+  if (!groups_) return;
+  for (auto& g : groups_->list) {
     try {
       g.strand->post([fns = std::move(g.fns)]() {
         DeliveryBatch batch;   // one tick to this DAG is one update
-        for (const auto& f : fns) if (f) f();
+        for (const auto& f : fns) runOne(f);
       });
     } catch (const std::exception& ex) {
       krn::util::logger().log(krn::util::LogLevel::Error,
@@ -113,10 +161,21 @@ TickDelivery::~TickDelivery() {
 
 bool TickDelivery::post(const std::shared_ptr<rt::Strand>& strand,
                         std::function<void()>&& fn) {
-  if (tTickDepth <= 0 || !strand) return false;
-  auto [it, fresh] = tGroupOf.try_emplace(strand.get(), tGroups.size());
-  if (fresh) tGroups.push_back(StrandGroup{strand, {}});
-  tGroups[it->second].fns.push_back(std::move(fn));
+  TickDelivery* t = tCurrentTick;
+  if (!t || !strand) return false;
+  if (!t->groups_) t->groups_ = std::make_unique<Groups>();
+  auto& g = *t->groups_;
+  auto it = g.of.find(strand.get());
+  if (it == g.of.end()) {
+    g.list.push_back(StrandGroup{strand, {}});
+    try {
+      it = g.of.emplace(strand.get(), g.list.size() - 1).first;
+    } catch (...) {
+      g.list.pop_back();
+      throw;
+    }
+  }
+  g.list[it->second].fns.push_back(std::move(fn));
   return true;
 }
 
