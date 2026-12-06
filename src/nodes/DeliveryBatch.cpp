@@ -1,8 +1,10 @@
 #include "krn/nodes/DeliveryBatch.hpp"
+#include "krn/rt/Strand.hpp"
 #include "krn/util/Logger.hpp"
 
 #include <cstddef>
 #include <exception>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -69,5 +71,53 @@ DeliveryBatch::EmitScope::EmitScope(int rank) noexcept : prev_(tEmitRank) {
 }
 
 DeliveryBatch::EmitScope::~EmitScope() { tEmitRank = prev_; }
+
+// ─── ENC-1996: TickDelivery ────────────────────────────────────────────────
+namespace {
+struct StrandGroup {
+  std::shared_ptr<rt::Strand>        strand;
+  std::vector<std::function<void()>> fns;
+};
+thread_local int                                     tTickDepth = 0;
+thread_local std::vector<StrandGroup>                tGroups;   // first-posted order
+thread_local std::unordered_map<rt::Strand*, std::size_t> tGroupOf;
+} // namespace
+
+TickDelivery::TickDelivery() noexcept { ++tTickDepth; }
+
+TickDelivery::~TickDelivery() {
+  if (--tTickDepth != 0) return;
+  // Take the groups first: a task an inline strand runs right here may reach
+  // another Dispatcher's ingest, which opens a scope of its own.
+  std::vector<StrandGroup> groups;
+  groups.swap(tGroups);
+  tGroupOf.clear();
+  for (auto& g : groups) {
+    try {
+      g.strand->post([fns = std::move(g.fns)]() {
+        DeliveryBatch batch;   // one tick to this DAG is one update
+        for (const auto& f : fns) if (f) f();
+      });
+    } catch (const std::exception& ex) {
+      krn::util::logger().log(krn::util::LogLevel::Error,
+        "TickDelivery: strand post threw; the tick's deliveries to it are lost",
+        {{"err", ex.what()}});
+    } catch (...) {
+      krn::util::logger().log(krn::util::LogLevel::Error,
+        "TickDelivery: strand post threw; the tick's deliveries to it are lost",
+        {{"err", "unknown"}});
+    }
+  }
+  // `batch_` closes after this body: the strandless joins flush now.
+}
+
+bool TickDelivery::post(const std::shared_ptr<rt::Strand>& strand,
+                        std::function<void()>&& fn) {
+  if (tTickDepth <= 0 || !strand) return false;
+  auto [it, fresh] = tGroupOf.try_emplace(strand.get(), tGroups.size());
+  if (fresh) tGroups.push_back(StrandGroup{strand, {}});
+  tGroups[it->second].fns.push_back(std::move(fn));
+  return true;
+}
 
 } // namespace krn

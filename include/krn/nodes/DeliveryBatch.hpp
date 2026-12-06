@@ -119,8 +119,9 @@ public:
 
   // Collect `fn` for `strand`, to run in one task with the tick's other
   // deliveries to it when the outermost scope ends. Returns false (and does
-  // nothing) when no scope is open on this thread: post it yourself.
-  static bool post(const std::shared_ptr<rt::Strand>& strand, std::function<void()> fn);
+  // nothing, leaving `fn` intact) when no scope is open on this thread: post
+  // it yourself.
+  static bool post(const std::shared_ptr<rt::Strand>& strand, std::function<void()>&& fn);
 
 private:
   DeliveryBatch batch_;   // the strandless (inline) deliveries of this tick
