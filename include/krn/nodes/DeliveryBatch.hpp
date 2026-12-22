@@ -1,6 +1,9 @@
 // include/krn/nodes/DeliveryBatch.hpp
 #pragma once
 #include <functional>
+#include <memory>
+
+namespace krn::rt { class Strand; }
 
 namespace krn {
 
@@ -70,6 +73,99 @@ public:
   private:
     int prev_;
   };
+
+  // ENC-1996: an OUTERMOST batch even when others are open on this thread —
+  // for a scope that is a different update from whatever encloses it (a
+  // nested tick). It sets aside the pending flushes, depth and emitting rank,
+  // drains its own as the outermost batch, then restores them.
+  class Isolated {
+  public:
+    Isolated();
+    ~Isolated();
+    Isolated(const Isolated&) = delete;
+    Isolated& operator=(const Isolated&) = delete;
+  private:
+    struct Saved;
+    std::unique_ptr<Saved> saved_;
+  };
+};
+
+// ENC-1996 — ONE INPUT TICK IS ONE UPDATE, also across separate Listeners.
+//
+// A `Tee` is not the only fan-out. The Dispatcher hands ONE tick to every
+// Listener on every field it carries, one after another, on the ingress
+// thread; a quote updates the `ask` Listener and the `bid` Listener together.
+// A Pack joining them (`Pack{ask, bid}`) used to see two updates and send a
+// torn `{new ask, old bid}` before the whole record, because each Listener
+// posted its OWN strand task and no `DeliveryBatch` spanned the two.
+//
+// So the Dispatcher holds a `TickDelivery` around one tick's whole ingest
+// (computer pushes, builtins, raw fields). While it is open on this thread a
+// strand-bearing Listener does not post its delivery: it hands it to
+// `TickDelivery::post`, which collects the tick's deliveries per strand, in
+// order. When the tick ends, each strand gets ONE task that runs that strand's
+// deliveries in the order they were made, inside a `DeliveryBatch` — so a join
+// below two Listeners of one request DAG (which share its strand) emits each
+// changed record once, after every Listener has delivered. A strand's tasks
+// already ran one at a time in post order; the tick's deliveries were
+// consecutive in it from this thread, and now they are one task, so nothing
+// another ingress thread posts can land between them either.
+//
+// The scope also opens a `DeliveryBatch` on the ingress thread itself, which
+// covers a DAG with no strand at all (a pool-less Dispatcher, the fill
+// replay): its Listeners deliver inline, under that batch, and a join below
+// them flushes when the tick ends. The inline strand (`inlineDagDrive`) is not
+// collected: it already runs on this thread, so its deliveries run at once,
+// under the same batch, exactly when the pool-less ones do — a GroupSplit a
+// computer's push heads builds its child before the raw fan-out, in both.
+// Like pool-less, it promises one record per tick under ONE ingress thread
+// (the `inlineDagDrive` contract): with two ingress threads one tick's
+// deliveries may run in two threads' batches, and a join may tear, as a
+// pool-less DAG fed from two threads always could. Likewise a tick ingested
+// from inside a node's `onValue` (no in-tree node does) queues behind the
+// running inline task and joins the enclosing tick's update.
+//
+// What it does NOT cover: a Listener on the legacy bare-pool path (a pool and
+// no strand). Each of its values is an independent pool task with no order
+// at all (ENC-1005), so no batch can span them; `buildForRequest` gives every
+// pooled DAG a strand, so a request never takes that path.
+//
+// EVERY TICK IS ITS OWN BOUNDARY. A tick ingested while another is open on
+// this thread (a computer that calls the Dispatcher from `compute`, ENC-791)
+// is a different tick, so it never joins the outer one: its scope collects
+// its own deliveries, posts them when IT ends, and its batch is ISOLATED —
+// it sets aside every flush pending on this thread, drains only its own as
+// the outermost batch, and puts the others back. (A join that already holds
+// a pending outer record when the inner tick reaches it folds the inner
+// update into that outer flush, as it would inside a Tee's batch; a nested
+// tick comes from a computer, before any delivery, so no in-tree path does.)
+//
+// A delivery that throws is logged and the rest of the tick's deliveries
+// still run, as each did when it was its own strand task. A sample a pull node
+// takes at the clock (`bindAtClock`) is still taken when the Listener is
+// reached, mid-tick — only the delivery it returns is collected.
+//
+// One tick, one update, literally: two values for the SAME key in one tick (a
+// computer's push and the raw field, or a flat builtin two fields write,
+// ENC-1008) reach a join as one update holding the last of them.
+class TickDelivery {
+public:
+  TickDelivery();
+  ~TickDelivery();
+  TickDelivery(const TickDelivery&) = delete;
+  TickDelivery& operator=(const TickDelivery&) = delete;
+
+  // Collect `fn` for `strand`, to run in one task with the tick's other
+  // deliveries to it when the innermost open scope ends. Returns false (and
+  // does nothing, leaving `fn` intact) when no scope is open on this thread:
+  // post it yourself.
+  static bool post(const std::shared_ptr<rt::Strand>& strand, std::function<void()>&& fn);
+
+private:
+  struct Groups;
+  DeliveryBatch::Isolated batch_;   // the strandless (inline) deliveries
+  std::unique_ptr<Groups> groups_;
+  TickDelivery*           prev_;
 };
 
 } // namespace krn

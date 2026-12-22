@@ -184,15 +184,10 @@ std::vector<std::size_t> twicePerTick() {
   for (std::size_t n = 0; n < kTicks; ++n) { v.push_back(n); v.push_back(n); }
   return v;
 }
-// Pack(ask,bid), OnUpdate: tick 0 completes on its bid (one emit); every later
-// tick emits on its ask and again on its bid. Each is dated by the arriving
-// field's tick — including the ask-completed record that still holds the
-// PREVIOUS tick's bid.
-std::vector<std::size_t> packSequence() {
-  std::vector<std::size_t> v{0};
-  for (std::size_t n = 1; n < kTicks; ++n) { v.push_back(n); v.push_back(n); }
-  return v;
-}
+// Pack(ask,bid), OnUpdate: one record per tick, dated by that tick. ENC-1996:
+// a tick that carries both sides is ONE update (Nick, 2026-12-06), so every
+// later tick no longer also sends a torn {new ask, previous bid} first.
+std::vector<std::size_t> packSequence() { return oncePerTick(); }
 
 const std::vector<Case>& cases() {
   static const std::vector<Case> c = {

@@ -60,10 +60,14 @@ class Pack;
 // straggler re-send, and under onUpdate a tick through the fan-out sends one
 // copy of each bar it changed — before, it went out once per field, the first
 // copies part-updated (a new high with the old close), records that never
-// existed. onUpdate is otherwise still combineLatest: fields from separate
-// sources (no shared fan-out) still each emit on arrival. This revises
-// ENC-1720 / manifest-view-plan D13's per-field emission (Nick, 2026-12-06),
-// pinned by tests/treebuilder/RecordTerminalTest.cpp.
+// existed. The same holds for fields fed by SEPARATE Listeners that one input
+// tick updates together, the bid/ask quote (ENC-1996): the Dispatcher's
+// `TickDelivery` hands the tick's Listener deliveries to the DAG's strand as
+// one task under one batch, so `Pack{ask, bid}` sends one whole record per
+// quote. onUpdate is otherwise still combineLatest: values from different
+// ticks each emit. This revises ENC-1720 / manifest-view-plan D13's per-field
+// emission (Nick, 2026-12-06), pinned by tests/treebuilder/RecordTerminalTest.cpp
+// and tests/dispatch/PackOneTickTest.cpp.
 class Pack final : public INode, public IFanIn,
                    public std::enable_shared_from_this<Pack> {
 public:

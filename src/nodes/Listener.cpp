@@ -1,6 +1,8 @@
 #include "krn/nodes/Listener.hpp"
 #include "krn/Dispatcher.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
+#include "krn/nodes/DeliveryBatch.hpp"
+#include "krn/rt/Strand.hpp"
 #include "krn/rt/ThreadPool.hpp"
 #include "krn/util/Logger.hpp"
 
@@ -110,12 +112,20 @@ void Listener::onValue(const krn::StreamValue& sv) {
   // is the legacy unordered one, where binding does not buy ordering (it never
   // had any) but does stop every sample being read at a scheduler's whim. The
   // inline `else` needs nothing: there, delivery already happens at the clock.
+  //
+  // ENC-1996: inside a Dispatcher tick the delivery is collected rather than
+  // posted, so every Listener of this DAG that the tick reaches is delivered
+  // in ONE strand task under one DeliveryBatch, and a join below them emits
+  // once per tick (krn/nodes/DeliveryBatch.hpp, `TickDelivery`).
   if (strand_) {
+    const auto post = [this](std::function<void()> fn) {
+      if (!krn::TickDelivery::post(strand_, std::move(fn))) strand_->post(std::move(fn));
+    };
     if (down->samplesAtClock()) {
-      if (auto deliver = down->bindAtClock(sv)) strand_->post(std::move(deliver));
+      if (auto deliver = down->bindAtClock(sv)) post(std::move(deliver));
       return;
     }
-    strand_->post([d = down, sv]() mutable {
+    post([d = down, sv]() mutable {
       d->onValue(sv);
     });
   } else if (pool_) {
